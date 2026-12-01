@@ -1,9 +1,10 @@
 # 轻量工作流
 
-一套供 Codex 和 Claude Code 共用的项目工作方法。共同规则在 [AGENTS.md](AGENTS.md)，四种方法的正文在 [`.agents/skills`](.agents/skills)，Claude Code 通过 [CLAUDE.md](CLAUDE.md) 和 `.claude/skills` 读取同一份内容。
+一套供 Codex 和 Claude Code 共用的项目工作方法。共同规则在 [AGENTS.md](AGENTS.md)，五种方法的正文在 [`.agents/skills`](.agents/skills)，按需参考在 [`.agents/references`](.agents/references)，Claude Code 通过 [CLAUDE.md](CLAUDE.md) 和 `.claude/skills` 读取同一份内容。
 
 | 工作 | Codex | Claude Code |
 | --- | --- | --- |
+| 澄清需求与设计方案 | `$project-design` | `/project-design` |
 | 开发业务功能 | `$project-dev` | `/project-dev` |
 | 修复已知问题 | `$project-fix` | `/project-fix` |
 | 独立验证或回归 | `$project-test` | `/project-test` |
@@ -14,7 +15,7 @@
 ### 在项目中采用
 
 1. 将 `AGENTS.md` 的通用约定合并进项目现有规则，保留项目自己的架构、权限和测试命令。将 `@AGENTS.md` 合并进 Claude 的项目入口。
-2. 将四份 `.agents/skills/project-*`、对应的 `.claude/skills/project-*` 和 `templates/implementation-plan.md` 放入相同的项目相对路径。检查与现有 Skill 的命名冲突和忽略规则。
+2. 将五份 `.agents/skills/project-*`、`.agents/references/cross-layer-verification.md`、对应的 `.claude/skills/project-*` 和 `templates/implementation-plan.md` 放入相同的项目相对路径。检查与现有 Skill 的命名冲突和忽略规则。
 3. 从新会话确认入口可见，用一个限范围任务验证它能读取共享方法并运行项目已有检查。使用项目原有的权限、CI 和发布流程。旧项目启用过 Loop 的，先确认必要的安全控制由哪里执行，再安排切换。
 
 工作流本身由 Markdown 和 Skill 元数据组成。项目测试、浏览器或数据库的运行前提仍由项目决定。

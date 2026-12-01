@@ -1,12 +1,14 @@
-# Local Claude configuration and runtime. Track only the four project entrypoints.
+# Local Claude configuration and runtime. Track only the five project entrypoints.
 /.claude/*
 !/.claude/skills/
 /.claude/skills/*
+!/.claude/skills/project-design/
 !/.claude/skills/project-dev/
 !/.claude/skills/project-fix/
 !/.claude/skills/project-test/
 !/.claude/skills/project-review/
 /.claude/skills/project-*/*
+!/.claude/skills/project-design/SKILL.md
 !/.claude/skills/project-dev/SKILL.md
 !/.claude/skills/project-fix/SKILL.md
 !/.claude/skills/project-test/SKILL.md
