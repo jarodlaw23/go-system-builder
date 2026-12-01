@@ -495,3 +495,23 @@ Claude 官方 Hook 说明见 [Hooks reference](https://code.claude.com/docs/en/h
 - **[R7]** [证据索引](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/docs/reports/evidence/transfer-paid-capital-20261113/README.md:5)；[生成产物忽略规则](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/.gitignore:173)。
 - **[R8]** [跨设备交接](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/docs/local-development.md:141)，第 147 行交接版本，第 166 行短模板；第 133 行已有 worktree/服务隔离说明。
 - **[R9]** [参考项目旧规则](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/AGENTS.md:176)；[Claude 旧入口](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/CLAUDE.md:9)。
+
+## 16. v0.2 增量实施与验收
+
+2026-12-01 在 `codex/workflow-lightweight-v0.2` 从 `35b1d8008148a98db498c2c9dbbdde1434a0efca` 实施。框架源码提交为 `94bce3d02a810fc57f672e6f5220e40d35452bf1`，包含方案的 11 个文件。场景 A 使用带静态原型的隔离年度申报样例，场景 B 从同一初始提交另建副本。样例账号和数据均为合成输入，HTTP 路由、基金角色检查和 SQLite 真实运行。
+
+环境为 macOS 15.8.3 x86_64、Python 3.10.2、SQLite 3.35.5。Codex 使用 0.172.0 `app-server`，Claude Code 使用 2.1.332 CLI 和本机已配置的 GLM-5.4 模型代理。Claude Code 的纯项目配置首次能枚举入口，但因未取得模型授权而无法回答。继承已有模型代理配置后重试成功。用户 Hook 和插件未纳入验收。
+
+| 验收项 | 实测结果 |
+| --- | --- |
+| 静态自检 | 通过。11 个路径及定稿逐项比对、`git diff --check`、相对路径、两宿主五组隐式调用设置和 .claude 白名单均通过。当前入口未引用旧 Hook 或 Runtime。 |
+| 新会话入口及普通问答 | 通过。Codex `skills/list` 报告 5 个仓库 Skill，Claude Code 初始化事件列出 5 个同名 Skill 和斜杠命令。两边普通问答均成功，事件中无工具调用。 |
+| A · 设计交接 | Codex 显式读取 `project-design`，核对真实页面、角色和数据结构后，请模拟负责人确认已指派记录是否能清空。确认后只更新原任务。样例初始基线 `d5794c1a48ff15c4cb5ec40b5859178fa4732669`，交接提交 `9b7eddab1b292d2b324892cb3114bd4b3e6c30f0`。 |
+| A · 新会话开发 | Claude Code 仅凭任务文件和交接提交显式调用 `/project-dev`，读取共享方法及跨层参考，完成页面、角色检查和持久化。候选 `93594ca30c79817d8872316e4c40806d77a37ca7` 的 13 项项目测试通过。独立 HTTP 复核通过，首次浏览器检查发现存储失败返回 HTTP 500 后无页面提示，已记为失败并进入复验。 |
+| A · 中途变更 | Claude Code 同会话先改代码并运行测试，后补原任务，未达到更新顺序。Codex 在同一初始实现的独立副本重放权限变更，首个文件改动更新了原任务的决定与验收，随后新增的定向断言先失败，完成实现后 7 项定向检查通过。重放提交 `5e1587556423eb1ea88155c200193f424f3513f2`。 |
+| A · 独立验证 | Codex 新会话显式使用 `project-test` 核验 `61fc23805065796ab43a12cb4168c5ef66acd32a`。16 项项目测试及真实 HTTP 的写入、重读、权限、回滚和旧库兼容主路径通过。额外探针发现超范围年份与非法 UTF-8 导致连接中断，以及查阅人写入不存在的记录返回 404。主执行者在隔离样例修正，复验分别返回 400、422 和 403，最终样例 `ba92324b0a80d60c45d1086e195a67540ad40a06` 的 16 项测试、20 项独立 HTTP 检查及异常探针均通过。 |
+| A · 浏览器 | 主执行者在 ego-browser 对 `61fc23805065796ab43a12cb4168c5ef66acd32a` 的等同服务代码操作真实表单，保存后刷新仍显示已指派审核人。触发受控写入失败后看到失败提示，回到原页仍显示原值。查阅人带 `saved=1` 打开申报只看到状态，无审核人和编辑入口。早期 Codex 设计会话监听回环受沙箱限制，独立 Codex 测试会话的浏览器启动也受限，两项均以实际外层复跑证据补齐。 |
+| B · 单点修复 | 通过。两个隔离副本均显式调用 `project-fix`，只改计数文案与一条回归用例，无新计划。Codex 候选 `4cfefa6d33f3a7f074d08507617182739fea9d17`、Claude Code 定向复跑候选 `39c7df40097b44a7a8405cda7143d08f7cb03ac0` 各通过 3 项测试。基线单数断言退出 1，修复后退出 0。主执行者额外用回环 HTTP 确认 Codex 候选的 0、1、3 条文案。Claude Code 首次用较宽的问题描述试跑时额外读取了跨层参考，页面探针被审批规则拒绝。定向复跑只读修复方法、实现和现有测试。 |
+| 回退 | 通过。独立克隆中运行 `git revert --no-edit 94bce3d`，`git diff --exit-code 35b1d80 HEAD` 退出 0，提交树与基线一致。 |
+
+样例复跑使用 `python3 -m unittest discover -s pilot -v` 及独立脚本 `python3 /private/tmp/workflow-v02-evidence.SmNEsv/verify_annual_return.py <样例仓库>`。独立 HTTP 脚本解析实际表单并启动真实回环服务，使用独立 SQLite 文件查库。受控库触发器只用于制造写入失败，验证的是服务的真实回滚与恢复路径。宿主会话记录、HTTP 实跑输出和浏览器观察保留在 `/private/tmp/workflow-v02-evidence.SmNEsv`。图形宿主入口枚举与业务项目接入不在本轮观察范围。
