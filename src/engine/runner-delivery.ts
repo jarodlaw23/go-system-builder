@@ -13,7 +13,7 @@ import {
 } from './gates.js';
 import { FileStateStore } from './store.js';
 import { withCancellation, withLease, type Lease } from './lease.js';
-import { transition, type PauseSource, type WorkflowStage } from './state-machine.js';
+import { isPauseSource, transition, type PauseSource, type WorkflowStage } from './state-machine.js';
 
 export type FixKind = 'product_defect' | 'test_defect';
 export type DeliveryStage = WorkflowStage;
@@ -23,9 +23,12 @@ export type DeliveryContext = {
   approval: DesignApproval; signal?: AbortSignal;
   runId: string; stage: DeliveryStage; lease: Lease;
 };
-export type Supplement = { evidence_ref: string; producer: 'qa_supplement'; exit_code: number | null };
+type EvidenceProducer = 'ci_fixed' | 'qa_supplement';
+type EvidenceReceipt<P extends EvidenceProducer> = { evidence_ref: string; producer: P; exit_code: number | null };
+export type Supplement = EvidenceReceipt<'qa_supplement'>;
 export type QaContext = DeliveryContext & {
   buildId: string; sessionId: string; evidenceRoot: string; handoff: AgentIdentity;
+  fixedEvidence: readonly EvidenceReceipt<'ci_fixed'>[];
   supplement(commandId: string, candidateSha: string): Promise<Supplement>;
 };
 export interface DeliveryActions {
@@ -42,10 +45,10 @@ export interface DeliveryActions {
 }
 export interface DeliveryInput {
   repo: string; task: TaskSpec; approval: DesignApproval; baseSha: string; expectedBuildId: string;
-  selfCheckCommand: string; supplementCommands: readonly string[];
+  selfCheckCommand: string; supplementCommands: readonly string[]; fixedCheckCommands?: readonly string[];
   runId?: string; candidateSha?: string; developer?: AgentIdentity; allowedFiles?: readonly string[];
   signal?: AbortSignal; requestId?: string; configHash?: string; recipe?: object;
-  resumeStage?: 'StaticGating' | 'SelfChecking' | 'Testing' | 'ReadyForDev';
+  resumeStage?: PauseSource | 'ReadyForDev';
 }
 export interface DeliveryState {
   runId: string; candidateSha: string; stage: DeliveryStage; history: DeliveryStage[];
@@ -54,6 +57,7 @@ export interface DeliveryState {
   paused_from_stage?: PauseSource; pausedFrom?: DeliveryStage; reason?: string; exitCode: 0 | 1 | 2;
   specRevision?: string;
   gateBase?: string; scopeKind?: 'development' | 'manual' | FixKind; developer?: AgentIdentity;
+  editKind?: FixKind | 'self_check';
 }
 type QaResult = AgentIdentity & {
   request_id: string; tested_commit: string; build_id?: string;
@@ -62,11 +66,32 @@ type QaResult = AgentIdentity & {
   acceptance: { producer: string; evidence_ref: string | null }[];
 };
 
+export async function assertPassingDeliveryEvidence(
+  result: unknown, options: Parameters<typeof acceptanceGate>[1], proofs: ReadonlyMap<string, EvidenceProducer>,
+): Promise<void> {
+  await acceptanceGate(result, options);
+  if ((result as QaResult).acceptance.some(ac => !ac.evidence_ref || proofs.get(ac.evidence_ref) !== ac.producer)) {
+    throw new Error('Unissued QA evidence or mismatched producer');
+  }
+}
+
 class ReportInterrupted extends Error {}
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
 export function deliveryClientId(requestId: string, stage: string, command: string): string {
   return `client-${digest(JSON.stringify([requestId, stage, command])).slice(0, 32)}`;
+}
+
+function redactEvidence(value: unknown, secrets = environmentSecrets()): unknown {
+  if (typeof value === 'string') return redactText(value, secrets);
+  if (Array.isArray(value)) return value.map(entry => redactEvidence(entry, secrets));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [
+      key, typeof entry === 'string' && /api[_-]?key|token|password|passwd|secret|credential|authorization/i.test(key)
+        ? '[REDACTED]' : redactEvidence(entry, secrets),
+    ]));
+  }
+  return value;
 }
 
 function safeLine(value: string): string {
@@ -132,6 +157,10 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     }
   }
   if (!expectedBuildId || !input.selfCheckCommand) throw new Error('Expected Build ID and self-check command are required');
+  if (input.fixedCheckCommands !== undefined && (!Array.isArray(input.fixedCheckCommands) ||
+      input.fixedCheckCommands.some(command => typeof command !== 'string' || !command.trim()))) {
+    throw new Error('Fixed checks must be a list of command IDs');
+  }
   const required = task.acceptance?.filter(ac => ac.required).map(ac => ac.id) ?? [];
   const previous = await store.readState<DeliveryState>(runId);
   const resume = input.resumeStage;
@@ -146,6 +175,8 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   let developer = input.developer ?? state.developer;
   let kind: NonNullable<DeliveryState['scopeKind']> = previous?.scopeKind ?? (input.candidateSha ? 'manual' : 'development');
   let gateBase = previous?.gateBase ?? base;
+  let editKind = previous?.editKind ??
+    (previous?.stage === 'Developing' && previous.history.at(-2) === 'SelfChecking' ? 'self_check' : undefined);
   let pendingSha: string | undefined;
   let storedCandidate = previous?.candidateSha;
   const context = (cwd: string): DeliveryContext => ({
@@ -155,7 +186,16 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   const artifact = (name: string, content: string) => lease.fenced(() => store.writeArtifact(runId, name, content));
   const mark = async (stage: DeliveryStage, options?: Parameters<typeof transition>[2]) => {
     signal?.throwIfAborted();
-    if (state.stage !== stage) state = transition(state, stage, options);
+    const from = state.stage;
+    const edit = stage === 'FixingProduct' ? 'product_defect' : stage === 'FixingTest' ? 'test_defect'
+      : from === 'SelfChecking' && stage === 'Developing' ? 'self_check' : undefined;
+    if (from !== stage || options?.action) state = transition(state, stage, options);
+    if (edit && state.stage === stage) {
+      editKind = edit;
+      gateBase = state.candidateSha;
+      kind = edit === 'self_check' ? 'development' : edit;
+    }
+    state.editKind = editKind;
     state.developer = developer;
     state.specRevision = approval.specRevision;
     state.gateBase = gateBase;
@@ -171,9 +211,11 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     });
   };
   const manifest = JSON.stringify({ base, task, approval, expectedBuildId, selfCheckCommand: input.selfCheckCommand,
-    supplementCommands: input.supplementCommands, allowedFiles: input.allowedFiles, configHash: input.configHash });
-  if (previous && input.candidateSha && resume !== 'StaticGating') throw new Error('A new SHA must enter StaticGating');
-  const suppliedNewSha = input.candidateSha !== undefined && (!previous || input.candidateSha !== previous.candidateSha);
+    supplementCommands: input.supplementCommands, fixedCheckCommands: input.fixedCheckCommands, allowedFiles: input.allowedFiles, configHash: input.configHash });
+  if (previous && input.candidateSha !== undefined) {
+    if (resume !== 'StaticGating') throw new Error('A new SHA must enter StaticGating');
+    if (input.candidateSha === previous.candidateSha) throw new Error('Submit requires a new candidate SHA');
+  }
   if (previous) {
     const old = await store.readArtifact(runId, 'delivery-input.json');
     if (resume === 'ReadyForDev' && previous.specRevision === approval.specRevision) {
@@ -184,7 +226,8 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     await recoverOwnedWorktree(repo, qaId, previous.candidateSha);
     state.exitCode = 0;
     state.reason = undefined;
-    if (suppliedNewSha) {
+    state.pausedFrom = undefined;
+    if (input.candidateSha !== undefined) {
       if (previous.stage === 'PausedRedline') {
         await mark('StaticGating', { action: 'resume', redlineReviewed: true, candidateSha: input.candidateSha });
       } else {
@@ -200,7 +243,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     if (input.recipe) await artifact('local-recipe.json', JSON.stringify({ recipe: input.recipe, configHash: input.configHash }));
   }
   const pause = async (error: unknown, qa: 'blocked' | 'inconclusive' = 'blocked') => {
-    if (!['StaticGating', 'SelfChecking', 'Testing'].includes(state.stage)) throw error;
+    if (!isPauseSource(state.stage)) throw error;
     state.reason = safeLine(error instanceof Error ? error.message : String(error));
     state.pausedFrom = state.stage;
     state.qa = qa;
@@ -211,18 +254,6 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   const start = resume === 'ReadyForDev' ? base : input.candidateSha ?? previous?.candidateSha ?? base;
   await assertDescendant(repo, base, start);
   await withWorktree(repo, runId, start, async cwd => {
-    const observed = await headSha(cwd);
-    if (!previous && input.candidateSha) {
-      if (!developer) throw new Error('Manual delivery requires developer runtime/model/host');
-      await mark('StaticGating', { action: 'submit', candidateSha: observed });
-    } else if (!previous || resume === 'ReadyForDev') {
-      state.candidateSha = observed;
-      gateBase = base;
-      kind = 'development';
-      await mark('Developing');
-      developer = await actions.develop(context(cwd));
-      pendingSha = await headSha(cwd);
-    }
     const fix = async (failure: FixKind | 'self_check') => {
       if (!actions.fix) throw new Error('No authorized fix action');
       gateBase = state.candidateSha;
@@ -232,6 +263,26 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       pendingSha = await headSha(cwd);
       if (pendingSha === gateBase) throw new Error('Fix must produce a new candidate SHA');
     };
+    const develop = async () => {
+      developer = await actions.develop(context(cwd));
+      pendingSha = await headSha(cwd);
+    };
+    if (!previous && input.candidateSha) {
+      if (!developer) throw new Error('Manual delivery requires developer runtime/model/host');
+      await mark('StaticGating', { action: 'submit', candidateSha: start });
+    } else if (!previous || resume === 'ReadyForDev') {
+      state.candidateSha = start;
+      gateBase = base;
+      kind = 'development';
+      editKind = undefined;
+      await mark('Developing');
+      await develop();
+    } else if (resume === 'Developing') {
+      if (editKind === 'self_check') await fix(editKind);
+      else await develop();
+    } else if (resume === 'FixingProduct' || resume === 'FixingTest') {
+      await fix(resume === 'FixingProduct' ? 'product_defect' : 'test_defect');
+    }
 
     let startingStage = resume;
     for (;;) {
@@ -292,7 +343,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           specRevision: approval.specRevision, planKey: task.plan_key, expectedBuildId });
         await artifact('handoff.json', JSON.stringify(handoff, null, 2));
         await mark('ReadyForTest');
-        await mark('Testing');
+        if (!input.fixedCheckCommands?.length) await mark('Testing');
       }
       const handoffBody = await store.readArtifact(runId, 'handoff.json');
       if (!handoffBody) throw new Error('Missing persisted handoff');
@@ -301,25 +352,27 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         specRevision: approval.specRevision, planKey: task.plan_key, expectedBuildId });
       await withWorktree(repo, qaId, state.candidateSha, async qaCwd => {
         const ctx = context(qaCwd);
-        const proofs = new Set<string>();
+        const proofs = new Map<string, EvidenceProducer>();
+        const executeProof = async <P extends EvidenceProducer>(command: string, producer: P): Promise<EvidenceReceipt<P>> => {
+          const stage = producer === 'ci_fixed' ? 'ReadyForTest' : 'Testing';
+          const checkContext: DeliveryContext = { ...ctx, stage };
+          await checkDeliveryIdentity(checkContext, expectedBuildId, actions);
+          const receiptId = deliveryClientId(ctx.requestId, stage, command);
+          const report = await actions.check(checkContext, command, receiptId);
+          selfCheckGate(report, { candidateSha: ctx.candidateSha, clientRequestId: receiptId });
+          await checkDeliveryIdentity(checkContext, expectedBuildId, actions);
+          const evidence_ref = `${producer === 'ci_fixed' ? 'fixed' : 'supplement'}-${receiptId}.json`;
+          const proof = { evidence_ref, producer, exit_code: report.exitCode };
+          await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...report, ...proof }), null, 2));
+          proofs.set(evidence_ref, producer);
+          return proof;
+        };
         const issued = new Map<string, Promise<Supplement>>();
         const supplement = (command: string, sha: string) => {
           if (sha !== ctx.candidateSha || !input.supplementCommands.includes(command)) {
             throw new Error('Supplement requires an allowlisted command and the same candidate SHA');
           }
-          const pending = issued.get(command) ?? (async () => {
-            await checkDeliveryIdentity(ctx, expectedBuildId, actions);
-            const receiptId = deliveryClientId(ctx.requestId, 'Testing', command);
-            const report = await actions.check(ctx, command, receiptId);
-            selfCheckGate(report, { candidateSha: sha, clientRequestId: receiptId });
-            await checkDeliveryIdentity(ctx, expectedBuildId, actions);
-            const evidence_ref = `supplement-${receiptId}.json`;
-            const proof = { evidence_ref, producer: 'qa_supplement', exit_code: report.exitCode } as const;
-            const body = JSON.stringify({ ...report, ...proof }, null, 2);
-            await artifact(evidence_ref, redactText(body, environmentSecrets()));
-            proofs.add(evidence_ref);
-            return proof;
-          })();
+          const pending = issued.get(command) ?? executeProof(command, 'qa_supplement');
           issued.set(command, pending);
           return pending;
         };
@@ -332,33 +385,46 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
             const saved = continueAt === 'Testing' ? await store.readArtifact(runId, 'result.json') : undefined;
             const seal = saved ? await store.readArtifact(runId, 'result-seal.json') : undefined;
             if (saved && seal) {
-              const proof = JSON.parse(seal) as { digest: string; requestId: string; files: string[] };
+              const proof = JSON.parse(seal) as { digest: string; requestId: string; proofs?: Record<string, unknown>; files?: string[] };
               if (proof.requestId === ctx.requestId && proof.digest === digest(saved)) {
                 raw = JSON.parse(saved);
-                for (const name of proof.files) proofs.add(name);
+                // Pre-patch seals could only contain orchestrator-issued QA supplement receipts.
+                for (const [name, producer] of Object.entries(proof.proofs ??
+                    Object.fromEntries((proof.files ?? []).map(name => [name, 'qa_supplement'])))) {
+                  if (producer === 'ci_fixed' || producer === 'qa_supplement') proofs.set(name, producer);
+                }
                 reused = true;
               }
             }
-            if (!reused) raw = await actions.test({ ...ctx, buildId: expectedBuildId, sessionId: randomUUID(),
-              evidenceRoot, handoff, supplement });
+            if (!reused) {
+              const fixedEvidence = [];
+              for (const command of new Set(input.fixedCheckCommands)) {
+                fixedEvidence.push(await executeProof(command, 'ci_fixed'));
+              }
+              if (state.stage === 'ReadyForTest') await mark('Testing');
+              raw = await actions.test({ ...context(qaCwd), buildId: expectedBuildId, sessionId: randomUUID(),
+                evidenceRoot, handoff, fixedEvidence, supplement });
+            }
             await checkDeliveryIdentity(ctx, expectedBuildId, actions);
           } finally { await actions.teardownEnvironment?.(ctx); }
-        } catch (error) { await pause(error); return; }
+        } catch (error) {
+          if (state.stage === 'ReadyForTest') await mark('Testing');
+          await pause(error);
+          return;
+        }
         try {
           validateContract('result', raw);
           const result = raw as QaResult;
           if (result.request_id !== ctx.requestId || result.tested_commit !== ctx.candidateSha ||
               result.build_id !== expectedBuildId) throw new Error('QA report identity drift');
           if (result.status === 'passed') {
-            await acceptanceGate(result, { candidateSha: ctx.candidateSha, expectedBuildId,
-              requiredAcceptanceIds: required, evidenceRoot, requestId: ctx.requestId });
-            if (result.acceptance.some(ac => ac.producer !== 'qa_supplement' ||
-                !ac.evidence_ref || !proofs.has(ac.evidence_ref))) throw new Error('Unissued QA evidence');
+            await assertPassingDeliveryEvidence(result, { candidateSha: ctx.candidateSha, expectedBuildId,
+              requiredAcceptanceIds: required, evidenceRoot, requestId: ctx.requestId }, proofs);
           }
           const body = JSON.stringify(result, null, 2);
-          if (redactText(body, environmentSecrets()) !== body) throw new Error('QA result contains sensitive data');
+          if (JSON.stringify(redactEvidence(result), null, 2) !== body) throw new Error('QA result contains sensitive data');
           if (!reused) {
-            await artifact('result-seal.json', JSON.stringify({ digest: digest(body), requestId: ctx.requestId, files: [...proofs] }));
+            await artifact('result-seal.json', JSON.stringify({ digest: digest(body), requestId: ctx.requestId, proofs: Object.fromEntries(proofs) }));
             await artifact('result.json', body);
             if (actions.afterReport) {
               try { await actions.afterReport(state); }

@@ -1,27 +1,29 @@
 import { isSha } from '../integrations/git.js';
 
+const pauseSources = ['Developing', 'StaticGating', 'SelfChecking', 'Testing', 'FixingProduct', 'FixingTest'] as const;
+
 const edges = {
   Pending: ['Designing', 'ReadyForDev'],
   Designing: ['AwaitingApproval'],
   AwaitingApproval: ['Designing', 'ReadyForDev'],
   ReadyForDev: ['Developing'],
-  Developing: ['StaticGating'],
+  Developing: ['StaticGating', 'Paused'],
   StaticGating: ['PausedRedline', 'Paused', 'SelfChecking'],
   SelfChecking: ['Developing', 'Paused', 'ReadyForTest'],
   ReadyForTest: ['Testing'],
   Testing: ['AwaitingMerge', 'FixingProduct', 'FixingTest', 'PausedDesign', 'Paused'],
-  FixingProduct: ['StaticGating'],
-  FixingTest: ['StaticGating'],
+  FixingProduct: ['StaticGating', 'Paused'],
+  FixingTest: ['StaticGating', 'Paused'],
   AwaitingMerge: ['StaticGating', 'Done'],
   PausedDesign: ['ReadyForDev'],
   PausedRedline: ['StaticGating'],
-  Paused: ['StaticGating', 'SelfChecking', 'Testing'],
+  Paused: pauseSources,
   Cancelled: [],
   Done: [],
 } as const;
 
 export type WorkflowStage = keyof typeof edges;
-export type PauseSource = 'StaticGating' | 'SelfChecking' | 'Testing';
+export type PauseSource = typeof pauseSources[number];
 
 export interface WorkflowState {
   stage: WorkflowStage;
@@ -44,9 +46,8 @@ export interface TransitionOptions {
   redlineReviewed?: boolean;
 }
 
-const pauseSources: readonly WorkflowStage[] = ['StaticGating', 'SelfChecking', 'Testing'];
-function isPauseSource(stage: WorkflowStage | undefined): stage is PauseSource {
-  return stage !== undefined && pauseSources.includes(stage);
+export function isPauseSource(stage: string | undefined): stage is PauseSource {
+  return stage !== undefined && (pauseSources as readonly string[]).includes(stage);
 }
 
 export function isTerminal(stage: WorkflowStage): boolean {
@@ -117,7 +118,8 @@ export function transition<T extends WorkflowState>(state: T, to: WorkflowStage,
     next.paused_from_stage = from;
   }
 
-  const repair = to === 'FixingProduct' ? 'productFixes' : to === 'FixingTest' ? 'testFixes'
+  const repair = from === 'Testing' && to === 'FixingProduct' ? 'productFixes'
+    : from === 'Testing' && to === 'FixingTest' ? 'testFixes'
     : from === 'SelfChecking' && to === 'Developing' ? 'selfFixes' : undefined;
   if (repair) {
     const maximum = repair === 'selfFixes' ? 1 : 2;

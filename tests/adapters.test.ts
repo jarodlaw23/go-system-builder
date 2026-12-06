@@ -31,6 +31,57 @@ test('ZCode custom Node launcher receives a model as one argument and returns pr
   await assert.rejects(readFile(final), { code: 'ENOENT' });
 });
 
+test('environment switches preserve native File-Out and real environment secrets are redacted', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'agent-workflow-redaction-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, 'native-fixture.mjs'), `
+    import { writeFileSync } from 'node:fs';
+    const flags = 'network_access=' + process.env.SERVER_AUTHORIZATION_ENABLED_ASK_TO_USE;
+    const mode = process.env.AUTH_TOKEN_MODE === 'true';
+    writeFileSync(process.argv[3], JSON.stringify({ flags, mode, timedOut: false }));
+    process.stderr.write('fixture credential value ' + process.env.API_SECRET_KEY);
+  `);
+  const result = await runProcess({
+    binary: process.execPath, cwd, timeoutMs: 5_000,
+    env: {
+      ...process.env,
+      SERVER_AUTHORIZATION_ENABLED_ASK_TO_USE: 'false',
+      AUTH_TOKEN_MODE: 'true',
+      AUTH_TOKEN_ENABLED_ASK: 'fixture-switch-value',
+      AUTH_TOKEN_FORMAT_FLAG: 'fixture-flag-value',
+      API_SECRET_KEY: 'fixture-secret-for-redaction-19',
+      API_SECRET_SHORT: 'short12',
+      API_SECRET_PLACEHOLDER: 'UnDeFiNeD',
+    },
+    args: ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { createAgentAdapter } from ${JSON.stringify(new URL('../dist/adapters/index.js', import.meta.url).href)};
+      import { environmentSecrets, redactText } from ${JSON.stringify(new URL('../dist/adapters/process-tree.js', import.meta.url).href)};
+      const secrets = environmentSecrets();
+      const credentials = process.env.API_SECRET_KEY;
+      assert.ok(secrets.includes(credentials));
+      for (const name of [
+        'SERVER_AUTHORIZATION_ENABLED_ASK_TO_USE', 'AUTH_TOKEN_MODE', 'AUTH_TOKEN_ENABLED_ASK',
+        'AUTH_TOKEN_FORMAT_FLAG', 'API_SECRET_SHORT', 'API_SECRET_PLACEHOLDER',
+      ]) {
+        assert.ok(!secrets.includes(process.env[name]), name);
+      }
+      const expected = { flags: 'network_access=false', mode: true, timedOut: false };
+      const json = JSON.stringify(expected);
+      assert.equal(redactText(json + ' ' + credentials, secrets), json + ' [REDACTED]');
+      const response = await createAgentAdapter('zcode').run({
+        cwd: process.cwd(), model: 'switch-fixture', prompt: 'Keep network_access=false',
+        outputPath: 'file-out.json', timeoutMs: 5_000, toolProfile: { allowed_tools: [] },
+        runtime: { kind: 'zcode', node_script_path: 'native-fixture.mjs', args: ['{{model}}', '{{output_path}}'] },
+      });
+      assert.equal(response.exitCode, 0);
+      assert.deepEqual(JSON.parse(response.fileOut), expected);
+      assert.equal(response.stderr, 'fixture credential value [REDACTED]');
+    `],
+  });
+  assert.equal(result.exitCode, 0, result.stderr);
+});
+
 test('oversized logs are discarded and an inline shell argument is rejected before spawn', async () => {
   const cwd = process.cwd();
   const result = await runProcess({

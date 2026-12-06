@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { fixtureHead } from './fixture-head.ts';
 import { appendFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -56,13 +57,13 @@ function commonActions(overrides: Partial<DeliveryActions> = {}): DeliveryAction
   return {
     async develop() { throw new Error('Fixture starts at an existing committed candidate'); },
     async check(ctx, commandId, clientRequestId) {
-      assert.equal(await headSha(ctx.cwd), ctx.candidateSha);
+      assert.equal(await fixtureHead(ctx.cwd), ctx.candidateSha);
       return executor.execute({
         projectRoot: ctx.cwd, candidateSha: ctx.candidateSha, commandId, clientRequestId, timeoutMs: 5_000,
       });
     },
     async inspectEnvironment(ctx) {
-      return { candidateSha: await headSha(ctx.cwd), buildId };
+      return { candidateSha: await fixtureHead(ctx.cwd), buildId };
     },
     async test(ctx) { return verifiedResult(ctx); },
     async mergeHead(sha) { return sha; },
@@ -85,11 +86,29 @@ async function seedFixture(repo: string) {
 }
 
 const crashExit = 73;
+const fakeApiSecret = 'fixture_secret_23456789';
 const selfPath = fileURLToPath(import.meta.url);
 
 async function crashChild(inputPath: string) {
   const input = JSON.parse(await readFile(inputPath, 'utf8')) as DeliveryInput;
+  const flow = commonActions();
+  assert.equal(process.env.SERVER_AUTHORIZATION_ENABLED_ASK_TO_USE, 'false');
+  assert.equal(process.env.AUTH_TOKEN_MODE, 'true');
   await runDelivery(input, commonActions({
+    async check(ctx, command, receiptId) {
+      const result = await flow.check(ctx, command, receiptId);
+      return { ...result, diagnostics: { enabled: true, password: 'fixture-password', nested: [false, { message: 'visible ' + fakeApiSecret }] } };
+    },
+    async test(ctx) {
+      assert.equal(ctx.stage, 'Testing');
+      const fixed = ctx.fixedEvidence[0]!;
+      assert.equal(fixed.producer, 'ci_fixed');
+      assert.equal(fixed.exit_code, 0);
+      const qaResult = await verifiedResult(ctx);
+      return { ...qaResult, acceptance: [...qaResult.acceptance, {
+        ...qaResult.acceptance[0], acceptance_id: 'AC-2', producer: fixed.producer, evidence_ref: fixed.evidence_ref,
+      }] };
+    },
     async afterReport() { process.exit(crashExit); },
   }));
   throw new Error('Did not reach the persisted-report crash point');
@@ -167,7 +186,7 @@ export function registerDeliveryFaultCases() {
               if (error.code !== 'ENOENT') throw error;
               return buildId;
             });
-            return { candidateSha: await headSha(ctx.cwd), buildId: observed };
+            return { candidateSha: await fixtureHead(ctx.cwd), buildId: observed };
           },
           async test(ctx) {
             const captured = await verifiedResult(ctx);
@@ -213,13 +232,18 @@ export function registerDeliveryFaultCases() {
       const repo = await mkdtemp(join(tmpdir(), 'agent-workflow-crash-checkpoint-'));
       t.after(() => rm(repo, { recursive: true, force: true }));
       const { base, candidate } = await seedFixture(repo);
-      const first = { ...input('crash-after-report'), repo, baseSha: base, candidateSha: candidate,
-        approval: { specRevision: base, designRef: design } };
+      const initial = input('crash-after-report');
+      const first = { ...initial, repo, baseSha: base, candidateSha: candidate, fixedCheckCommands: ['self'],
+        approval: { specRevision: base, designRef: design }, task: { ...initial.task,
+          acceptance: [...initial.task.acceptance!, { id: 'AC-2', description: 'Fixed diff check succeeds', required: true }],
+        } };
       const dir = await new FileStateStore(repo).artifactDirectory(first.runId!);
       const launch = join(dir, 'fixture-launch.json');
       await writeFile(launch, JSON.stringify(first));
       const child = await runProcess({
-        binary: process.execPath, cwd: repo, env: childEnv, timeoutMs: 10_000,
+        binary: process.execPath, cwd: repo, timeoutMs: 10_000,
+        env: { ...childEnv, SERVER_AUTHORIZATION_ENABLED_ASK_TO_USE: 'false', AUTH_TOKEN_MODE: 'true',
+          API_SECRET_KEY: fakeApiSecret },
         args: ['--disable-warning=ExperimentalWarning', '--experimental-strip-types',
           selfPath, 'crash-after-real-report', launch],
       });
@@ -235,6 +259,21 @@ export function registerDeliveryFaultCases() {
       assert.equal(validated.tested_commit, candidate);
       assert.equal(validated.status, 'passed');
       assert.match(validated.acceptance[0].evidence_ref, /^supplement-/);
+      assert.match(validated.acceptance[1].evidence_ref, /^fixed-/);
+      const { proofs } = JSON.parse(await readFile(join(dir, 'result-seal.json'), 'utf8'));
+      assert.deepEqual(proofs, Object.fromEntries(validated.acceptance.map(
+        (entry: {evidence_ref: string; producer: string}) => [entry.evidence_ref, entry.producer])));
+      for (const { evidence_ref, producer } of validated.acceptance) {
+        const body = await readFile(join(dir, evidence_ref), 'utf8');
+        const receipt = JSON.parse(body);
+        assert.equal(receipt.timedOut, false);
+        assert.equal(receipt.aborted, false);
+        assert.equal(receipt.candidateSha, candidate);
+        assert.deepEqual(receipt.diagnostics, { enabled: true, password: '[REDACTED]', nested: [false, { message: 'visible [REDACTED]' }] });
+        assert(!body.includes(fakeApiSecret));
+        if (producer === 'qa_supplement') assert.match(receipt.stdout, /competing registrations cannot exceed/);
+        else assert.equal(receipt.exitCode, 0);
+      }
       let mergeChecks = 0;
       const resumed = await runDelivery({ ...first, candidateSha: undefined, resumeStage: 'Testing' }, commonActions({
         async check() { assert.fail('the confirmed self-check or supplement must not run again'); },

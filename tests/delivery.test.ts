@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { fixtureHead } from './fixture-head.ts';
 import { randomUUID } from 'node:crypto';
 import { access, appendFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
@@ -6,7 +7,7 @@ import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { runProcess } from '../dist/adapters/process-tree.js';
 import {
-  runDelivery, type DeliveryActions, type DeliveryInput, type QaContext, type Supplement,
+  assertPassingDeliveryEvidence, runDelivery, type DeliveryActions, type DeliveryInput, type QaContext, type Supplement,
 } from '../dist/engine/runner-delivery.js';
 import { FileStateStore } from '../dist/engine/store.js';
 import { LocalExecutor } from '../dist/executors/local.js';
@@ -107,10 +108,10 @@ function actions(overrides: Partial<DeliveryActions> = {}): DeliveryActions {
       return developer;
     },
     async inspectEnvironment(ctx) {
-      return { candidateSha: await headSha(ctx.cwd), buildId };
+      return { candidateSha: await fixtureHead(ctx.cwd), buildId };
     },
     async check(ctx, commandId, clientRequestId) {
-      const candidateSha = await headSha(ctx.cwd);
+      const candidateSha = await fixtureHead(ctx.cwd);
       assert.equal(candidateSha, ctx.candidateSha);
       return executor.execute({ projectRoot: ctx.cwd, commandId, clientRequestId, candidateSha, timeoutMs: 5_000 });
     },
@@ -170,6 +171,45 @@ describe('isolated demo receipt delivery', { concurrency: 5 }, () => {
     assert.equal(await readFile(join(repo, 'my-untracked-draft.txt'), 'utf8'), 'Keep this outside automation.');
     await assert.rejects(access(devPath!), { code: 'ENOENT' });
     await assert.rejects(access(qaPath!), { code: 'ENOENT' });
+  });
+
+  test('fixed-only proof passes, while forged or mislabelled QA evidence cannot pass', async () => {
+    const options = { ...input('fixed-evidence-provenance'), fixedCheckCommands: ['fixed'] };
+    const flow = actions();
+    const fixedChecks: { sha: string; stage: string }[] = [];
+    const verdict = await runDelivery(options, {
+      ...flow,
+      async check(ctx, command, requestId) {
+        if (command === 'fixed') fixedChecks.push({ sha: ctx.candidateSha, stage: ctx.stage });
+        return flow.check(ctx, command, requestId);
+      },
+      async test(ctx) {
+        assert.equal(ctx.fixedEvidence.length, 1);
+        const fixed = ctx.fixedEvidence[0]!;
+        assert.equal(fixed.producer, 'ci_fixed');
+        const receipt = JSON.parse(await readFile(join(ctx.evidenceRoot, fixed.evidence_ref), 'utf8'));
+        assert.match(receipt.stdout, /competing registrations cannot exceed/);
+        assert.equal(receipt.candidateSha, ctx.candidateSha);
+        const base = passed(ctx, { ...fixed, producer: 'qa_supplement' });
+        const entry = base.acceptance[0]!;
+        const version = (producer: string, evidence_ref: string) => ({
+          ...base, acceptance: [{ ...entry, producer, evidence_ref }],
+        });
+        const gate = {
+          candidateSha: ctx.candidateSha, expectedBuildId: ctx.buildId, requiredAcceptanceIds: ['AC-1'],
+          evidenceRoot: ctx.evidenceRoot, requestId: ctx.requestId,
+        };
+        const registry = new Map([[fixed.evidence_ref, fixed.producer]]);
+        await access(join(ctx.evidenceRoot, 'handoff.json'));
+        await assert.rejects(assertPassingDeliveryEvidence(version('ci_fixed', 'handoff.json'), gate, registry), /Unissued QA evidence/);
+        await assert.rejects(assertPassingDeliveryEvidence(version('qa_supplement', fixed.evidence_ref), gate, registry), /mismatched producer/);
+        await assert.rejects(assertPassingDeliveryEvidence(version('dev_self_check', fixed.evidence_ref), gate, registry), /lacks independent evidence/);
+        return version('ci_fixed', fixed.evidence_ref);
+      },
+    });
+    assert.equal(verdict.stage, 'AwaitingMerge', verdict.reason);
+    assert.equal(verdict.passedQaSha, verdict.candidateSha);
+    assert.deepEqual(fixedChecks, [{ sha: verdict.candidateSha, stage: 'ReadyForTest' }]);
   });
 
   for (const [kind, path, normal, faulty, stage] of [

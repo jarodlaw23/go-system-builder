@@ -32,7 +32,9 @@ const isWindows = process.platform === 'win32';
 
 export function environmentSecrets(env: NodeJS.ProcessEnv = process.env): string[] {
   return Object.entries(env).flatMap(([key, value]) =>
-    value && value.length >= 4 && /token|password|passwd|secret|api_?key|credential|authorization/i.test(key)
+    value && value.length >= 8 && /token|password|passwd|secret|api_?key|credential|authorization/i.test(key)
+      && !/(?:^|_)(?:enabled(?:_|$)|mode$|flag$)/i.test(key)
+      && !/^(?:true|false|yes|no|on|off|null|none|enabled|disabled|undefined)$/i.test(value.trim())
       ? [value]
       : []
   );

@@ -38,7 +38,7 @@
         "AwaitingMerge", "Paused", "PausedRedline", "PausedDesign", "Cancelled", "Done"
       ]
     },
-    "paused_from_stage": { "enum": ["StaticGating", "SelfChecking", "Testing"] }
+    "paused_from_stage": { "enum": ["Developing", "StaticGating", "SelfChecking", "Testing", "FixingProduct", "FixingTest"] }
   },
   "if": { "required": ["status"], "properties": { "status": { "const": "Paused" } } },
   "then": { "required": ["paused_from_stage"] },

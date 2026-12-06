@@ -18,7 +18,7 @@ import { LocalTaskBackend, type DesignApproval, type TaskSpec } from '../integra
 export interface DeliveryRecipe {
   planKey: string; developProfile: string; testProfile: string; fixProfile?: string;
   baseSha: string; candidateSha?: string; developer?: DeliveryInput['developer'];
-  mergeRef: string; selfCheckCommand: string; supplementCommands: string[];
+  mergeRef: string; selfCheckCommand: string; supplementCommands: string[]; fixedCheckCommands?: string[];
   allowedFiles?: string[];
 }
 
@@ -83,7 +83,8 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     fix: recipe.fixProfile ? (ctx, _kind, paths) => edit(ctx, 'fix', recipe.fixProfile!, paths) : undefined,
     async check(ctx, command, clientId) {
       if (!(executor instanceof SSHExecutor)) return executor.execute(connection(ctx, command, clientId));
-      if (ctx.stage !== 'SelfChecking' && ctx.stage !== 'Testing') throw new Error('Unexpected remote stage');
+      const stage = ctx.stage === 'ReadyForTest' ? 'Testing' : ctx.stage;
+      if (stage !== 'SelfChecking' && stage !== 'Testing') throw new Error('Unexpected remote stage');
       const request = connection(ctx, command, clientId);
       const transport: RemoteIntentTransport = {
         async launch() {
@@ -95,7 +96,8 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         query: () => executor.query(request),
       };
       const intent = await runRemoteIntent(repo, ctx.runId, {
-        candidateSha: ctx.candidateSha, commandId: command, clientRequestId: clientId, stage: ctx.stage, resumePaused: true,
+        candidateSha: ctx.candidateSha, commandId: ctx.stage === 'ReadyForTest' ? clientId : command,
+        clientRequestId: clientId, stage, resumePaused: true,
       }, transport, ctx.lease);
       return { candidateSha: intent.candidateSha, clientRequestId: intent.clientRequestId,
         exitCode: intent.exitCode ?? null, signal: null, timedOut: false, aborted: ctx.signal?.aborted ?? false,
@@ -104,14 +106,18 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     },
     async cancelRemote(state) {
       if (!(executor instanceof SSHExecutor) || !state.requestId) return;
-      const entries: [RemoteIntentRequest['stage'], readonly string[]][] = [
+      const entries: [RemoteIntentRequest['stage'] | 'ReadyForTest', readonly string[]][] = [
         ['SelfChecking', [recipe.selfCheckCommand]], ['Testing', recipe.supplementCommands],
+        ['ReadyForTest', recipe.fixedCheckCommands ?? []],
       ];
       for (const [stage, commands] of entries) {
-        await Promise.all(commands.map(commandId => cancelRemoteIntent(repo, state.runId, {
-          candidateSha: state.candidateSha, commandId, stage,
-          clientRequestId: deliveryClientId(state.requestId!, stage, commandId),
-        }, { cancel: (identity, jobId) => executor.cancel({ ...identity, projectRoot: repo, timeoutMs: 5000 }, jobId) })));
+        await Promise.all(commands.map(command => {
+          const clientRequestId = deliveryClientId(state.requestId!, stage, command);
+          return cancelRemoteIntent(repo, state.runId, {
+            candidateSha: state.candidateSha, commandId: stage === 'ReadyForTest' ? clientRequestId : command,
+            stage: stage === 'ReadyForTest' ? 'Testing' : stage, clientRequestId,
+          }, { cancel: (identity, jobId) => executor.cancel({ ...identity, projectRoot: repo, timeoutMs: 5000 }, jobId) });
+        }));
       }
     },
     async prepareEnvironment(ctx) {
@@ -135,20 +141,22 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     async test(ctx) {
       const route = routeTest({ risks: ctx.task.risks, supplementCommandIds: recipe.supplementCommands,
         requiredAcceptanceIds: ctx.task.acceptance?.filter(ac => ac.required).map(ac => ac.id) ?? [] });
-      const report = (evidence: object[]) => invoke(ctx, recipe.testProfile, 'test', {
-        instructions: evidence.length ? 'Return result.schema.json outcome and reference provided receipts for verified AC.'
-          : 'Return result.schema.json outcome or JSON {supplement_commands:[...]} selecting only configured IDs.',
-        route, build_id: ctx.buildId, session_id: ctx.sessionId, evidence,
-        producer: 'qa_supplement',
-      });
-      let reply = await report([]);
+      const report = async (proofs: readonly { evidence_ref: string }[], allowSupplement: boolean) => {
+        const evidence = await loadEvidence(ctx.evidenceRoot,
+          proofs.map(proof => ({ level: 1, path: proof.evidence_ref })), route.evidenceLevel);
+        return invoke(ctx, recipe.testProfile, 'test', {
+          instructions: 'Return a result.schema.json outcome. For passing ACs use the exact producer and evidence_ref of the provided receipts.' +
+            (allowSupplement ? ' If more evidence is needed, return JSON {supplement_commands:[...]} selecting only configured IDs.' : ''),
+          route, build_id: ctx.buildId, session_id: ctx.sessionId, evidence: [...proofs, ...evidence],
+        });
+      };
+      let reply = await report(ctx.fixedEvidence, true);
       if (Array.isArray(reply.body?.supplement_commands)) {
         const ids = reply.body.supplement_commands as unknown[];
         if (!ids.length || ids.some(id => typeof id !== 'string') || ids.length > 16) throw new Error('Invalid supplement request');
         const proofs = [];
         for (const id of [...new Set(ids as string[])]) proofs.push(await ctx.supplement(id, ctx.candidateSha));
-        const evidence = await loadEvidence(ctx.evidenceRoot, proofs.map(proof => ({ level: 1, path: proof.evidence_ref })), route.evidenceLevel);
-        reply = await report([...proofs, ...evidence]);
+        reply = await report([...ctx.fixedEvidence, ...proofs], false);
       }
       return { ...reply.body, ...reply.identity };
     },

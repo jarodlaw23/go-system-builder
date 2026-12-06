@@ -1,12 +1,12 @@
 import { realpath } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { resolve } from 'node:path';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { loadConfig, readData } from '../config/loader.js';
 import { consumeTestRequest, dispatchOnce, type Consume, type TestNote, type TestRequest } from '../engine/dispatcher.js';
 import { requestLeaseCancellation, withLease } from '../engine/lease.js';
 import { type DeliveryInput, type DeliveryState, runDelivery } from '../engine/runner-delivery.js';
-import { isTerminal, transition } from '../engine/state-machine.js';
+import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
 import { FileStateStore } from '../engine/store.js';
 import { git } from '../integrations/git.js';
 import { LocalTaskBackend } from '../integrations/task-backend.js';
@@ -99,6 +99,21 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
   if (command === 'approve' && values.merge) {
     return withLease(repo, runId, async lease => {
       const state = await read();
+      const backend = new LocalTaskBackend(repo);
+      if (state.stage === 'Done') {
+        // A durable merge confirmation can outlive a failed task-store update.
+        const approved = await backend.get(saved.recipe.planKey);
+        const manifest = await store.readArtifact(runId, 'delivery-input.json');
+        if (!approved || !manifest || state.qa !== 'passed' || !state.passedQaSha ||
+            state.candidateSha !== state.passedQaSha || state.history.at(-1) !== 'Done' ||
+            state.specRevision !== approved.approval.specRevision ||
+            !isDeepStrictEqual(JSON.parse(manifest).task, approved.task)) {
+          throw new Error('Completed merge no longer matches the approved task');
+        }
+        await lease.fenced(() => backend.markDone(saved.recipe.planKey));
+        console.log(JSON.stringify(state));
+        return state.exitCode;
+      }
       if (state.stage !== 'AwaitingMerge') throw new Error('An independent QA pass is required');
       const { actions } = await deliveryRecipe(repo, config, saved.recipe);
       const live = await actions.mergeHead(state.candidateSha);
@@ -108,6 +123,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       await lease.fenced(async () => {
         if (stage === 'StaticGating') await git(repo, ['update-ref', `refs/agent-workflow/runs/${runId}`, next.candidateSha]);
         await save(next, stage, lease.fencing_token);
+        if (stage === 'Done') await backend.markDone(saved.recipe.planKey);
       });
       console.log(JSON.stringify(next));
       return next.exitCode;
@@ -117,7 +133,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
   const resumeStage = command === 'submit' ? 'StaticGating' : values.to ??
     (state.stage === 'Paused' ? state.paused_from_stage : state.stage === 'PausedDesign' ? 'ReadyForDev' :
       state.stage === 'PausedRedline' ? 'StaticGating' : state.stage === 'ReadyForTest' ? 'Testing' : state.stage);
-  if (resumeStage !== 'StaticGating' && resumeStage !== 'SelfChecking' && resumeStage !== 'Testing' && resumeStage !== 'ReadyForDev') {
+  if (!isPauseSource(resumeStage) && resumeStage !== 'ReadyForDev') {
     throw new Error('This stage requires operator review before resuming');
   }
   if (command === 'submit' && !values.commit) throw new Error('Submit requires a new --commit SHA');
