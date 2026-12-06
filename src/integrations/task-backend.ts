@@ -1,0 +1,168 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { validateContract } from '../contracts/validator.js';
+import { designGate, type DesignApproval, type TestDiffJustification } from '../engine/gates.js';
+import type { DesignDepth } from '../engine/router.js';
+import type { WorkflowTask } from '../types/index.js';
+
+export type { DesignApproval } from '../engine/gates.js';
+export interface TaskSpec extends WorkflowTask {
+  depth: DesignDepth;
+  title?: string;
+  description?: string;
+  risks: string[];
+  depends_on: string[];
+  write_paths: string[];
+  spec_revision?: string;
+  test_diff_justification?: Omit<TestDiffJustification, 'approved'>;
+}
+export interface LocalTask {
+  id: string;
+  approval: DesignApproval;
+  task: TaskSpec;
+  stage: 'stage:ready-dev' | 'stage:done';
+}
+export interface TaskBackend {
+  syncPlanByKey(approval: DesignApproval, tasks: readonly TaskSpec[]): Promise<LocalTask[]>;
+  get(planKey: string): Promise<LocalTask | undefined>;
+  assertReady(planKey: string): Promise<LocalTask>;
+  markDone(planKey: string): Promise<void>;
+}
+
+function checkGraph(tasks: Map<string, LocalTask>): void {
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  function visit(key: string) {
+    if (visiting.has(key)) throw new Error(`Cyclic depends_on at ${key}`);
+    if (visited.has(key)) return;
+    const item = tasks.get(key);
+    if (!item) throw new Error(`Unknown dependency: ${key}`);
+    visiting.add(key);
+    for (const dependency of item.task.depends_on) visit(dependency);
+    visiting.delete(key);
+    visited.add(key);
+  }
+  for (const key of tasks.keys()) visit(key);
+}
+
+function ready(tasks: LocalTask[], planKey: string): LocalTask {
+  const item = tasks.find(entry => entry.task.plan_key === planKey);
+  if (!item || item.stage !== 'stage:ready-dev') throw new Error(`Task is not ready: ${planKey}`);
+  for (const dependency of item.task.depends_on) {
+    if (!tasks.some(entry => entry.task.plan_key === dependency && entry.stage === 'stage:done')) {
+      throw new Error(`Task ${planKey} is waiting on ${dependency}`);
+    }
+  }
+  return item;
+}
+
+export class LocalTaskBackend implements TaskBackend {
+  constructor(private readonly projectRoot: string) {}
+
+  private async directory(create: boolean): Promise<string | undefined> {
+    let current = await realpath(this.projectRoot);
+    for (const name of ['.agent-runtime', 'tasks']) {
+      current = join(current, name);
+      try {
+        if (create) await mkdir(current, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'EEXIST') throw error;
+        });
+        if (!(await lstat(current)).isDirectory()) throw new Error('Unsafe local task directory');
+      } catch (error) {
+        if (!create && (error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw error;
+      }
+    }
+    return current;
+  }
+
+  async list(): Promise<LocalTask[]> {
+    const dir = await this.directory(false);
+    if (!dir) return [];
+    const path = join(dir, 'tasks.json');
+    let file;
+    try {
+      if (!(await lstat(path)).isFile()) throw new Error('Unsafe local task state');
+      file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+      const info = await file.stat();
+      if (!info.isFile() || info.nlink !== 1) throw new Error('Unsafe local task state');
+      return JSON.parse(await file.readFile('utf8')) as LocalTask[];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    } finally {
+      await file?.close();
+    }
+  }
+
+  private async update<T>(change: (entries: LocalTask[]) => { entries: LocalTask[]; result: T }): Promise<T> {
+    const dir = (await this.directory(true))!;
+    const lock = join(dir, 'writing');
+    await mkdir(lock, { mode: 0o700 });
+    const temporary = join(lock, randomUUID());
+    try {
+      const before = await this.list();
+      const { entries, result } = change(structuredClone(before));
+      if (!isDeepStrictEqual(entries, before)) {
+        await writeFile(temporary, JSON.stringify(entries, null, 2) + '\n', { mode: 0o600, flag: 'wx', flush: true });
+        await rename(temporary, join(dir, 'tasks.json'));
+      }
+      return result;
+    } finally {
+      await rm(lock, { recursive: true, force: true });
+    }
+  }
+
+  async get(planKey: string): Promise<LocalTask | undefined> {
+    return (await this.list()).find(item => item.task.plan_key === planKey);
+  }
+
+  async assertReady(planKey: string): Promise<LocalTask> {
+    return ready(await this.list(), planKey);
+  }
+
+  async markDone(planKey: string): Promise<void> {
+    await this.update(entries => {
+      if (!entries.some(item => item.task.plan_key === planKey && item.stage === 'stage:done')) {
+        ready(entries, planKey).stage = 'stage:done';
+      }
+      return { entries, result: undefined };
+    });
+  }
+
+  async syncPlanByKey(approval: DesignApproval, tasks: readonly TaskSpec[]): Promise<LocalTask[]> {
+    await designGate(this.projectRoot, 'HEAD', approval);
+    const accepted = new Set<string>();
+    for (const task of tasks) {
+      validateContract('task', task);
+      if (accepted.has(task.plan_key)) throw new Error(`Duplicate plan_key: ${task.plan_key}`);
+      accepted.add(task.plan_key);
+      const ids = task.acceptance?.map(ac => ac.id) ?? [];
+      if (!task.acceptance?.some(ac => ac.required) || new Set(ids).size !== ids.length) {
+        throw new Error(`Task ${task.plan_key} needs unique acceptance IDs and a required AC`);
+      }
+      if (task.spec_revision && task.spec_revision !== approval.specRevision) {
+        throw new Error(`Task ${task.plan_key} has a different design revision`);
+      }
+    }
+    return this.update(entries => {
+      const indexed = new Map(entries.map(item => [item.task.plan_key, item]));
+      const result = tasks.map((input): LocalTask => {
+        const task = { ...input, spec_revision: approval.specRevision };
+        const existing = indexed.get(task.plan_key);
+        if (existing && isDeepStrictEqual(existing.task, task) && isDeepStrictEqual(existing.approval, approval)) {
+          return existing;
+        }
+        const id = existing?.id ?? createHash('sha256').update(task.plan_key).digest('hex').slice(0, 24);
+        const item: LocalTask = { id, approval, task, stage: 'stage:ready-dev' };
+        indexed.set(task.plan_key, item);
+        return item;
+      });
+      checkGraph(indexed);
+      return { entries: [...indexed.values()], result };
+    });
+  }
+}

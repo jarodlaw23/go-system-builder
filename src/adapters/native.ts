@@ -1,7 +1,8 @@
 import { constants } from 'node:fs';
-import { lstat, mkdtemp, open, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { assertIsolatedWorktree } from '../integrations/worktree.js';
 import type { RuntimeSpec } from '../types/index.js';
 import type { AgentRequest, AgentResult } from './interface.js';
 import { environmentSecrets, LOG_LIMIT_BYTES, REDACTED, redactText, runProcess } from './process-tree.js';
@@ -28,6 +29,22 @@ export function validateRequest(request: AgentRequest): void {
   if (redactText(request.prompt, environmentSecrets()) !== request.prompt) {
     throw new Error('Prompt contains unredacted sensitive text');
   }
+}
+
+/** Map the adapter's single recognized capability without accepting CLI flags from a model. */
+export async function nativeWriteAllowed(request: AgentRequest): Promise<boolean> {
+  const { allowed_tools: tools } = request.toolProfile;
+  if (tools.length === 0) return false;
+  if (tools.length !== 1 || tools[0] !== 'workspace-write') {
+    throw new Error('This native launcher supports an empty tool profile or the workspace-write capability');
+  }
+  if ((request.stage !== 'develop' && request.stage !== 'fix') || !request.worktreeRoot) {
+    throw new Error('Workspace writes require a develop/fix stage in an approved isolated worktree');
+  }
+  const root = await realpath(request.worktreeRoot);
+  if (await realpath(request.cwd) !== root) throw new Error('Agent cwd must equal the isolated worktree root');
+  await assertIsolatedWorktree(root);
+  return true;
 }
 
 export async function probeRuntime(runtime: RuntimeSpec, cwd: string): Promise<{ available: boolean; detail: string }> {

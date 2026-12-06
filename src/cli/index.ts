@@ -16,10 +16,12 @@ import { MockExecutionAdapter } from '../executors/mock.js';
 import { SSHExecutor } from '../executors/ssh.js';
 import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js';
 import { initProject } from './init.js';
+import { runWorkflowCommand } from './workflows.js';
 
 const usage = `agent-workflow doctor [--project DIR] [--global FILE] [--override FILE]
 agent-workflow validate CONTRACT FILE
 agent-workflow init|sync DIR [--dry-run]
+agent-workflow run design|delivery --request FILE [--project DIR]
 agent-workflow run --task FILE [--project DIR] [--global FILE] [--override FILE] [--profile NAME]
                    [--commit SHA] [--request-id ID] [--timeout-ms N] [--fixture FILE | --check ID]`;
 
@@ -187,6 +189,9 @@ async function main([command, ...argv]: string[]): Promise<number> {
     return 0;
   }
   if (command === 'doctor') return doctor(argv);
+  if (command === 'run' && (argv[0] === 'design' || argv[0] === 'delivery')) {
+    return runWorkflowCommand(argv[0], argv.slice(1));
+  }
   if (command === 'run') return run(argv);
   if (command === 'validate') {
     if (argv.length !== 2) throw new Error('validate requires CONTRACT FILE');

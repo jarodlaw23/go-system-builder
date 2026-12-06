@@ -641,6 +641,10 @@ go-system-builder/
   - 实现 `src/engine/runner-design.ts`（先审批锁 SHA 再 `plan_key` 幂等发布可执行任务）；
   - 实现 `src/engine/runner-delivery.ts`（串联 `develop → StaticGating → self_check → handoff → independent_test(含白名单补测) → 五态分流 → 有界 fix 重过 StaticGating → MR 合前 SHA 核对` + 输出 `run-summary.md`）。
 
+#### V0.2 实施边界
+
+保留 V0.1 的单次 `run --task`、Schema 和接入配置边界。双主工作流通过显式子命令进入。审批绑定已提交设计文档，开发和修复在隔离检出运行，独立 QA 重新检出候选提交。合前门禁复核实时本地引用，之后交人工。运行产物保存在 `.agent-runtime/`，候选由运行专用 Git ref 保留。暂停原因和候选版本可查，跨进程恢复和远程对账安排在 V0.3。
+
 #### V0.2 硬验收标准（在 `examples/demo-receipt-app/` 单机实证）
 - [ ] 简单文案走短路径，高风险收款自动升格加载 DDD/DB/安全参考；审批后 `plan_key` 幂等拆单零重复；
 - [ ] 主工作区保留未提交草稿时，自动任务在隔离 Worktree 完成执行，主工作区毫发无损；

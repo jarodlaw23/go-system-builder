@@ -1,5 +1,6 @@
 import { realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, win32 } from 'node:path';
+import { assertCommandAllowed } from '../engine/policy.js';
 import { runProcess } from '../adapters/process-tree.js';
 import {
   executionIdentity,
@@ -42,6 +43,7 @@ export class LocalExecutor implements ExecutionAdapter {
       binary = await realpath(resolve(root, binary));
       assertContained(root, binary);
     }
+    assertCommandAllowed(binary, command.args);
     return {
       ...await this.runner({
         binary,

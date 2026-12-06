@@ -70,7 +70,29 @@ export class FileStateStore {
   }
 
   async writeState(runId: string, state: unknown): Promise<void> {
-    const contents = jsonLine(state);
+    await this.writeArtifact(runId, 'state.json', jsonLine(state));
+  }
+
+  async artifactDirectory(runId: string): Promise<string> {
+    const directory = await this.runDirectory(runId, true);
+    if (!directory) throw new Error('Unable to create run directory');
+    return directory;
+  }
+
+  async readArtifact(runId: string, name: string): Promise<string | undefined> {
+    this.assertArtifactName(name);
+    const directory = await this.runDirectory(runId, false);
+    return directory ? readText(join(directory, name)) : undefined;
+  }
+
+  private assertArtifactName(name: string): void {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name) || name.endsWith('.') || name.includes('\n')) {
+      throw new Error('Invalid artifact name');
+    }
+  }
+
+  async writeArtifact(runId: string, name: string, contents: string): Promise<void> {
+    this.assertArtifactName(name);
     const directory = await this.runDirectory(runId, true);
     if (!directory) throw new Error('Unable to create run directory');
     const scratch = await mkdtemp(join(directory, '.state-'));
@@ -83,7 +105,7 @@ export class FileStateStore {
       } finally {
         await file.close();
       }
-      await rename(temporary, join(directory, 'state.json'));
+      await rename(temporary, join(directory, name));
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }

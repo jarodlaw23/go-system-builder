@@ -10,6 +10,8 @@ export interface AgentRequest {
   outputPath: string;
   timeoutMs: number;
   signal?: AbortSignal;
+  stage?: 'design' | 'develop' | 'fix' | 'test' | 'review';
+  worktreeRoot?: string;
   mockFileOut?: string;
 }
 

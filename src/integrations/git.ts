@@ -1,0 +1,120 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { environmentSecrets, redactText } from '../adapters/process-tree.js';
+
+const exec = promisify(execFile);
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
+export const isSha = (value: string): boolean => /^[a-f0-9]{40}$/.test(value) && value.length === 40;
+
+function safeGitEnv(): NodeJS.ProcessEnv {
+  // Git control variables must not redirect the index, repository, or object reads.
+  return {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))),
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: nullDevice,
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_ALLOW_PROTOCOL: '',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_LFS_SKIP_SMUDGE: '1',
+    GIT_OPTIONAL_LOCKS: '0',
+    LC_ALL: 'C',
+  };
+}
+
+export async function git(repo: string, args: readonly string[], options?: { signal?: AbortSignal }): Promise<string> {
+  const prefix = [
+    '--no-pager', '-c', `core.hooksPath=${nullDevice}`, '-c', 'core.fsmonitor=false',
+    '-c', 'core.quotePath=false',
+  ];
+  let stdout: Buffer;
+  try {
+    ({ stdout } = await exec('git', [...prefix, ...args], {
+      cwd: repo, shell: false, env: safeGitEnv(), encoding: 'buffer',
+      windowsHide: true, timeout: 30_000, maxBuffer: 16 * 1024 * 1024, signal: options?.signal,
+    }));
+  } catch (error) {
+    const failure = error as { stderr?: Buffer; code?: number | string; signal?: string };
+    const summary = redactText(failure.stderr?.toString('utf8').trim() ?? '', environmentSecrets()).slice(0, 4096);
+    throw new Error(`Git ${args[0] ?? 'operation'} failed (${failure.code ?? failure.signal ?? 'unknown'})${summary ? ': ' + summary : ''}`);
+  }
+  try {
+    return utf8.decode(stdout);
+  } catch {
+    throw new Error(`Git ${args[0] ?? 'operation'} returned invalid UTF-8`);
+  }
+}
+
+export async function resolveCommit(repo: string, ref: string): Promise<string> {
+  if (typeof ref !== 'string' || !ref || ref.includes('\0')) throw new Error('Git commit reference required');
+  const sha = (await git(repo, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])).trim();
+  if (!isSha(sha)) throw new Error('Expected a full 40-character Git SHA');
+  return sha;
+}
+
+export function headSha(repo: string): Promise<string> {
+  return resolveCommit(repo, 'HEAD');
+}
+
+export async function checkoutSha(repo: string, sha: string): Promise<void> {
+  if (!isSha(sha)) throw new Error('Checkout requires a full candidate SHA');
+  await git(repo, ['checkout', '--detach', await resolveCommit(repo, sha)]);
+}
+
+export async function assertDescendant(repo: string, base: string, head: string): Promise<void> {
+  const [from, to] = await Promise.all([resolveCommit(repo, base), resolveCommit(repo, head)]);
+  await git(repo, ['merge-base', '--is-ancestor', from, to]);
+}
+
+export async function assertCleanWorktree(repo: string): Promise<void> {
+  const status = await git(repo, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+  if (status !== '') throw new Error('Candidate worktree contains uncommitted changes');
+}
+
+async function commitArg(repo: string, ref: string): Promise<string> {
+  // The consuming command verifies the exact object itself; avoid a separate process for locked SHAs.
+  return (isSha(ref) ? ref : await resolveCommit(repo, ref)) + '^{commit}';
+}
+
+export interface GitDiffEntry { status: string; path: string }
+
+export async function gitDiffEntries(repo: string, base: string, head: string): Promise<GitDiffEntry[]> {
+  const [from, to] = await Promise.all([commitArg(repo, base), commitArg(repo, head)]);
+  const output = await git(repo, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames',
+    '--ignore-submodules=none', '--name-status', '-z', from, to, '--']);
+  if (!output) return [];
+  const parts = output.split('\0');
+  if (parts.pop() !== '' || parts.length % 2 !== 0) throw new Error('Invalid Git name-status response');
+  const entries: GitDiffEntry[] = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const status = parts[i]!;
+    const path = parts[i + 1]!;
+    if (!/^[ADMTUXB]$/.test(status) || !path) throw new Error('Unsupported Git diff entry');
+    entries.push({ status, path });
+  }
+  return entries;
+}
+
+function expectProjectPath(path: string): void {
+  if (!path || /[\\\x00]/.test(path) || path.split('/').some(part => part === '' || part === '..' || part === '.')) {
+    throw new Error('Expected a repository-relative path');
+  }
+}
+
+export async function fileAt(repo: string, ref: string, path: string): Promise<string | undefined> {
+  expectProjectPath(path);
+  const sha = await commitArg(repo, ref);
+  const entry = await git(repo, ['ls-tree', '-z', '--full-tree', sha, '--', `:(literal)${path}`]);
+  if (entry === '') return undefined;
+  const tab = entry.indexOf('\t');
+  const header = /^(?:100644|100755) blob ([a-f0-9]{40})$/.exec(entry.slice(0, tab));
+  if (!header?.[1] || entry.slice(tab + 1) !== path + '\0') throw new Error('Expected a regular committed file');
+  return git(repo, ['cat-file', 'blob', header[1]]);
+}
+
+export async function readBlob(repo: string, ref: string, path: string): Promise<string> {
+  const text = await fileAt(repo, ref, path);
+  if (text === undefined) throw new Error('Committed file is missing');
+  return text;
+}

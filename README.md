@@ -48,10 +48,18 @@ RUN_REAL_CLI_TESTS=1 REAL_CODEX_MODEL="$CODEX_MODEL_ID" REAL_CLAUDE_MODEL="$CLAU
   node --experimental-strip-types --test --test-name-pattern 'Codex and Claude File-Out' tests/real-cli-smoke.test.ts
 ```
 
+## 单机双主工作流
+
+`agent-workflow run design --request design.json --project DIR` 先给出任务路由与适用参考。设计请求包含 `tasks` 和可选的 `approval: {specRevision, designRef}`。人工核对已提交的文档后以同一请求加 `--approve` 发布本地任务。重复批准同一 `plan_key` 更新原任务。
+
+`agent-workflow run delivery --request delivery.json --project DIR` 消费已批准任务。请求使用 `planKey`、`baseSha`、`mergeRef`（本地候选分支引用）、`developProfile`、`testProfile`、`selfCheckCommand` 和 `supplementCommands`。可选 `fixProfile`，也可传已提交的 `candidateSha` 和 `developer` 直接进入静态门禁。交付使用隔离工作区、本地 Execution Target 和 `isolated_test` Environment Target；环境的 `verify_identity` 必须输出 `{candidate_sha, build_id}`。开发与修复使用明确配置的写入权限，独立 QA 可请求同一候选 SHA 的白名单补测。
+
+在 `.agent-runtime/runs/<run-id>/run-summary.md` 查看结果。合前 gate 核对 `mergeRef` 的实时 SHA。测试和验收报告仅适用于其绑定的候选提交。
+
 ## 文档和里程碑
 
 - [现行执行计划](docs/plans/active-v0-execution-plan.md)列出各阶段规格与硬验收。[架构蓝图](docs/architecture/framework-blueprint.md)包含数据流与时序图，[核心决策](docs/decisions/ADR-001-core-decisions.md)记录定稿取舍。
-- [能力矩阵](docs/capability-matrix.md)区分本机只读实测与待验证的能力。V0.1 可使用 `agent-workflow init/sync`。设计审批、交付工作流、自动调度和 GitLab 联动按执行计划分阶段实施。
+- [能力矩阵](docs/capability-matrix.md)区分本机只读实测与待验证的能力。V0.1 可使用 `agent-workflow init/sync`。V0.2 提供本地设计审批和单机交付。自动调度和 GitLab 联动按执行计划分阶段实施。
 - [原始终审](docs/plans/2026-12-06-final-execution-plan-v3.md)与[历史草案](docs/plans/archive/)供追溯。旧框架在 `upstream-v0.3.2-workflow` 的 `0bea691fade6bd7dfccbb543dd26dfb14f57d854` 历史提交中备查。
 
 宿主文档见 [Codex Skills](https://developers.openai.com/codex/skills) 和 [Claude Code Skills](https://code.claude.com/docs/en/skills)。
