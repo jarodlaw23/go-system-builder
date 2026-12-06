@@ -3,9 +3,10 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { processEnvironment } from '../dist/adapters/process-tree.js';
 import { initProject } from '../dist/cli/init.js';
-import { isAllowedTrigger, loadConfig, readData } from '../dist/config/loader.js';
-import { validateAcceptance, validateContract, type ContractName } from '../dist/contracts/validator.js';
+import { isAllowedTrigger, loadConfig, loadTaskBackendConfig, readData } from '../dist/config/loader.js';
+import { validateAcceptance, validateContract, validateGitLabTarget, type ContractName } from '../dist/contracts/validator.js';
 import { buildPrompt } from '../dist/engine/prompt-builder.js';
 
 const sha = 'a'.repeat(40);
@@ -52,6 +53,62 @@ async function fixture(t: { after: (callback: () => Promise<void>) => void }) {
   t.after(() => rm(root, { recursive: true, force: true }));
   return root;
 }
+
+const gitlabSettings = {
+  api_base_url: 'http://127.0.0.1:8000/api/v4', project_id: 'example%2Fproject',
+  token_env: 'WORKFLOW_GATE_TEST_MAIN', timeout_ms: 5000,
+};
+const gitlabTarget = {
+  ...gitlabSettings, kind: 'gitlab-ci', token_env: 'WORKFLOW_GATE_TEST_CI',
+  ref: 'fixtures/workflow', job_name: 'test:verify',
+  artifact_paths: [{ path: 'workflow/receipt.json', level: 1 }, { path: 'workflow/trace.txt', level: 3 }],
+};
+
+test('the GitLab CI and backend contracts require safe endpoints, identifiers and layered artifact paths', () => {
+  const effective = {
+    ...config, gitlab: gitlabSettings, auto_fix: false,
+    execution_targets: { ...projectExamples.execution_targets as object, ci: gitlabTarget },
+  };
+  validateContract('agent-config', effective);
+  validateGitLabTarget({ ...gitlabTarget, api_base_url: 'https://gitlab.example.invalid/api/v4', project_id: 21 });
+  for (const invalid of [
+    { kind: 'gitlab-ci' },
+    { ...gitlabTarget, api_base_url: 'http://localhost.example.invalid/api/v4' },
+    { ...gitlabTarget, api_base_url: 'https://user:password@gitlab.example.invalid/api/v4' },
+    { ...gitlabTarget, project_id: 'example%2F..%2Fproject' },
+    { ...gitlabTarget, api_base_url: 'https://gitlab.example.invalid/api/../v4' },
+    { ...gitlabTarget, ref: '../main' },
+    { ...gitlabTarget, job_name: 'unsafe/job' },
+    { ...gitlabTarget, artifact_paths: [{ path: 'workflow/../receipt.json', level: 1 }] },
+    { ...gitlabTarget, artifact_paths: [{ path: 'workflow/receipt.json', level: 4 }] },
+    { ...gitlabTarget, token_env: 'WRONG-VAR-NAME' },
+    { ...gitlabTarget, token: 'plain-value' },
+  ]) assert.throws(() => validateGitLabTarget(invalid), /Invalid GitLab CI target configuration/);
+  assert.throws(() => validateContract('agent-config', { ...effective, auto_fix: 'false' }), /Invalid agent-config/);
+  assert.throws(() => validateContract('agent-config', {
+    ...effective, gitlab: { ...gitlabSettings, timeout_ms: 120_001 },
+  }), /Invalid agent-config/);
+});
+
+test('GitLab config loading keeps local approval compatible and protects credentials by environment name', async t => {
+  const projectRoot = await fixture(t);
+  const globalPath = join(projectRoot, 'global.json');
+  const paths = { projectRoot, globalPath };
+  await writeFile(globalPath, '{}');
+  assert.deepEqual(await loadTaskBackendConfig(paths), {});
+  await writeFile(globalPath, JSON.stringify({ gitlab: gitlabSettings }));
+  assert.deepEqual(await loadTaskBackendConfig(paths), { gitlab: gitlabSettings });
+  await assert.rejects(loadConfig(paths), /Invalid agent-config/);
+  await writeFile(globalPath, JSON.stringify({
+    ...config, gitlab: gitlabSettings, auto_fix: false,
+    execution_targets: { ...projectExamples.execution_targets as object, ci: gitlabTarget },
+  }));
+  const loaded = await loadConfig(paths);
+  assert.equal(loaded.config.auto_fix, false);
+  assert.deepEqual(processEnvironment({
+    WORKFLOW_GATE_TEST_MAIN: 'first', WORKFLOW_GATE_TEST_CI: 'second', UNRELATED: 'preserved',
+  }), { UNRELATED: 'preserved' });
+});
 
 test('passed acceptance requires the approved SHA, existing evidence and an independent producer', async t => {
   const root = await fixture(t);

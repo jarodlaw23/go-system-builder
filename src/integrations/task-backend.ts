@@ -23,7 +23,7 @@ export interface LocalTask {
   id: string;
   approval: DesignApproval;
   task: TaskSpec;
-  stage: 'stage:ready-dev' | 'stage:done';
+  stage: `stage:${string}`;
 }
 export interface TaskBackend {
   syncPlanByKey(approval: DesignApproval, tasks: readonly TaskSpec[]): Promise<LocalTask[]>;
@@ -32,7 +32,7 @@ export interface TaskBackend {
   markDone(planKey: string): Promise<void>;
 }
 
-function checkGraph(tasks: Map<string, LocalTask>): void {
+export function checkGraph(tasks: Map<string, LocalTask>): void {
   const visiting = new Set<string>();
   const visited = new Set<string>();
   function visit(key: string) {
@@ -48,15 +48,31 @@ function checkGraph(tasks: Map<string, LocalTask>): void {
   for (const key of tasks.keys()) visit(key);
 }
 
-function ready(tasks: LocalTask[], planKey: string): LocalTask {
+export function ready(tasks: LocalTask[], planKey: string, allowed: (stage: string) => boolean = stage => stage === 'stage:ready-dev'): LocalTask {
   const item = tasks.find(entry => entry.task.plan_key === planKey);
-  if (!item || item.stage !== 'stage:ready-dev') throw new Error(`Task is not ready: ${planKey}`);
+  if (!item || !allowed(item.stage)) throw new Error(`Task is not ready: ${planKey}`);
   for (const dependency of item.task.depends_on) {
     if (!tasks.some(entry => entry.task.plan_key === dependency && entry.stage === 'stage:done')) {
       throw new Error(`Task ${planKey} is waiting on ${dependency}`);
     }
   }
   return item;
+}
+
+export function validatePlan(approval: DesignApproval, tasks: readonly TaskSpec[]): void {
+  const accepted = new Set<string>();
+  for (const task of tasks) {
+    validateContract('task', task);
+    if (accepted.has(task.plan_key)) throw new Error(`Duplicate plan_key: ${task.plan_key}`);
+    accepted.add(task.plan_key);
+    const ids = task.acceptance?.map(ac => ac.id) ?? [];
+    if (!task.acceptance?.some(ac => ac.required) || new Set(ids).size !== ids.length) {
+      throw new Error(`Task ${task.plan_key} needs unique acceptance IDs and a required AC`);
+    }
+    if (task.spec_revision && task.spec_revision !== approval.specRevision) {
+      throw new Error(`Task ${task.plan_key} has a different design revision`);
+    }
+  }
 }
 
 export class LocalTaskBackend implements TaskBackend {
@@ -135,19 +151,7 @@ export class LocalTaskBackend implements TaskBackend {
 
   async syncPlanByKey(approval: DesignApproval, tasks: readonly TaskSpec[]): Promise<LocalTask[]> {
     await designGate(this.projectRoot, 'HEAD', approval);
-    const accepted = new Set<string>();
-    for (const task of tasks) {
-      validateContract('task', task);
-      if (accepted.has(task.plan_key)) throw new Error(`Duplicate plan_key: ${task.plan_key}`);
-      accepted.add(task.plan_key);
-      const ids = task.acceptance?.map(ac => ac.id) ?? [];
-      if (!task.acceptance?.some(ac => ac.required) || new Set(ids).size !== ids.length) {
-        throw new Error(`Task ${task.plan_key} needs unique acceptance IDs and a required AC`);
-      }
-      if (task.spec_revision && task.spec_revision !== approval.specRevision) {
-        throw new Error(`Task ${task.plan_key} has a different design revision`);
-      }
-    }
+    validatePlan(approval, tasks);
     return this.update(entries => {
       const indexed = new Map(entries.map(item => [item.task.plan_key, item]));
       const result = tasks.map((input): LocalTask => {

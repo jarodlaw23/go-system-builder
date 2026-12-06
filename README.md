@@ -18,7 +18,7 @@ Layer A 可以在 Codex 和 Claude Code 中手动调用。V0.1 增加本地 CLI�
 1. 将 [AGENTS.md](AGENTS.md) 的通用约定并入项目规则，将 `@AGENTS.md` 导入 Claude 的项目入口，保留项目自己的权限、架构、运行与发布要求。
 2. 以相同项目相对路径放置六套 [.agents Skill](.agents/skills/)、九份[短参考](.agents/references/)、对应的 [.claude 薄入口](.claude/skills/)及[实施计划模板](templates/implementation-plan.md)。核对命名、忽略规则和已有定制。
 3. 在新会话显式调用相应入口运行范围明确的任务。测试数据、浏览器、服务及数据库使用项目现有隔离与验证条件。复制模板前按项目需要接入。
-4. 用 [GitLab 模板](templates/gitlab/)记录开发、提测和 MR 交接。未来 SSH 与 CI 可采用同一[验证脚本模板](templates/ci/remote-verify.sh)，由业务项目配置固定测试入口。[特性分支 CI 示例](templates/ci/.gitlab-ci.example.yml)需人工接入。受保护命令的[策略数据](config/protected-commands.json)供后续引擎消费，V0.0 依靠宿主和项目现有安全控制。
+4. 用 [GitLab 模板](templates/gitlab/)记录开发、提测和 MR 交接。业务项目从[验证脚本模板](templates/ci/remote-verify.sh)配置固定测试入口，供 SSH 与 GitLab CI 共用。受保护命令由[策略数据](config/protected-commands.json)和宿主权限约束。
 
 ## 在本机运行 V0.1
 
@@ -52,9 +52,9 @@ RUN_REAL_CLI_TESTS=1 REAL_CODEX_MODEL="$CODEX_MODEL_ID" REAL_CLAUDE_MODEL="$CLAU
 
 `agent-workflow run design --request design.json --project DIR` 先给出任务路由与适用参考。设计请求包含 `tasks` 和可选的 `approval: {specRevision, designRef}`。人工核对已提交的文档后以同一请求加 `--approve` 发布本地任务。重复批准同一 `plan_key` 更新原任务。
 
-`agent-workflow run delivery --request delivery.json --project DIR` 消费已批准任务。请求使用 `planKey`、`baseSha`、`mergeRef`（本地候选分支引用）、`developProfile`、`testProfile`、`selfCheckCommand` 和 `supplementCommands`。可选 `fixProfile`，也可传已提交的 `candidateSha` 和 `developer` 直接进入静态门禁。交付使用隔离工作区、本地 Execution Target 和 `isolated_test` Environment Target；环境的 `verify_identity` 必须输出 `{candidate_sha, build_id}`。开发与修复使用明确配置的写入权限，独立 QA 可请求同一候选 SHA 的白名单补测。
+`agent-workflow run delivery --request delivery.json --project DIR` 消费已批准任务。请求使用 `planKey`、`baseSha`、`mergeRef`（本地候选分支引用）、`developProfile`、`testProfile`、`selfCheckCommand` 和 `supplementCommands`。可选 `fixProfile`，也可传已提交的 `candidateSha` 和 `developer` 直接进入静态门禁。交付使用隔离工作区、配置选定的 Execution Target 和 `isolated_test` Environment Target。环境的 `verify_identity` 必须输出 `{candidate_sha, build_id}`。开发与修复使用明确配置的写入权限，独立 QA 可请求同一候选 SHA 的白名单补测。
 
-在 `.agent-runtime/runs/<run-id>/run-summary.md` 查看结果。合前 gate 核对 `mergeRef` 的实时 SHA。测试和验收报告仅适用于其绑定的候选提交。
+在 `.agent-runtime/runs/<run-id>/run-summary.md` 查看结果。本地模式的合前门禁核对 `mergeRef` 的实时 SHA。测试和验收报告仅适用于其绑定的候选提交。
 
 ### 调度与恢复
 
@@ -62,12 +62,38 @@ RUN_REAL_CLI_TESTS=1 REAL_CODEX_MODEL="$CODEX_MODEL_ID" REAL_CLAUDE_MODEL="$CLAU
 
 `status --run ID` 显示当前阶段。恢复使用同一项目和配置执行 `resume --run ID`，需要人工接管新提交时用 `submit --run ID --commit SHA`。后者从静态门禁继续。活跃任务可用 `cancel --run ID` 请求取消。人工合并前可用 `approve --merge --run ID` 复核本地候选引用并确认交付。自动化与人工操作共享持久化预算和租约。复核时保留原工作区和含版本信息的运行报告。
 
-SSH 适配器支持项目预先配置的固定验证、查询与可选取消脚本，且按 `client_request_id` 保留意图。查询不明确时暂停待核对。V0.3 的远程验收使用本地传输夹具。真实脚本、凭据和 GitLab 接入留待获准的隔离环境验收。
+SSH 适配器支持项目预先配置的固定验证、查询与可选取消脚本。SSH 与 GitLab CI 都在发起远程任务前保存 `client_request_id`。恢复时先查询同一请求，远端结果不明确则暂停待人工核对。
+
+## GitLab 与 GitLab CI 离线版
+
+1. 从[项目配置示例](config/project.example.yaml)启用顶层 `gitlab`。`api_base_url` 应指向隔离 GitLab 的 HTTPS `/api/v4` 入口，`project_id` 支持数字 ID 或 `group%2Fproject`。HTTP 仅用于 `127.0.0.1` 或 `localhost` 的本地 Mock。`token_env` 填环境变量**名称**，通过调度账号的受控进程环境提供有必要项目权限的凭据。Node、Runner 候选进程和模型之间按各自职责隔离凭据。
+2. 设置 `dispatcher_host`、`allowed_trigger_users` 和 `auto_fix: false`。用 `approve --request design.json --project DIR` 审批设计并按 `plan_key` 同步 Issue。已有交付请求可沿用，在 GitLab 模式填写 `mrIid` 作为实时合前核对的 MR IID。提测评论单独一行填写 `/agent test` 或 `/agent test profile=qa`，其中 `qa` 对应交付请求的 `testProfile`。Issue 交接头可绑定 `candidate_sha`、`profile` 与 `request_id`，也可由操作员在交付请求配置固定 `candidateSha`。本地领取账本与 GitLab 回写标记共同防止重复执行。QA 失败时 `auto_fix: false` 会暂停并交由人工处理。
+3. 同时配置 `ssh-isolated` 和 `gitlab-ci-isolated` 两个执行目标。在 QA Profile 中将 `execution_target: ssh-isolated` 改为 `execution_target: gitlab-ci-isolated` 即可切换新运行。恢复既有运行时继续使用其原配置。为受保护的 CI 控制 ref 安装[流水线模板](templates/ci/gitlab-ci.yml)，并在业务仓将[共用脚本](templates/ci/remote-verify.sh)接入 `scripts/ci/remote-verify.sh`。受信的 Job 从指定 ref 启动，将已存在于项目 Git 历史中的候选 SHA 检出到隔离目录，再运行控制 ref 提供的共用脚本。模板默认接受命令 ID `verify`。专用 Runner 必须落实操作系统级凭据隔离。产物按允许的路径和 L1–L3 层级逐文件拉取。L1 的 `workflow/receipt.json` 绑定候选 SHA、请求和实际退出码。业务项目按需生成已脱敏的 L2 失败片段与 L3 指定制品。自动拉取限于可检查并脱敏的 UTF-8 文本。截图和压缩 Trace 在 GitLab 中由获准人员查阅。
+
+```sh
+agent-workflow dispatch --once --project /path/to/project \
+  --recipe /path/to/project/.workflow/delivery-recipe.yaml
+agent-workflow approve --merge --project /path/to/project --run RUN_ID
+```
+
+每个调度实例轮询一份已批准的交付请求。保留调度工作区中的本地审批记录。更新 Issue 交接头或更换候选后，由白名单账号发布新的 `/agent test` 评论。操作员合并前运行 `approve --merge`，CLI 读取实时 MR HEAD。候选 SHA 发生变化时，旧验收标记为 `stale` 并重新进入静态门禁。
+
+### 操作系统定时调度
+
+复制对应模板并替换 CLI、Node、项目和交付请求的绝对路径。用受控方式向调度账号的进程环境注入 `token_env` 指定的凭据，模板只配置调用参数。先在对应账号下运行上面的 `dispatch --once`，再安装定时任务。模板默认约每五分钟运行，由同一 `dispatcher_host` 的租约与领取账本控制重复执行。
+
+| 系统 | 模板及安装方式 |
+| --- | --- |
+| macOS | 将 [launchd.plist](templates/scheduler/launchd.plist) 放入 `~/Library/LaunchAgents/org.agent-workflow.dispatch.plist`，用 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.agent-workflow.dispatch.plist` 加载。 |
+| Windows | 在任务计划程序导入 [windows-task.xml](templates/scheduler/windows-task.xml)，设置实际运行账号。模板由 `node.exe` 直接执行 `agent-workflow` 的 package bin，使用已登录用户的权限。 |
+| Linux | 将 [service](templates/scheduler/agent-workflow-dispatch.service) 和 [timer](templates/scheduler/agent-workflow-dispatch.timer) 放入 `~/.config/systemd/user/`，运行 `systemctl --user daemon-reload` 和 `systemctl --user enable --now agent-workflow-dispatch.timer`。 |
+
+离线自动化测试在本地回环 Mock 上覆盖 Issue、评论、MR SHA、CI 请求恢复和产物读取。运行这些用例需要宿主允许进程绑定 `127.0.0.1` 的临时端口。真实隔离 GitLab、SSH Runner、ZCode/GLM 与三种宿主的定时任务实跑留给现场验收。
 
 ## 文档和里程碑
 
 - [现行执行计划](docs/plans/active-v0-execution-plan.md)列出各阶段规格与硬验收。[架构蓝图](docs/architecture/framework-blueprint.md)包含数据流与时序图，[核心决策](docs/decisions/ADR-001-core-decisions.md)记录定稿取舍。
-- [能力矩阵](docs/capability-matrix.md)区分本机只读实测与待验证的能力。V0.1 可使用 `agent-workflow init/sync`。V0.2 提供本地设计审批和单机交付。V0.3 支持单次调度、恢复和取消。GitLab 联动按执行计划分阶段实施。
+- [能力矩阵](docs/capability-matrix.md)区分本机只读实测与待验证的能力。V0.1 可使用 `agent-workflow init/sync`。V0.2 提供本地设计审批和单机交付。V0.3 支持单次调度、恢复和取消。`fw-v0.4-offline` 交付 GitLab、CI 与定时调度模板的离线实现，`fw-v0.4a` 和 `fw-v0.4b` 对应后续现场验收。
 - [原始终审](docs/plans/2026-12-06-final-execution-plan-v3.md)与[历史草案](docs/plans/archive/)供追溯。旧框架在 `upstream-v0.3.2-workflow` 的 `0bea691fade6bd7dfccbb543dd26dfb14f57d854` 历史提交中备查。
 
 宿主文档见 [Codex Skills](https://developers.openai.com/codex/skills) 和 [Claude Code Skills](https://code.claude.com/docs/en/skills)。

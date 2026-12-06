@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll agent-workflow five minutes after each dispatch
+
+[Timer]
+OnStartupSec=1min
+OnUnitInactiveSec=5min
+Unit=agent-workflow-dispatch.service
+
+[Install]
+WantedBy=timers.target

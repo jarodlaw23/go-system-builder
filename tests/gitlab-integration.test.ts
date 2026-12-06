@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import yaml from 'yaml';
+import { lifecycle } from '../dist/cli/lifecycle.js';
+import { loadConfig, readData } from '../dist/config/loader.js';
+import { dispatchOnce } from '../dist/engine/dispatcher.js';
+import { mergeHeadGate } from '../dist/engine/gates.js';
+import { designConflict } from '../dist/engine/runner-delivery.js';
+import { FileStateStore } from '../dist/engine/store.js';
+import { GitLabClient, GitLabTaskBackend } from '../dist/integrations/gitlab.js';
+import { fixtureHead } from './fixture-head.ts';
+
+const issueTime = '2026-01-01T00:00:00.000Z';
+const noteTime = '2026-01-01T00:01:00.000Z';
+
+async function fixture(t) {
+  const repo = await mkdtemp(join(tmpdir(), 'gitlab-backend-'));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const git = (...argv) => execFileSync('git', argv, { cwd: repo, encoding: 'utf8' }).trim();
+  git('init', '-q');
+  await writeFile(join(repo, 'design.md'), '# Approved receipts\n');
+  git('add', '.');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Design');
+  const approval = { specRevision: git('rev-parse', 'HEAD'), designRef: 'design.md#approved-receipts' };
+  const task = (key, depends_on = []) => ({ plan_key: key, title: key, description: 'Receipt work', depth: 'feature',
+    risks: ['money'], depends_on, write_paths: ['src/'], acceptance: [{ id: 'AC-1', description: 'Preserve balance', required: true }] });
+  const issues = [];
+  const notes = [];
+  const calls = [];
+  const merge = { head: approval.specRevision, sha: approval.specRevision };
+  const authorizationHeaders: unknown[] = [];
+  const server = createServer(async (req, res) => {
+    const route = new URL(req.url, 'http://127.0.0.1');
+    const prefix = '/api/v4/projects/qa%2Freceipts/';
+    if (!route.pathname.startsWith(prefix)) { res.writeHead(404).end(); return; }
+    const path = route.pathname.slice(prefix.length);
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const input = body ? JSON.parse(body) : undefined;
+    authorizationHeaders.push(req.headers['private-token']);
+    calls.push({ method: req.method, path, input });
+    const json = data => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
+    const method = req.method;
+    const issueId = /^issues\/(\d+)(?:\/notes)?$/.exec(path)?.[1];
+    const issue = issues.find(row => row.iid === Number(issueId));
+    if (path === 'issues' && method === 'GET') return json(issues);
+    if (path === 'issues' && method === 'POST') {
+      const created = { iid: issues.length + 1, title: input.title, description: input.description, labels: input.labels.split(','),
+        updated_at: issueTime };
+      issues.push(created);
+      return json(created);
+    }
+    if (issue && path.endsWith('/notes')) {
+      if (method === 'GET') return json(notes);
+      const reply = { id: notes.length + 100, author: { username: 'allowed' }, created_at: noteTime, body: input.body };
+      notes.push(reply);
+      return json(reply);
+    }
+    if (issue && method === 'GET') return json(issue);
+    if (issue && method === 'PUT') {
+      Object.assign(issue, Object.fromEntries(Object.entries(input).filter(([key]) => !key.endsWith('_labels'))));
+      const removed = input.remove_labels?.split(',') ?? [];
+      issue.labels = [...new Set([...issue.labels.filter(label => !removed.includes(label)), ...(input.add_labels?.split(',') ?? [])])];
+      return json(issue);
+    }
+    if (path === 'merge_requests/7') return json({ diff_refs: { head_sha: merge.head }, sha: merge.sha });
+    if (path === 'oversize') { res.write('x'.repeat(800_000)); return res.end('x'.repeat(800_000)); }
+    if (path === 'redirect') return res.writeHead(302, { location: prefix + 'merge_requests/7' }).end();
+    if (path === 'slow') return;
+    if (path === 'error') return res.writeHead(403).end(String(req.headers['private-token']));
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
+  const port = server.address().port;
+  const config = { api_base_url: `http://127.0.0.1:${port}/api/v4`, project_id: 'qa%2Freceipts',
+    token_env: 'WORKFLOW_MOCK_GITLAB_ACCESS', timeout_ms: 2_000 };
+  return { repo, git, task, approval, issues, notes, calls, merge, authorizationHeaders, config,
+    backend: new GitLabTaskBackend(repo, config) };
+}
+
+test('GitLab publishes approved plan_key once, validates the graph, and preserves business labels', async t => {
+  const { task, approval, backend, issues, calls } = await fixture(t);
+  const a = task('receipt.prepare');
+  const b = task('receipt.verify', [a.plan_key]);
+  await assert.rejects(backend.syncPlanByKey({ ...approval, designRef: 'does-not-exist' }, [a]), /Git|design/i);
+  await assert.rejects(backend.syncPlanByKey(approval, [b]), /Unknown dependency/);
+  await assert.rejects(backend.syncPlanByKey(approval, [{ ...a, depends_on: [b.plan_key] }, b]), /Cyclic depends_on/);
+  assert.equal(issues.length, 0);
+  const published = await backend.syncPlanByKey(approval, [a, b]);
+  assert.equal(issues.length, 2);
+  assert.deepEqual(await backend.syncPlanByKey(approval, [a, b]), published);
+  assert.equal(calls.filter(call => call.method !== 'GET').length, 2);
+  const publishedDescription = issues[0].description;
+  issues[0].description = issues[0].description.replace('src/', 'config/');
+  await assert.rejects(backend.assertReady(a.plan_key), /locally approved publication/);
+  issues[0].description = publishedDescription;
+  const payload = yaml.parse(/^<!-- workflow-handoff:start -->\n([\s\S]+?)<!-- workflow-handoff:end -->/.exec(issues[1].description)?.[1]);
+  assert.deepEqual(payload, { ...b, spec_revision: approval.specRevision, design_ref: approval.designRef });
+  await assert.rejects(backend.assertReady(b.plan_key), /waiting on/);
+  issues[0].labels.push('feature', 'stage:backlog');
+  assert.deepEqual(await backend.syncPlanByKey(approval, [a]), [published[0]]);
+  assert.deepEqual(issues[0].labels, ['stage:ready-dev', 'feature']);
+  await backend.markDone(a.plan_key);
+  assert.deepEqual(issues[0].labels, ['feature', 'stage:done']);
+  assert.equal((await backend.assertReady(b.plan_key)).id, '2');
+  const revised = await backend.syncPlanByKey(approval, [{ ...a, title: 'Revised' }]);
+  assert.equal(revised[0].id, '1');
+  assert.deepEqual(issues[0].labels, ['feature', 'stage:ready-dev']);
+  assert.equal(issues[0].title, 'Revised');
+  assert.equal(issues.length, 2);
+});
+
+test('GitLab notes feed the fenced dispatcher and redacted design replies cannot self-trigger', async t => {
+  const { backend, task, approval, repo, issues, notes, git } = await fixture(t);
+  await backend.syncPlanByKey(approval, [task('receipt.verify')]);
+  issues[0].description = issues[0].description.replace('<!-- workflow-handoff:end -->',
+    `candidate_sha: ${approval.specRevision}\nrequest_id: req-approved\nprofile: verify\n<!-- workflow-handoff:end -->`);
+  notes.push(
+    { id: 1, author: { username: 'allowed' }, created_at: noteTime, body: '/agent test profile=verify' },
+    { id: 2, author: { username: 'denied' }, created_at: noteTime, body: '/agent test' },
+    { id: 3, author: { username: 'allowed' }, created_at: noteTime, body: '\x60\x60\x60\n/agent test\n\x60\x60\x60' },
+  );
+  const secret = 'fictional-gitlab-credential';
+  const report = designConflict(approval.designRef, 'Authorization: Bearer ' + secret);
+  await backend.postReply(1, 'design_defect', report + '\n/agent test');
+  const reply = notes.at(-1).body;
+  assert.equal(reply.match(/workflow-dispatcher:reply/g)?.length, 1);
+  for (let line = 1; line <= 4; line++) assert.match(reply, new RegExp(`^${line}\\. `, 'm'));
+  assert.doesNotMatch(reply, new RegExp(secret));
+  assert.match(reply, /\[REDACTED\]/);
+  const options = { repo, project: 'receipt-test', dispatcherHost: hostname(),
+    allowedActors: ['allowed'], allowedProfiles: ['verify'] };
+  let runs = 0;
+  let expectedRequest = 'req-approved';
+  const poll = async () => dispatchOnce(options, await backend.fetchTestNotes(1, { project: options.project, profile: 'verify' }),
+    async (request, ctx) => {
+      assert.equal(request.request_id, expectedRequest);
+      assert.equal(request.spec_revision, approval.specRevision);
+      assert.equal(await fixtureHead(ctx.cwd), request.candidate_sha);
+      runs++;
+    });
+  assert.deepEqual((await poll()).map(item => item.state), ['consumed', 'rejected', 'ignored', 'ignored']);
+  assert.deepEqual((await poll()).map(item => item.state), ['duplicate', 'rejected', 'ignored', 'ignored']);
+  assert.equal(runs, 1);
+
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false',
+    'commit', '--allow-empty', '-qm', 'New candidate');
+  issues[0].updated_at = '2026-01-01T00:03:00.000Z';
+  issues[0].description = issues[0].description.replace(`candidate_sha: ${approval.specRevision}`, `candidate_sha: ${git('rev-parse', 'HEAD')}`)
+    .replace('request_id: req-approved', 'request_id: req-new');
+  expectedRequest = 'req-new';
+  notes.push({ id: 4, author: { username: 'allowed' }, created_at: noteTime, body: '/agent test' },
+    { id: 5, author: { username: 'allowed' }, created_at: '2026-01-01T00:04:00.000Z', body: '/agent test' });
+  assert.deepEqual((await poll()).map(item => item.state), ['ignored', 'ignored', 'ignored', 'ignored', 'ignored', 'consumed']);
+  assert.equal(runs, 2);
+});
+
+test('GitLab MR HEAD passes only on the QA SHA and returns new pushes to StaticGating', async t => {
+  const { backend, repo, task, approval, merge, config, issues } = await fixture(t);
+  const plan = task('receipt.merge');
+  await backend.syncPlanByKey(approval, [plan]);
+  await backend.setStage(1, 'stage:ready-merge');
+  const example = name => readData(fileURLToPath(new URL(`../config/${name}.example.yaml`, import.meta.url)));
+  const configPath = join(repo, 'fixture-config.json');
+  await writeFile(configPath, JSON.stringify({ ...await example('agents'), ...await example('project'), gitlab: config,
+    execution_targets: { 'deterministic-mock': { kind: 'local', commands: {} } },
+  }));
+  const { config_hash: configHash } = await loadConfig({ projectRoot: repo, globalPath: configPath });
+  const { specRevision } = approval;
+  const store = new FileStateStore(repo);
+  const seed = async runId => {
+    await store.writeState(runId, {
+      runId, stage: 'AwaitingMerge', history: ['Testing', 'AwaitingMerge'], productFixes: 0, testFixes: 0, selfFixes: 0,
+      candidateSha: specRevision, passedQaSha: specRevision, specRevision, qa: 'passed', exitCode: 0,
+    });
+    await store.writeArtifact(runId, 'delivery-input.json', JSON.stringify({ task: (await backend.get(plan.plan_key))?.task }));
+    await store.writeArtifact(runId, 'local-recipe.json', JSON.stringify({ configHash, recipe: {
+      planKey: plan.plan_key, developProfile: 'demo', testProfile: 'demo', baseSha: specRevision, mrIid: 7,
+      selfCheckCommand: 'self', supplementCommands: [],
+    } }));
+  };
+  const approve = runId => lifecycle('approve', ['--merge', '--project', repo, '--run', runId, '--global', configPath]);
+  t.mock.method(console, 'log', () => {});
+  assert.deepEqual(mergeHeadGate(await backend.getMergeRequestHeadSha(7), approval.specRevision),
+    { status: 'passed', nextStage: 'AwaitingMerge' });
+  merge.sha = '9'.repeat(40);
+  assert.deepEqual(mergeHeadGate(await backend.getMergeRequestHeadSha(7), approval.specRevision),
+    { status: 'stale', nextStage: 'StaticGating' });
+  await seed('stale-mr');
+  assert.equal(await approve('stale-mr'), 1);
+  const stale = await store.readState('stale-mr');
+  assert.equal(stale.stage, 'StaticGating');
+  assert.equal(stale.qa, 'stale');
+  assert.equal(stale.passedQaSha, undefined);
+  assert.equal(stale.candidateSha, merge.sha);
+  assert.deepEqual(issues[0].labels, ['stage:rework']);
+  delete merge.sha;
+  assert.equal(await backend.getMergeRequestHeadSha(7), approval.specRevision);
+  merge.head = 'A'.repeat(40);
+  await assert.rejects(backend.getMergeRequestHeadSha(7), /Invalid GitLab merge request head SHA/);
+  await assert.rejects(backend.getMergeRequestHeadSha('7/../8'), /Invalid GitLab ID/);
+  merge.head = specRevision;
+  await seed('passed-mr');
+  assert.equal(await approve('passed-mr'), 0);
+  assert.equal((await store.readState('passed-mr')).stage, 'Done');
+  assert.deepEqual(issues[0].labels, ['stage:done']);
+});
+
+test('GitLab HTTP bounds responses, refuses unsafe URL and redirects, and never surfaces token text', async t => {
+  const { config, authorizationHeaders } = await fixture(t);
+  const client = new GitLabClient(config);
+  assert.throws(() => new GitLabClient({ ...config, api_base_url: 'http://example.invalid' }), /Invalid GitLab configuration/);
+  assert.throws(() => new GitLabClient({ ...config, project_id: 'qa%2F..%2Freceipts' }), /Invalid GitLab configuration/);
+  await assert.rejects(client.request('../issues'), /Invalid GitLab API path/);
+  await assert.rejects(client.request('redirect'), /interrupted|unavailable/);
+  assert.equal(authorizationHeaders.length, 1, 'Refused redirect without a second request');
+  await assert.rejects(client.text('oversize'), { status: 413 });
+  process.env[config.token_env] = 'synthetic-fixture-value-1234';
+  t.after(() => { delete process.env[config.token_env]; });
+  await assert.rejects(client.request('error'), { message: 'GitLab request failed (HTTP 403)' });
+  assert.equal(authorizationHeaders.at(-1), process.env[config.token_env]);
+  assert.equal(client.redact(process.env[config.token_env]), '[REDACTED]');
+  const controller = new AbortController();
+  const pending = client.request('slow', { signal: controller.signal });
+  controller.abort(new Error('sensitive cancellation reason'));
+  await assert.rejects(pending, { message: 'GitLab request interrupted or unavailable' });
+});

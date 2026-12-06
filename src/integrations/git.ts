@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { environmentSecrets, redactText } from '../adapters/process-tree.js';
+import { environmentSecrets, processEnvironment, redactText } from '../adapters/process-tree.js';
 
 const exec = promisify(execFile);
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -10,7 +10,7 @@ export const isSha = (value: string): boolean => /^[a-f0-9]{40}$/.test(value) &&
 function safeGitEnv(): NodeJS.ProcessEnv {
   // Git control variables must not redirect the index, repository, or object reads.
   return {
-    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))),
+    ...Object.fromEntries(Object.entries(processEnvironment()).filter(([key]) => !/^GIT_/i.test(key))),
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: nullDevice,
     GIT_NO_REPLACE_OBJECTS: '1',
@@ -51,6 +51,12 @@ export async function resolveCommit(repo: string, ref: string): Promise<string> 
   const sha = (await git(repo, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])).trim();
   if (!isSha(sha)) throw new Error('Expected a full 40-character Git SHA');
   return sha;
+}
+
+export async function pinCandidate(repo: string, runId: string, sha: string, allowMissing = false): Promise<void> {
+  if (!allowMissing || await resolveCommit(repo, sha).catch(() => undefined)) {
+    await git(repo, ['update-ref', `refs/agent-workflow/runs/${runId}`, sha]);
+  }
 }
 
 export function headSha(repo: string): Promise<string> {

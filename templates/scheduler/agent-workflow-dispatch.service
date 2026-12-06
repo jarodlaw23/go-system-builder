@@ -1,0 +1,8 @@
+[Unit]
+Description=Poll one approved agent-workflow delivery recipe
+
+[Service]
+Type=oneshot
+WorkingDirectory=/path/to/project
+Environment=PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart="/opt/agent-workflow/bin/agent-workflow" dispatch --once --project "/path/to/project" --recipe "/path/to/project/.workflow/delivery-recipe.yaml"

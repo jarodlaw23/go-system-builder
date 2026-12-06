@@ -4,13 +4,13 @@ import { resolve } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { loadConfig, readData } from '../config/loader.js';
 import { consumeTestRequest, dispatchOnce, type Consume, type TestNote, type TestRequest } from '../engine/dispatcher.js';
-import { requestLeaseCancellation, withLease } from '../engine/lease.js';
+import { assertDispatcherHost, requestLeaseCancellation, withLease } from '../engine/lease.js';
 import { type DeliveryInput, type DeliveryState, runDelivery } from '../engine/runner-delivery.js';
 import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
 import { FileStateStore } from '../engine/store.js';
-import { git } from '../integrations/git.js';
-import { LocalTaskBackend } from '../integrations/task-backend.js';
-import { beginDelivery, deliveryRecipe, runWorkflowCommand, savedRecipe, type DeliveryRecipe } from './workflows.js';
+import { pinCandidate } from '../integrations/git.js';
+import { GitLabTaskBackend } from '../integrations/gitlab.js';
+import { beginDelivery, deliveryRecipe, publishDelivery, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
 export async function lifecycle(command: string, argv: string[]): Promise<number> {
   if (command === 'approve' && !argv.includes('--merge')) return runWorkflowCommand('design', [...argv, '--approve']);
@@ -24,14 +24,23 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
   const store = new FileStateStore(repo);
   const configured = () => loadConfig({ projectRoot: repo, globalPath: values.global, overridePath: values.override });
   if (command === 'dispatch' || command === 'test') {
-    if (!values.recipe || (command === 'dispatch' && (!values.once || !values.notes)) ||
-        (command === 'test' && !values.request)) throw new Error('Expected --recipe and --once --notes (or --request for run test)');
+    if (!values.recipe || (command === 'dispatch' && !values.once) ||
+        (command === 'test' && !values.request)) throw new Error('Expected --recipe and --once (or --request for run test)');
     const recipe = await readData(values.recipe) as DeliveryRecipe;
     if (!recipe.developer) throw new Error('TestRequest consumption requires the developer identity in its handoff recipe');
     const { config, config_hash } = await configured();
-    const approved = await new LocalTaskBackend(repo).assertReady(recipe.planKey);
+    if (command === 'dispatch') assertDispatcherHost(config.dispatcher_host);
+    const backend = taskBackend(repo, config);
+    if (command === 'dispatch' && backend instanceof GitLabTaskBackend &&
+        (await backend.get(recipe.planKey))?.stage === 'stage:done') {
+      console.log('[]');
+      return 0;
+    }
+    const approved = await backend.assertReady(recipe.planKey);
     const belongs = (record: TestRequest) => record?.spec_revision === approved.approval.specRevision &&
       (record.issue === approved.id || record.issue === recipe.planKey);
+    const canonicalIssue = (request: TestRequest) => backend instanceof GitLabTaskBackend
+      ? { ...request, issue: approved.id } : request;
     const options = { repo, project: repo, dispatcherHost: config.dispatcher_host,
       allowedActors: config.allowed_trigger_users, allowedProfiles: [recipe.testProfile] };
     const consume: Consume = async (request, context) => {
@@ -41,17 +50,21 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     if (command === 'test') {
       const request = await readData(values.request!) as TestRequest;
       if (!belongs(request)) throw new Error('TestRequest does not match the approved task and design revision');
-      const result = await consumeTestRequest(options, request, userInfo().username, consume);
+      const result = await consumeTestRequest(options, canonicalIssue(request), userInfo().username, consume);
       console.log(JSON.stringify(result));
       return result.state === 'rejected' ? 1 : 0;
     }
-    const notes = await readData(values.notes!) as TestNote[];
+    const notes = values.notes ? await readData(values.notes) as TestNote[] : backend instanceof GitLabTaskBackend
+      ? await backend.fetchTestNotes(approved.id, { project: repo, profile: recipe.testProfile, candidateSha: recipe.candidateSha })
+      : undefined;
     if (!Array.isArray(notes)) throw new Error('Expected a local note list');
     // Invalid task bindings are refused before claiming their request IDs.
-    const admitted = notes.filter(note => belongs(note.request));
+    const admitted = notes.filter(note => belongs(note?.request)).map(note => ({
+      ...note, request: canonicalIssue(note.request),
+    }));
     const outcomes = await dispatchOnce(options, admitted, consume);
-    console.log(JSON.stringify([...outcomes, ...notes.filter(note => !belongs(note.request)).map(note => ({
-      state: 'rejected', noteId: note.note_id,
+    console.log(JSON.stringify([...outcomes, ...notes.filter(note => !belongs(note?.request)).map(note => ({
+      state: 'rejected', noteId: note?.note_id,
     }))], null, 2));
     return 0;
   }
@@ -99,32 +112,32 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
   if (command === 'approve' && values.merge) {
     return withLease(repo, runId, async lease => {
       const state = await read();
-      const backend = new LocalTaskBackend(repo);
+      const backend = taskBackend(repo, config);
+      if (state.stage !== 'Done' && state.stage !== 'AwaitingMerge') throw new Error('An independent QA pass is required');
+      const approved = await backend.get(saved.recipe.planKey);
+      const manifest = await store.readArtifact(runId, 'delivery-input.json');
+      if (!approved || !manifest || state.qa !== 'passed' || !state.passedQaSha ||
+          state.candidateSha !== state.passedQaSha || state.history.at(-1) !== state.stage ||
+          state.specRevision !== approved.approval.specRevision || !isDeepStrictEqual(JSON.parse(manifest).task, approved.task)) {
+        throw new Error('Merge no longer matches the approved task');
+      }
       if (state.stage === 'Done') {
         // A durable merge confirmation can outlive a failed task-store update.
-        const approved = await backend.get(saved.recipe.planKey);
-        const manifest = await store.readArtifact(runId, 'delivery-input.json');
-        if (!approved || !manifest || state.qa !== 'passed' || !state.passedQaSha ||
-            state.candidateSha !== state.passedQaSha || state.history.at(-1) !== 'Done' ||
-            state.specRevision !== approved.approval.specRevision ||
-            !isDeepStrictEqual(JSON.parse(manifest).task, approved.task)) {
-          throw new Error('Completed merge no longer matches the approved task');
-        }
         await lease.fenced(() => backend.markDone(saved.recipe.planKey));
         console.log(JSON.stringify(state));
         return state.exitCode;
       }
-      if (state.stage !== 'AwaitingMerge') throw new Error('An independent QA pass is required');
       const { actions } = await deliveryRecipe(repo, config, saved.recipe);
       const live = await actions.mergeHead(state.candidateSha);
       const stage = live === state.passedQaSha ? 'Done' : 'StaticGating';
       const next = transition(state, stage, { action: stage === 'Done' ? 'merge' : 'stale', mrHeadSha: live });
       next.exitCode = stage === 'Done' ? 0 : 1;
       await lease.fenced(async () => {
-        if (stage === 'StaticGating') await git(repo, ['update-ref', `refs/agent-workflow/runs/${runId}`, next.candidateSha]);
+        if (stage === 'StaticGating') await pinCandidate(repo, runId, next.candidateSha, backend instanceof GitLabTaskBackend);
         await save(next, stage, lease.fencing_token);
         if (stage === 'Done') await backend.markDone(saved.recipe.planKey);
       });
+      if (stage === 'StaticGating') await publishDelivery(repo, config, saved.recipe.planKey, next, lease);
       console.log(JSON.stringify(next));
       return next.exitCode;
     });
@@ -147,6 +160,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
   }
   const next = await runDelivery({ ...input, runId, resumeStage: resumeStage as DeliveryInput['resumeStage'],
     configHash: config_hash, recipe }, actions);
+  await publishDelivery(repo, config, recipe.planKey, next);
   console.log(JSON.stringify(next));
   return next.exitCode;
 }

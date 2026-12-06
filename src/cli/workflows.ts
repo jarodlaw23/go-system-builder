@@ -1,15 +1,21 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { hostname } from 'node:os';
-import { resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { basename, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createAgentAdapter } from '../adapters/index.js';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
-import { assertAgentHost, loadConfig, readData, type AgentConfig } from '../config/loader.js';
+import { assertAgentHost, loadConfig, loadTaskBackendConfig, readData, type AgentConfig } from '../config/loader.js';
 import { runDesign } from '../engine/runner-design.js';
-import { routeTest, loadEvidence } from '../engine/router.js';
-import { deliveryClientId, runDelivery, type DeliveryActions, type DeliveryContext, type DeliveryInput } from '../engine/runner-delivery.js';
+import { routeTest, loadEvidence, type EvidenceRef } from '../engine/router.js';
+import { deliveryClientId, runDelivery, type DeliveryActions, type DeliveryContext, type DeliveryInput, type DeliveryState } from '../engine/runner-delivery.js';
 import { cancelRemoteIntent, runRemoteIntent, type RemoteIntentRequest, type RemoteIntentTransport } from '../engine/dispatcher.js';
+import { withLease } from '../engine/lease.js';
 import { FileStateStore } from '../engine/store.js';
+import { GitLabCIExecutor } from '../executors/gitlab-ci.js';
+import type { ExecutionRequest, RemoteStatus } from '../executors/interface.js';
+import { GitLabTaskBackend } from '../integrations/gitlab.js';
 import { SSHExecutor } from '../executors/ssh.js';
 import { LocalExecutor } from '../executors/local.js';
 import { git, headSha, resolveCommit } from '../integrations/git.js';
@@ -18,21 +24,88 @@ import { LocalTaskBackend, type DesignApproval, type TaskSpec } from '../integra
 export interface DeliveryRecipe {
   planKey: string; developProfile: string; testProfile: string; fixProfile?: string;
   baseSha: string; candidateSha?: string; developer?: DeliveryInput['developer'];
-  mergeRef: string; selfCheckCommand: string; supplementCommands: string[]; fixedCheckCommands?: string[];
+  mergeRef?: string; mrIid?: number; selfCheckCommand: string; supplementCommands: string[]; fixedCheckCommands?: string[];
   allowedFiles?: string[];
 }
 
+export const taskBackend = (repo: string, config: Pick<AgentConfig, 'gitlab'>) => config.gitlab
+  ? new GitLabTaskBackend(repo, config.gitlab) : new LocalTaskBackend(repo);
+
+export async function remoteCheck(repo: string, runId: string, executor: SSHExecutor | GitLabCIExecutor,
+  input: ExecutionRequest, intentRequest: RemoteIntentRequest, fence?: DeliveryContext['lease']) {
+  const signal = AbortSignal.any([AbortSignal.timeout(input.timeoutMs), ...(input.signal ? [input.signal] : [])]);
+  const request = { ...input, signal };
+  const observe = (status: RemoteStatus) => executor instanceof GitLabCIExecutor &&
+    (status.state === 'running' || status.state === 'completed')
+    ? { ...status, jobId: status.pipelineId,
+      evidenceRef: status.state === 'completed' && status.jobId ? `job-${status.jobId}` : undefined }
+    : status;
+  const transport: RemoteIntentTransport = {
+    async launch() {
+      if (executor instanceof GitLabCIExecutor) return observe(await executor.start(request));
+      const result = await executor.execute(request);
+      return { candidateSha: result.candidateSha, clientRequestId: result.clientRequestId,
+        ...(result.transportUncertain || result.exitCode === null ? { state: 'unknown' as const }
+          : { state: 'completed' as const, exitCode: result.exitCode }) };
+    },
+    async query(_, id) {
+      const status = await executor.query(request, id);
+      // A lost GitLab POST can become visible after the list request returns.
+      if (executor instanceof GitLabCIExecutor && status.state === 'not_found') return { ...status, state: 'unknown' };
+      return observe(status);
+    },
+  };
+  let intent = await runRemoteIntent(repo, runId, intentRequest, transport, fence);
+  while (intent.status === 'running' && !signal.aborted) {
+    await delay(500, undefined, { signal }).catch(() => undefined);
+    if (!signal.aborted) intent = await runRemoteIntent(repo, runId, intentRequest, transport, fence);
+  }
+  return { candidateSha: intent.candidateSha, clientRequestId: intent.clientRequestId,
+    exitCode: intent.exitCode ?? null, jobId: intent.evidenceRef?.slice(4), signal: null, timedOut: signal.aborted && !input.signal?.aborted,
+    aborted: input.signal?.aborted ?? false, stderr: intent.reason ?? '', stdout: JSON.stringify(intent),
+    truncated: false, stdoutTruncated: false, transportUncertain: intent.status === 'completed' ? undefined : true as const };
+}
+
+export async function publishDelivery(repo: string, config: AgentConfig, planKey: string, state: DeliveryState,
+  lease?: DeliveryContext['lease']): Promise<void> {
+  if (!config.gitlab) return;
+  if (!lease) return withLease(repo, state.runId, held => publishDelivery(repo, config, planKey, state, held));
+  const store = new FileStateStore(repo);
+  const current = await store.readState<DeliveryState>(state.runId);
+  if (current?.stage !== state.stage || current.candidateSha !== state.candidateSha ||
+      current.history.length !== state.history.length) return;
+  const backend = new GitLabTaskBackend(repo, config.gitlab);
+  const item = await backend.get(planKey);
+  if (!item || item.stage === 'stage:done') return;
+  const report = JSON.parse(await store.readArtifact(state.runId, 'result.json') ?? 'null');
+  const failed = state.paused_from_stage === 'Testing' && report?.tested_commit === state.candidateSha && report.status === 'failed';
+  const kind = (failed ? report.failure_kind : state.qa) ?? 'blocked';
+  const stage = state.stage === 'AwaitingMerge' ? 'stage:ready-merge'
+    : ['stale', 'product_defect', 'test_defect'].includes(kind) ? 'stage:rework' : 'stage:blocked';
+  const summary = report?.tested_commit === state.candidateSha && typeof report.summary === 'string'
+    ? report.summary : state.reason ?? '';
+  const body = state.stage === 'PausedDesign' ? await store.readArtifact(state.runId, 'design-conflict.md')
+    : `QA ${kind} · ${state.candidateSha} · ${state.stage}\n${summary}`;
+  await lease.fenced(async () => {
+    await backend.setStage(item.id, stage);
+    if (body) await backend.postReply(item.id, kind, body);
+  });
+}
+
 export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: DeliveryRecipe) {
-  const approved = await new LocalTaskBackend(repo).assertReady(recipe.planKey);
+  const backend = taskBackend(repo, config);
+  const approved = await backend.assertReady(recipe.planKey);
   const qaProfile = config.profiles[recipe.testProfile];
   if (!qaProfile || !Object.hasOwn(config.profiles, recipe.testProfile)) throw new Error('Unknown QA profile');
   const target = config.execution_targets[qaProfile.execution_target]!;
   const environment = config.environment_targets[qaProfile.environment_target]!;
-  if ((target.kind !== 'local' && target.kind !== 'ssh') || environment.kind !== 'isolated_test') {
-    throw new Error('Delivery requires a configured Local/SSH executor and isolated_test environment');
+  if (target.kind === 'mock' || environment.kind !== 'isolated_test') {
+    throw new Error('Delivery requires a Local/SSH/GitLab CI executor and isolated_test environment');
   }
-  if (!recipe.mergeRef.startsWith('refs/heads/')) throw new Error('A local merge-head reference is required');
-  const executor = target.kind === 'local' ? new LocalExecutor(target) : new SSHExecutor(target);
+  if (backend instanceof GitLabTaskBackend ? !Number.isSafeInteger(recipe.mrIid) || recipe.mrIid! < 1
+    : !recipe.mergeRef?.startsWith('refs/heads/')) throw new Error('An MR IID or local merge-head reference is required');
+  const executor = target.kind === 'local' ? new LocalExecutor(target)
+    : target.kind === 'ssh' ? new SSHExecutor(target) : new GitLabCIExecutor(target);
   const lifecycle = new LocalExecutor({ kind: 'local', commands: Object.fromEntries(
     (['prepare', 'verify_identity', 'reset_data', 'teardown'] as const).map(stage => [
       stage, { binary_path: environment[stage].command, args: environment[stage].args },
@@ -80,32 +153,19 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
   };
   const actions: DeliveryActions = {
     develop: ctx => edit(ctx, 'develop', recipe.developProfile, ctx.task.write_paths),
-    fix: recipe.fixProfile ? (ctx, _kind, paths) => edit(ctx, 'fix', recipe.fixProfile!, paths) : undefined,
+    fix: config.auto_fix !== false && recipe.fixProfile ? (ctx, _kind, paths) => edit(ctx, 'fix', recipe.fixProfile!, paths) : undefined,
     async check(ctx, command, clientId) {
-      if (!(executor instanceof SSHExecutor)) return executor.execute(connection(ctx, command, clientId));
+      const request = connection(ctx, command, clientId);
+      if (executor instanceof LocalExecutor) return executor.execute(request);
       const stage = ctx.stage === 'ReadyForTest' ? 'Testing' : ctx.stage;
       if (stage !== 'SelfChecking' && stage !== 'Testing') throw new Error('Unexpected remote stage');
-      const request = connection(ctx, command, clientId);
-      const transport: RemoteIntentTransport = {
-        async launch() {
-          const result = await executor.execute(request);
-          return { candidateSha: result.candidateSha, clientRequestId: result.clientRequestId,
-            ...(result.transportUncertain || result.exitCode === null ? { state: 'unknown' as const }
-              : { state: 'completed' as const, exitCode: result.exitCode }) };
-        },
-        query: () => executor.query(request),
-      };
-      const intent = await runRemoteIntent(repo, ctx.runId, {
+      return remoteCheck(repo, ctx.runId, executor, request, {
         candidateSha: ctx.candidateSha, commandId: ctx.stage === 'ReadyForTest' ? clientId : command,
         clientRequestId: clientId, stage, resumePaused: true,
-      }, transport, ctx.lease);
-      return { candidateSha: intent.candidateSha, clientRequestId: intent.clientRequestId,
-        exitCode: intent.exitCode ?? null, signal: null, timedOut: false, aborted: ctx.signal?.aborted ?? false,
-        stderr: intent.reason ?? '', stdout: JSON.stringify(intent), truncated: false, stdoutTruncated: false,
-        transportUncertain: intent.status === 'completed' ? undefined : true };
+      }, ctx.lease);
     },
     async cancelRemote(state) {
-      if (!(executor instanceof SSHExecutor) || !state.requestId) return;
+      if (executor instanceof LocalExecutor || !state.requestId) return;
       const entries: [RemoteIntentRequest['stage'] | 'ReadyForTest', readonly string[]][] = [
         ['SelfChecking', [recipe.selfCheckCommand]], ['Testing', recipe.supplementCommands],
         ['ReadyForTest', recipe.fixedCheckCommands ?? []],
@@ -116,7 +176,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
           return cancelRemoteIntent(repo, state.runId, {
             candidateSha: state.candidateSha, commandId: stage === 'ReadyForTest' ? clientRequestId : command,
             stage: stage === 'ReadyForTest' ? 'Testing' : stage, clientRequestId,
-          }, { cancel: (identity, jobId) => executor.cancel({ ...identity, projectRoot: repo, timeoutMs: 5000 }, jobId) });
+          }, { cancel: (identity, jobId) => executor.cancel({ ...identity, commandId: command, projectRoot: repo, timeoutMs: 5000 }, jobId) });
         }));
       }
     },
@@ -142,8 +202,27 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       const route = routeTest({ risks: ctx.task.risks, supplementCommandIds: recipe.supplementCommands,
         requiredAcceptanceIds: ctx.task.acceptance?.filter(ac => ac.required).map(ac => ac.id) ?? [] });
       const report = async (proofs: readonly { evidence_ref: string }[], allowSupplement: boolean) => {
-        const evidence = await loadEvidence(ctx.evidenceRoot,
-          proofs.map(proof => ({ level: 1, path: proof.evidence_ref })), route.evidenceLevel);
+        const refs: EvidenceRef[] = proofs.map(proof => ({ level: 1, path: proof.evidence_ref }));
+        const scratch: string[] = [];
+        const maxLevel = route.evidenceLevel === 2 ? 2 : 3;
+        const evidence = await (async () => {
+          if (target.kind === 'gitlab-ci' && executor instanceof GitLabCIExecutor && target.artifact_paths.length) {
+            const store = new FileStateStore(repo);
+            const jobs = new Set((await Promise.all(proofs.map(async proof =>
+              JSON.parse(await store.readArtifact(ctx.runId, proof.evidence_ref) ?? 'null')?.jobId)))
+              .filter((id): id is string => typeof id === 'string' && /^[1-9][0-9]*$/.test(id)));
+            for (const job of jobs) {
+              const dir = await mkdtemp(resolve(ctx.evidenceRoot, '.ci-evidence-'));
+              scratch.push(dir);
+              const selected = target.artifact_paths.filter(ref => ref.level <= maxLevel).slice(0, 64 - refs.length);
+              for (const ref of await executor.downloadArtifacts(job, dir, maxLevel, selected, ctx.signal)) {
+                refs.push({ ...ref, path: `${basename(dir)}/${ref.path}` });
+              }
+              if (refs.length >= 64) break;
+            }
+          }
+          return loadEvidence(ctx.evidenceRoot, refs, route.evidenceLevel);
+        })().finally(() => Promise.all(scratch.map(path => rm(path, { recursive: true, force: true }))));
         return invoke(ctx, recipe.testProfile, 'test', {
           instructions: 'Return a result.schema.json outcome. For passing ACs use the exact producer and evidence_ref of the provided receipts.' +
             (allowSupplement ? ' If more evidence is needed, return JSON {supplement_commands:[...]} selecting only configured IDs.' : ''),
@@ -160,9 +239,10 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       }
       return { ...reply.body, ...reply.identity };
     },
-    mergeHead: () => resolveCommit(repo, recipe.mergeRef),
+    mergeHead: () => backend instanceof GitLabTaskBackend
+      ? backend.getMergeRequestHeadSha(recipe.mrIid!) : resolveCommit(repo, recipe.mergeRef!),
   };
-  const input: DeliveryInput = { ...recipe, repo, task: approved.task, approval: approved.approval,
+  const input: DeliveryInput = { ...recipe, repo, backend, task: approved.task, approval: approved.approval,
     expectedBuildId: environment.expected_build_id };
   return { input, actions };
 }
@@ -178,7 +258,9 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
   if (mode === 'design') {
     const plan = request as { tasks: TaskSpec[]; approval?: DesignApproval };
     if (values.approve && !plan.approval) throw new Error('Approval requires a design path and SHA');
-    const result = await runDesign(repo, { tasks: plan.tasks, approval: values.approve ? plan.approval : undefined });
+    const backend = values.approve ? taskBackend(repo,
+      await loadTaskBackendConfig({ projectRoot: repo, globalPath: values.global, overridePath: values.override })) : undefined;
+    const result = await runDesign(repo, { tasks: plan.tasks, approval: values.approve ? plan.approval : undefined }, backend);
     console.log(JSON.stringify(result, null, 2));
     return 0;
   }
@@ -192,7 +274,9 @@ export async function beginDelivery(repo: string, config: AgentConfig, configHas
   execution: { runId?: string; requestId?: string; signal?: AbortSignal } = {}) {
   const { input, actions } = await deliveryRecipe(repo, config, recipe);
   const runId = execution.runId ?? randomUUID();
-  return runDelivery({ ...input, ...execution, runId, configHash, recipe }, actions);
+  const state = await runDelivery({ ...input, ...execution, runId, configHash, recipe }, actions);
+  await publishDelivery(repo, config, recipe.planKey, state);
+  return state;
 }
 
 export type SavedRecipe = { recipe: DeliveryRecipe; configHash: string };

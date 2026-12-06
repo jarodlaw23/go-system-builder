@@ -3,6 +3,7 @@ import { realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { Ajv, type AnySchema, type ValidateFunction } from 'ajv';
+import type { GitLabConfig } from '../integrations/gitlab.js';
 
 const addFormats: typeof import('ajv-formats').default = createRequire(import.meta.url)('ajv-formats');
 const names = ['task', 'agent-config', 'workflow', 'handoff', 'environment', 'result'] as const;
@@ -57,6 +58,16 @@ function validateProfileReferences(config: AgentConfigReferences): void {
       }
     }
   }
+}
+
+export function validateGitLabTarget(value: unknown): void {
+  const validate = ajv.getSchema(contractId('agent-config') + '#/definitions/gitlabCiTarget');
+  if (!validate?.(value)) throw new Error('Invalid GitLab CI target configuration');
+}
+
+export function validateGitLabConfig(value: unknown): asserts value is GitLabConfig {
+  const validate = ajv.getSchema(contractId('agent-config') + '#/definitions/gitlab');
+  if (!validate?.(value)) throw new Error('Invalid GitLab task backend configuration');
 }
 
 interface AcceptanceResult {

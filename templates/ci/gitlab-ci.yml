@@ -1,0 +1,64 @@
+# Copy into the protected ref of an isolated GitLab project.
+# Register the same scripts/ci/remote-verify.sh used by SSH.
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "api" && $CI_COMMIT_REF_PROTECTED == "true"'
+    - when: never
+
+workflow-verify:
+  tags: [workflow-isolated]
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - |
+      set -eu
+      case "${VERIFY_COMMAND_ID:-}" in
+        verify) ;;
+        *) exit 64 ;;
+      esac
+      test "${#CANDIDATE_SHA}" -eq 40
+      case "$CANDIDATE_SHA" in
+        *[!0-9a-f]*) exit 64 ;;
+      esac
+      case "$CLIENT_REQUEST_ID" in
+        ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_-]*) exit 64 ;;
+      esac
+      test "${#CLIENT_REQUEST_ID}" -le 128
+
+      isolated=$(mktemp -d)
+      trap 'rm -rf -- "$isolated"' EXIT
+      mkdir -- "$isolated/home" "$isolated/checkout" "$isolated/reports"
+      git show "$CI_COMMIT_SHA:scripts/ci/remote-verify.sh" > "$isolated/remote-verify.sh"
+      isolated_git() {
+        env -i PATH="$PATH" HOME="$isolated/home" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+          git -C "$isolated/checkout" "$@"
+      }
+      isolated_git init --quiet
+      isolated_git fetch --quiet --no-tags -- "$PWD" "$CANDIDATE_SHA"
+      isolated_git checkout --quiet --detach "$CANDIDATE_SHA"
+      status=0
+      (
+        cd -- "$isolated/checkout"
+        env -i PATH="$PATH" HOME="$isolated/home" GIT_CONFIG_NOSYSTEM=1 \
+          VERIFY_ARTIFACT_DIR="$isolated/reports" \
+          bash "$isolated/remote-verify.sh" "$CANDIDATE_SHA" "$CLIENT_REQUEST_ID"
+      ) > /dev/null 2>&1 || status=$?
+
+      mkdir -m 700 workflow
+      printf '{"candidate_sha":"%s","client_request_id":"%s","verify_command_id":"%s","exit_code":%s}\n' \
+        "$CANDIDATE_SHA" "$CLIENT_REQUEST_ID" "$VERIFY_COMMAND_ID" "$status" > workflow/receipt.json
+      # Only explicitly produced, already-redacted reports are published.
+      for report in failure.txt junit.xml; do
+        if [ -f "$isolated/reports/$report" ] && [ ! -L "$isolated/reports/$report" ] &&
+           [ "$(wc -c < "$isolated/reports/$report")" -le 65536 ]; then
+          cp -- "$isolated/reports/$report" "workflow/$report"
+        fi
+      done
+      exit "$status"
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - workflow/receipt.json
+      - workflow/failure.txt
+      - workflow/junit.xml

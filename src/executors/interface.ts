@@ -1,4 +1,5 @@
 import type { ProcessOptions, ProcessResult } from '../adapters/process-tree.js';
+import type { GitLabConfig } from '../integrations/gitlab.js';
 
 export type ProcessRunner = (options: ProcessOptions) => Promise<ProcessResult>;
 
@@ -23,7 +24,14 @@ export interface SshTarget {
   port?: number;
 }
 
-export type ExecutionTarget = { kind: 'mock' } | LocalTarget | SshTarget | { kind: 'gitlab-ci' };
+export interface GitLabCiTarget extends GitLabConfig {
+  kind: 'gitlab-ci';
+  ref: string;
+  job_name: string;
+  artifact_paths: { path: string; level: 1 | 2 | 3 }[];
+}
+
+export type ExecutionTarget = { kind: 'mock' } | LocalTarget | SshTarget | GitLabCiTarget;
 
 export interface ExecutionRequest {
   projectRoot: string;
@@ -38,19 +46,21 @@ type Identity = Pick<ExecutionRequest, 'candidateSha' | 'clientRequestId'>;
 
 export interface ExecutionResult extends ProcessResult, Identity {
   transportUncertain?: true;
+  pipelineId?: string;
+  jobId?: string;
 }
 
 export type RemoteStatus = Identity & (
   | { state: 'not_found' }
-  | { state: 'running'; jobId?: string }
-  | { state: 'completed'; jobId?: string; exitCode: number }
+  | { state: 'running'; jobId?: string; pipelineId?: string }
+  | { state: 'completed'; jobId?: string; pipelineId?: string; exitCode: number }
   | { state: 'unknown'; reason: string }
 );
 
 export interface ExecutionAdapter {
   execute(request: ExecutionRequest): Promise<ExecutionResult>;
-  query?(request: ExecutionRequest): Promise<RemoteStatus>;
-  cancel?(request: ExecutionRequest, jobId?: string): Promise<boolean>;
+  query?(request: ExecutionRequest, remoteId?: string): Promise<RemoteStatus>;
+  cancel?(request: ExecutionRequest, remoteId?: string): Promise<boolean>;
 }
 
 export function executionIdentity(request: ExecutionRequest): Identity {

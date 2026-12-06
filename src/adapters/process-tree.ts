@@ -30,11 +30,20 @@ export const REDACTED = '[REDACTED]';
 const FORCE_KILL_DELAY_MS = 250;
 const isWindows = process.platform === 'win32';
 
+const protectedEnv = new Set<string>();
+export function protectProcessEnvironment(names: readonly string[]): void {
+  for (const name of names) protectedEnv.add(isWindows ? name.toUpperCase() : name);
+}
+const protectedName = (name: string) => protectedEnv.has(isWindows ? name.toUpperCase() : name);
+export function processEnvironment(env = process.env): NodeJS.ProcessEnv {
+  return protectedEnv.size ? Object.fromEntries(Object.entries(env).filter(([name]) => !protectedName(name))) : env;
+}
+
 export function environmentSecrets(env: NodeJS.ProcessEnv = process.env): string[] {
   return Object.entries(env).flatMap(([key, value]) =>
-    value && value.length >= 8 && /token|password|passwd|secret|api_?key|credential|authorization/i.test(key)
+    value && (protectedName(key) || (value.length >= 8 && /token|password|passwd|secret|api_?key|credential|authorization/i.test(key)
       && !/(?:^|_)(?:enabled(?:_|$)|mode$|flag$)/i.test(key)
-      && !/^(?:true|false|yes|no|on|off|null|none|enabled|disabled|undefined)$/i.test(value.trim())
+      && !/^(?:true|false|yes|no|on|off|null|none|enabled|disabled|undefined)$/i.test(value.trim())))
       ? [value]
       : []
   );
@@ -136,7 +145,7 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
 
   return new Promise((resolve, reject) => {
     const child = spawn(options.binary, [...options.args], {
-      cwd: options.cwd, env, shell: false, detached: !isWindows,
+      cwd: options.cwd, env: processEnvironment(env), shell: false, detached: !isWindows,
       stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true
     });
     let timedOut = false;

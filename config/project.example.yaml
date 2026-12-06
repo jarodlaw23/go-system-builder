@@ -1,12 +1,37 @@
-# Replace with the exact hostname before any later Dispatcher phase.
+# Replace with the exact hostname of the sole dispatcher.
 dispatcher_host: configure-dispatcher-host
 allowed_trigger_users: []
+# Keep QA failures under manual review during the first isolated GitLab runs.
+# auto_fix: false
+# gitlab:
+#   api_base_url: https://gitlab.example.invalid/api/v4
+#   project_id: example%2Fdemo-project
+#   token_env: WORKFLOW_GITLAB_TOKEN
+#   timeout_ms: 15000
 execution_targets:
   deterministic-mock:
     kind: mock
   # An approved local target maps stable IDs to fixed executable argv.
-  # An SSH target requires an approved destination and separate fixed
-  # verify_path and status_path. V0.1 does not deploy those scripts.
+  # ssh-isolated:
+  #   kind: ssh
+  #   binary_path: ssh
+  #   destination: workflow@runner.example.invalid
+  #   verify_path: /opt/workflow/bin/start-verify
+  #   status_path: /opt/workflow/bin/verify-status
+  #   cancel_path: /opt/workflow/bin/cancel-verify
+  # gitlab-ci-isolated:
+  #   kind: gitlab-ci
+  #   api_base_url: https://gitlab.example.invalid/api/v4
+  #   project_id: example%2Fdemo-project
+  #   token_env: WORKFLOW_GITLAB_TOKEN
+  #   ref: workflow-verify
+  #   job_name: workflow-verify
+  #   artifact_paths:
+  #     - { path: workflow/receipt.json, level: 1 }
+  #     - { path: workflow/failure.txt, level: 2 }
+  #     - { path: workflow/junit.xml, level: 3 }
+# In the existing QA profile, switch only execution_target from ssh-isolated
+# to gitlab-ci-isolated. Resume an in-flight run using its original config.
 environment_targets:
   isolated-demo:
     kind: isolated_test

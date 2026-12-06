@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Replace the executable, PATH and project paths for the dispatcher host. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.agent-workflow.dispatch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/agent-workflow/bin/agent-workflow</string>
+    <string>dispatch</string>
+    <string>--once</string>
+    <string>--project</string>
+    <string>/path/to/project</string>
+    <string>--recipe</string>
+    <string>/path/to/project/.workflow/delivery-recipe.yaml</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/path/to/project</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/node/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>300</integer>
+</dict>
+</plist>

@@ -4,8 +4,10 @@ import { homedir, hostname } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
-import { validateContract } from '../contracts/validator.js';
+import { protectProcessEnvironment } from '../adapters/process-tree.js';
+import { validateContract, validateGitLabConfig } from '../contracts/validator.js';
 import type { ExecutionTarget } from '../executors/interface.js';
+import type { GitLabConfig } from '../integrations/gitlab.js';
 import type { AgentHost, EnvironmentTarget, Profile, RuntimeSpec, ToolProfile } from '../types/index.js';
 
 const frameworkRoot = new URL('../../', import.meta.url);
@@ -15,6 +17,8 @@ type RecordValue = Record<string, unknown>;
 export interface AgentConfig {
   default_profile: string;
   dispatcher_host: string;
+  gitlab?: GitLabConfig;
+  auto_fix?: boolean;
   allowed_trigger_users: string[];
   profiles: Record<string, Profile>;
   runtimes: Record<string, RuntimeSpec>;
@@ -89,7 +93,7 @@ function canonical(value: unknown): unknown {
   return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
 }
 
-export async function loadConfig(options: ConfigOptions): Promise<{ config: AgentConfig; config_hash: string }> {
+async function readEffectiveConfig(options: ConfigOptions): Promise<RecordValue> {
   const global = options.globalPath ?? resolve(homedir(), '.config/agent-workflow/config.yaml');
   const [globalConfig, agents, project, task] = await Promise.all([
     readMapping(global, options.globalPath === undefined),
@@ -97,10 +101,26 @@ export async function loadConfig(options: ConfigOptions): Promise<{ config: Agen
     readMapping(resolve(options.projectRoot, '.workflow/project.yaml'), true),
     options.overridePath === undefined ? {} : readMapping(options.overridePath),
   ]);
-  const config = merge(merge(globalConfig, merge(agents, project)), task);
-  validateContract('agent-config', config);
+  return merge(merge(globalConfig, merge(agents, project)), task);
+}
+
+export async function loadTaskBackendConfig(options: ConfigOptions): Promise<Pick<AgentConfig, 'gitlab'>> {
+  const { gitlab } = await readEffectiveConfig(options);
+  if (gitlab === undefined) return {};
+  validateGitLabConfig(gitlab);
+  protectProcessEnvironment([gitlab.token_env]);
+  return { gitlab };
+}
+
+export async function loadConfig(options: ConfigOptions): Promise<{ config: AgentConfig; config_hash: string }> {
+  const effective = await readEffectiveConfig(options);
+  validateContract('agent-config', effective);
+  const config = effective as unknown as AgentConfig;
+  const tokenNames = Object.values(config.execution_targets).flatMap(target => target.kind === 'gitlab-ci' ? [target.token_env] : []);
+  if (config.gitlab) tokenNames.push(config.gitlab.token_env);
+  protectProcessEnvironment(tokenNames);
   const hash = createHash('sha256').update(JSON.stringify(canonical(config))).digest('hex');
-  return { config: config as unknown as AgentConfig, config_hash: hash };
+  return { config, config_hash: hash };
 }
 
 export function assertAgentHost(host: AgentHost): void {

@@ -4,8 +4,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { redactText, environmentSecrets } from '../adapters/process-tree.js';
 import { validateContract } from '../contracts/validator.js';
 import type { ExecutionResult } from '../executors/interface.js';
-import { assertCleanCandidate, assertDescendant, git, headSha, resolveCommit } from '../integrations/git.js';
-import { LocalTaskBackend, type DesignApproval, type TaskSpec } from '../integrations/task-backend.js';
+import { assertCleanCandidate, assertDescendant, headSha, pinCandidate, resolveCommit } from '../integrations/git.js';
+import { LocalTaskBackend, type DesignApproval, type TaskSpec, type TaskBackend } from '../integrations/task-backend.js';
 import { recoverOwnedWorktree, withWorktree } from '../integrations/worktree.js';
 import {
   acceptanceGate, assertDesignUnchanged, checkStaticDelta, designGate,
@@ -47,7 +47,7 @@ export interface DeliveryInput {
   repo: string; task: TaskSpec; approval: DesignApproval; baseSha: string; expectedBuildId: string;
   selfCheckCommand: string; supplementCommands: readonly string[]; fixedCheckCommands?: readonly string[];
   runId?: string; candidateSha?: string; developer?: AgentIdentity; allowedFiles?: readonly string[];
-  signal?: AbortSignal; requestId?: string; configHash?: string; recipe?: object;
+  signal?: AbortSignal; requestId?: string; configHash?: string; recipe?: object; backend?: TaskBackend;
   resumeStage?: PauseSource | 'ReadyForDev';
 }
 export interface DeliveryState {
@@ -149,7 +149,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   const base = await resolveCommit(repo, input.baseSha);
   await designGate(repo, base, approval);
   if (task.spec_revision && task.spec_revision !== approval.specRevision) throw new Error('Task design SHA mismatch');
-  const backend = new LocalTaskBackend(repo);
+  const backend = input.backend ?? new LocalTaskBackend(repo);
   if (task.depends_on.length || await backend.get(task.plan_key)) {
     const record = await backend.assertReady(task.plan_key);
     if (!isDeepStrictEqual(record.approval, approval) || !isDeepStrictEqual(record.task, task)) {
@@ -203,7 +203,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     state.history.push(state.stage);
     await lease.fenced(async () => {
       if (storedCandidate !== state.candidateSha) {
-        await git(repo, ['update-ref', `refs/agent-workflow/runs/${runId}`, state.candidateSha]);
+        await pinCandidate(repo, runId, state.candidateSha, options?.action === 'stale');
         storedCandidate = state.candidateSha;
       }
       await store.writeState(runId, state);

@@ -13,10 +13,11 @@ import { FileStateStore } from '../engine/store.js';
 import type { ExecutionAdapter, ExecutionTarget } from '../executors/interface.js';
 import { LocalExecutor } from '../executors/local.js';
 import { MockExecutionAdapter } from '../executors/mock.js';
+import { GitLabCIExecutor } from '../executors/gitlab-ci.js';
 import { SSHExecutor } from '../executors/ssh.js';
 import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js';
 import { initProject } from './init.js';
-import { runWorkflowCommand } from './workflows.js';
+import { remoteCheck, runWorkflowCommand } from './workflows.js';
 import { lifecycle } from './lifecycle.js';
 
 const usage = `agent-workflow doctor [--project DIR] [--global FILE] [--override FILE]
@@ -24,7 +25,7 @@ agent-workflow validate CONTRACT FILE
 agent-workflow init|sync DIR [--dry-run]
 agent-workflow approve --request FILE | --merge --run ID
 agent-workflow submit --run ID --commit SHA
-agent-workflow dispatch --once --notes FILE --recipe FILE
+agent-workflow dispatch --once --recipe FILE [--notes FILE] [--project DIR]
 agent-workflow run test --request FILE --recipe FILE
 agent-workflow status|resume|cancel --run ID
 agent-workflow run design|delivery --request FILE [--project DIR]
@@ -42,7 +43,7 @@ function selectExecutor(target: ExecutionTarget): ExecutionAdapter {
     case 'local': return new LocalExecutor(target);
     case 'mock': return new MockExecutionAdapter();
     case 'ssh': return new SSHExecutor(target);
-    case 'gitlab-ci': throw new Error('GitLab CI execution is reserved for V0.4b');
+    case 'gitlab-ci': return new GitLabCIExecutor(target);
   }
 }
 
@@ -142,9 +143,10 @@ async function run(argv: string[]): Promise<number> {
   try {
     if (values.check) {
       const executor = selectExecutor(target);
-      const result = await executor.execute({
-        projectRoot: cwd, commandId: values.check, candidateSha, clientRequestId: requestId, timeoutMs,
-      });
+      const request = { projectRoot: cwd, commandId: values.check, candidateSha, clientRequestId: requestId, timeoutMs };
+      const result = executor instanceof SSHExecutor || executor instanceof GitLabCIExecutor
+        ? await remoteCheck(cwd, runId, executor, request, { ...request, stage: 'SelfChecking' })
+        : await executor.execute(request);
       await mark(result.exitCode === 0 ? 'completed' : 'failed');
       console.log(JSON.stringify({ run_id: runId, ...result }));
       return result.exitCode === 0 ? 0 : 1;

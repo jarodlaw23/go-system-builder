@@ -11,6 +11,8 @@
   "properties": {
     "default_profile": { "$ref": "#/definitions/key" },
     "dispatcher_host": { "$ref": "#/definitions/text" },
+    "auto_fix": { "type": "boolean" },
+    "gitlab": { "$ref": "#/definitions/gitlab" },
     "allowed_trigger_users": {
       "type": "array",
       "uniqueItems": true,
@@ -133,14 +135,75 @@
         }
       }
     },
+    "gitlabUrl": {
+      "type": "string",
+      "format": "uri",
+      "maxLength": 1024,
+      "pattern": "^(?:https://(?:[A-Za-z0-9][A-Za-z0-9.-]*|\\[[0-9A-Fa-f:]+\\])|http://(?:127\\.0\\.0\\.1|localhost))(?::[0-9]{1,5})?(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*/?$(?![\\s\\S])"
+    },
+    "gitlabProject": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        {
+          "type": "string", "maxLength": 512,
+          "pattern": "^(?:[1-9][0-9]{0,15}|[A-Za-z0-9_][A-Za-z0-9_.-]*(?:(?:/|%2[fF])[A-Za-z0-9_][A-Za-z0-9_.-]*)+)$(?![\\s\\S])"
+        }
+      ]
+    },
+    "gitlabTokenEnv": {
+      "type": "string", "maxLength": 128, "pattern": "^[A-Za-z_][A-Za-z0-9_]*$(?![\\s\\S])"
+    },
+    "gitlabTimeout": { "type": "integer", "minimum": 1, "maximum": 120000 },
+    "gitlab": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api_base_url", "project_id", "token_env"],
+      "properties": {
+        "api_base_url": { "$ref": "#/definitions/gitlabUrl" },
+        "project_id": { "$ref": "#/definitions/gitlabProject" },
+        "token_env": { "$ref": "#/definitions/gitlabTokenEnv" },
+        "timeout_ms": { "$ref": "#/definitions/gitlabTimeout" }
+      }
+    },
+    "gitlabCiTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "api_base_url", "project_id", "token_env", "ref", "job_name", "artifact_paths"],
+      "properties": {
+        "kind": { "const": "gitlab-ci" },
+        "api_base_url": { "$ref": "#/definitions/gitlabUrl" },
+        "project_id": { "$ref": "#/definitions/gitlabProject" },
+        "token_env": { "$ref": "#/definitions/gitlabTokenEnv" },
+        "timeout_ms": { "$ref": "#/definitions/gitlabTimeout" },
+        "ref": {
+          "type": "string", "maxLength": 256,
+          "pattern": "^(?!.*\\.\\.)(?!.*\\.lock(?:/|$))(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*(?<!\\.)$(?![\\s\\S])"
+        },
+        "job_name": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$(?![\\s\\S])" },
+        "artifact_paths": {
+          "type": "array", "maxItems": 32, "uniqueItems": true,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["path", "level"],
+            "properties": {
+              "path": {
+                "type": "string", "maxLength": 256,
+                "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$(?![\\s\\S])"
+              },
+              "level": { "enum": [1, 2, 3] }
+            }
+          }
+        }
+      }
+    },
     "executionTarget": {
       "oneOf": [
         {
           "type": "object",
           "additionalProperties": false,
           "required": ["kind"],
-          "properties": { "kind": { "enum": ["mock", "gitlab-ci"] } }
+          "properties": { "kind": { "const": "mock" } }
         },
+        { "$ref": "#/definitions/gitlabCiTarget" },
         {
           "type": "object",
           "additionalProperties": false,
