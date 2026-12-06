@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { ProcessOptions, ProcessResult } from '../src/adapters/process-tree.ts';
+import { LocalExecutor } from '../dist/executors/local.js';
+import { MockExecutionAdapter } from '../dist/executors/mock.js';
+import { SSHExecutor } from '../dist/executors/ssh.js';
+import type { ExecutionRequest, SshTarget } from '../src/executors/interface.ts';
+
+const makeRequest = (projectRoot: string): ExecutionRequest => ({
+  projectRoot,
+  candidateSha: 'a'.repeat(40),
+  clientRequestId: 'request-42',
+  commandId: 'verify',
+  timeoutMs: 2_500,
+});
+
+function processResult(patch: Partial<ProcessResult> = {}): ProcessResult {
+  return {
+    exitCode: 0, signal: null, timedOut: false, aborted: false, stdout: '', stderr: '',
+    truncated: false, stdoutTruncated: false, ...patch,
+  };
+}
+
+test('mock execution reports the candidate and request it was given', async () => {
+  const request = makeRequest(tmpdir());
+  const result = await new MockExecutionAdapter().execute(request);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.candidateSha, request.candidateSha);
+  assert.equal(result.clientRequestId, request.clientRequestId);
+});
+
+test('local execution only runs a configured command in its contained cwd', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'workflow-executor-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'fixture'));
+  let invoked: ProcessOptions | undefined;
+  const executor = new LocalExecutor({ kind: 'local', commands: {
+    verify: { binary_path: process.execPath, args: ['fixture.js', 'value with spaces'], cwd: 'fixture' },
+    outside: { binary_path: process.execPath, args: [], cwd: '..' },
+  } }, async (options) => {
+    invoked = options;
+    return processResult({ exitCode: 4 });
+  });
+
+  const request = makeRequest(root);
+  assert.equal((await executor.execute(request)).exitCode, 4);
+  assert.equal(invoked?.binary, process.execPath);
+  assert.equal(invoked?.cwd, await realpath(join(root, 'fixture')));
+  assert.deepEqual(invoked?.args, ['fixture.js', 'value with spaces']);
+  invoked = undefined;
+  await assert.rejects(executor.execute({ ...request, commandId: 'toString' }), /not allowlisted/);
+  await assert.rejects(executor.execute({ ...request, commandId: 'outside' }), /escapes/);
+  assert.equal(invoked, undefined);
+});
+
+test('SSH status binds the returned receipt to the exact SHA and request ID', async () => {
+  const request = makeRequest(tmpdir());
+  const target: SshTarget = {
+    kind: 'ssh', binary_path: 'transport-fixture', destination: 'ci@runner.invalid',
+    verify_path: '/fixture/run', status_path: '/fixture/status', port: 2222,
+  };
+  const receipt = {
+    candidate_sha: request.candidateSha, client_request_id: request.clientRequestId,
+    state: 'completed', job_id: '42', exit_code: 7,
+  };
+  let response = processResult({ stdout: JSON.stringify(receipt) });
+  const invocations: ProcessOptions[] = [];
+  const executor = new SSHExecutor(target, async (options) => {
+    invocations.push(options);
+    return response;
+  });
+  const result = await executor.query(request);
+  assert.equal(result.state, 'completed');
+  assert.equal(result.state === 'completed' && result.exitCode, 7);
+  assert.deepEqual(invocations.at(-1)?.args.slice(-6), [
+    '2222', '--', 'ci@runner.invalid', '/fixture/status', request.candidateSha, request.clientRequestId,
+  ]);
+
+  response = processResult({ stdout: JSON.stringify({ ...receipt, client_request_id: 'other' }) });
+  assert.equal((await executor.query(request)).state, 'unknown');
+  response = processResult({ stdout: JSON.stringify(receipt), stdoutTruncated: true });
+  assert.equal((await executor.query(request)).state, 'unknown');
+  response = processResult({ stdout: 'SSH handshake failed', exitCode: 255 });
+  assert.equal((await executor.query(request)).state, 'unknown');
+
+  const beforeExecute = invocations.length;
+  const execution = await executor.execute(request);
+  assert.equal(execution.transportUncertain, true);
+  assert.equal(invocations.length, beforeExecute + 1);
+  assert.deepEqual(invocations.at(-1)?.args.slice(-3), ['/fixture/run', request.candidateSha, request.clientRequestId]);
+});
+
+test('SSH rejects unexpected script, destination, and request tokens before transport', async () => {
+  const target: SshTarget = {
+    kind: 'ssh', binary_path: 'transport-fixture', destination: 'ci@runner.invalid',
+    verify_path: '/fixture/run', status_path: '/fixture/status',
+  };
+  const runner = async () => {
+    assert.fail('invalid input reached SSH transport');
+  };
+  assert.throws(() => new SSHExecutor({ ...target, verify_path: '/fixture/run other' }, runner), /safe absolute/);
+  assert.throws(() => new SSHExecutor({ ...target, status_path: '/fixture/status\n' }, runner), /safe absolute/);
+  assert.throws(() => new SSHExecutor({ ...target, destination: '-oProxyCommand=whatever' }, runner), /approved destination/);
+  await assert.rejects(
+    new SSHExecutor(target, runner).execute({ ...makeRequest(tmpdir()), clientRequestId: 'a;b' }),
+    /safe client request ID/,
+  );
+  await assert.rejects(
+    new SSHExecutor(target, runner).query({ ...makeRequest(tmpdir()), candidateSha: 'a'.repeat(40) + '\n' }),
+    /candidate SHA/,
+  );
+});

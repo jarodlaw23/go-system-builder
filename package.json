@@ -1,0 +1,23 @@
+{
+  "name": "agent-workflow",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local agent workflow contracts and adapters",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "bin": { "agent-workflow": "./dist/cli/index.js" },
+  "files": ["dist", "contracts", "config", "templates", ".agents", ".claude", "AGENTS.md", "CLAUDE.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.ts examples/demo-receipt-app/tests/*.test.ts examples/demo-receipt-app/tests/e2e/finance/*.spec.ts"
+  },
+  "dependencies": {
+    "ajv": "8.20.0",
+    "ajv-formats": "2.1.1",
+    "yaml": "1.10.3"
+  },
+  "devDependencies": {
+    "@types/node": "26.2.0",
+    "typescript": "5.9.3"
+  }
+}

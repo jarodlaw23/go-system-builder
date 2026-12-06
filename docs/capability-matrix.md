@@ -22,3 +22,15 @@
 | 105 / 200 | V0.5+ 才考虑 Staging 和 Production 的同制品晋级。V0.0 未访问。 |
 
 范围和阶段见[现行执行计划](plans/active-v0-execution-plan.md)。
+
+## V0.1 验收记录
+
+同一台 macOS Intel 主机，Node v22.22.2。V0.1 的 `doctor` 使用配置中的路径探测，Codex、Antigravity 和 Claude 帮助均退出 0。ZCode 仍未发现（`ENOENT`）。模拟 CLI 在虚构收款项目使用同一入口执行两个 YAML 模型配置，均产生通过 Schema 和身份检查的 File-Out。
+
+| 验证 | 结果 |
+| --- | --- |
+| 原生 Codex File-Out | 设 `RUN_REAL_CLI_TESTS=1` 实跑，退出 1。宿主限制导致状态数据库不可写，进程内 app-server 初始化返回 `Operation not permitted`。 |
+| 原生 Claude File-Out | 同次冒烟实跑，退出 1。客户端返回 `Not logged in · Please run /login`。 |
+| 两个原生 CLI 的 File-Out 门槛 | 尚未通过。两项均无 File-Out，不能用模拟结果代替。 |
+| ZCode 自定义路径 | 本机以自建 Node 启动器夹具验证参数和私有 File-Out，原生 ZCode 未跑。 |
+| Local / SSH 与进程树 | 本地执行器和 macOS 进程组终止已验证。SSH 用替身传输，未访问远端，Windows 终止路径尚未实机运行。 |

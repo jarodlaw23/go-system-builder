@@ -1,0 +1,18 @@
+# Replace with the exact hostname before any later Dispatcher phase.
+dispatcher_host: configure-dispatcher-host
+allowed_trigger_users: []
+execution_targets:
+  deterministic-mock:
+    kind: mock
+  # An approved local target maps stable IDs to fixed executable argv.
+  # An SSH target requires an approved destination and separate fixed
+  # verify_path and status_path. V0.1 does not deploy those scripts.
+environment_targets:
+  isolated-demo:
+    kind: isolated_test
+    expected_build_id: synthetic-demo
+    # These are contract examples. V0.1 does not run environment lifecycle stages.
+    prepare: { command: node, args: ['--version'] }
+    verify_identity: { command: node, args: ['--version'] }
+    reset_data: { command: node, args: ['--version'] }
+    teardown: { command: node, args: ['--version'] }

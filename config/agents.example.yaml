@@ -1,0 +1,36 @@
+# Model IDs are supplied by the project or trusted task overlay for each runtime.
+default_profile: demo
+profiles:
+  demo:
+    model: receipt-fixture
+    runtime: mock
+    agent_host: developer
+    tool_profile: no-tools
+    execution_target: deterministic-mock
+    environment_target: isolated-demo
+agent_hosts:
+  developer:
+    kind: local
+tool_profiles:
+  no-tools:
+    allowed_tools: []
+runtimes:
+  mock:
+    kind: mock
+  codex:
+    kind: codex
+    binary_path: codex
+  antigravity:
+    kind: agy
+    binary_path: agy
+  claude:
+    kind: claude
+    binary_path: claude
+  zcode:
+    kind: zcode
+    binary_path: zcode
+    # Set binary_path or replace it with node_script_path. Set the verified
+    # model/print argv template before selecting this runtime in a profile.
+  # generic:
+  #   kind: generic-cli
+    # Supply binary_path or node_script_path and the verified argv template.

@@ -1,0 +1,212 @@
+#!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
+import { readFile, realpath, writeFile } from 'node:fs/promises';
+import { hostname } from 'node:os';
+import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { createAgentAdapter, probeRuntime } from '../adapters/index.js';
+import { environmentSecrets, redactText, runProcess } from '../adapters/process-tree.js';
+import { assertAgentHost, exampleAgentsPath, loadConfig, readData } from '../config/loader.js';
+import { type ContractName, validateContract } from '../contracts/validator.js';
+import { buildPrompt } from '../engine/prompt-builder.js';
+import { FileStateStore } from '../engine/store.js';
+import type { ExecutionAdapter, ExecutionTarget } from '../executors/interface.js';
+import { LocalExecutor } from '../executors/local.js';
+import { MockExecutionAdapter } from '../executors/mock.js';
+import { SSHExecutor } from '../executors/ssh.js';
+import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js';
+import { initProject } from './init.js';
+
+const usage = `agent-workflow doctor [--project DIR] [--global FILE] [--override FILE]
+agent-workflow validate CONTRACT FILE
+agent-workflow init|sync DIR [--dry-run]
+agent-workflow run --task FILE [--project DIR] [--global FILE] [--override FILE] [--profile NAME]
+                   [--commit SHA] [--request-id ID] [--timeout-ms N] [--fixture FILE | --check ID]`;
+
+const configOptions = {
+  project: { type: 'string' },
+  global: { type: 'string' },
+  override: { type: 'string' },
+} as const;
+
+function selectExecutor(target: ExecutionTarget): ExecutionAdapter {
+  switch (target.kind) {
+    case 'local': return new LocalExecutor(target);
+    case 'mock': return new MockExecutionAdapter();
+    case 'ssh': return new SSHExecutor(target);
+    case 'gitlab-ci': throw new Error('GitLab CI execution is reserved for V0.4b');
+  }
+}
+
+async function doctor(argv: string[]): Promise<number> {
+  const { values } = parseArgs({ args: argv, options: configOptions });
+  const cwd = resolve(values.project ?? '.');
+  let runtimes: Record<string, RuntimeSpec>;
+  if (values.project || values.global || values.override) {
+    ({ config: { runtimes } } = await loadConfig({
+      projectRoot: cwd, globalPath: values.global, overridePath: values.override,
+    }));
+  } else {
+    // The shipped sample provides a probe list without consulting project credentials.
+    ({ runtimes } = await readData(exampleAgentsPath) as { runtimes: Record<string, RuntimeSpec> });
+  }
+  console.log(`Node ${process.version} (${process.platform}/${process.arch})`);
+  const checks = await Promise.all(Object.entries(runtimes).map(async ([name, runtime]) => ({
+    name, runtime, result: await probeRuntime(runtime, cwd),
+  })));
+  for (const { name, runtime, result } of checks) {
+    const label = runtime.kind === 'mock' ? 'fixture' : result.available ? 'help/version OK' : 'unavailable';
+    console.log(`${name}: ${label} (${result.detail})`);
+  }
+  console.log('Help/version checks do not verify sign-in, model access, or File-Out.');
+  return 0;
+}
+
+async function run(argv: string[]): Promise<number> {
+  const { values } = parseArgs({ args: argv, options: {
+    ...configOptions,
+    task: { type: 'string' },
+    profile: { type: 'string' },
+    commit: { type: 'string' },
+    'request-id': { type: 'string' },
+    'timeout-ms': { type: 'string' },
+    fixture: { type: 'string' },
+    check: { type: 'string' },
+  } });
+  if (!values.task) throw new Error('run requires --task FILE');
+  if (values.fixture && values.check) throw new Error('--fixture and --check are mutually exclusive');
+  const cwd = await realpath(resolve(values.project ?? '.'));
+  const task = await readData(values.task);
+  validateContract('task', task);
+  const { config, config_hash } = await loadConfig({
+    projectRoot: cwd, globalPath: values.global, overridePath: values.override,
+  });
+  const profileName = values.profile ?? config.default_profile;
+  const profile = Object.hasOwn(config.profiles, profileName) ? config.profiles[profileName] : undefined;
+  if (!profile) throw new Error(`Unknown profile: ${profileName}`);
+  const runtime = config.runtimes[profile.runtime]!;
+  const host = config.agent_hosts[profile.agent_host]!;
+  const tools = config.tool_profiles[profile.tool_profile]!;
+  const target = config.execution_targets[profile.execution_target]!;
+  const environment = config.environment_targets[profile.environment_target]!;
+  if (values.check && environment.kind !== 'isolated_test') {
+    throw new Error('V0.1 execution requires an isolated_test environment target');
+  }
+  const timeoutMs = Number(values['timeout-ms'] ?? 60_000);
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 900_000) {
+    throw new Error('--timeout-ms must be between 1 and 900000');
+  }
+  const requestId = values['request-id'] ?? randomUUID();
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(requestId)) throw new Error('Invalid request ID');
+
+  const git = await runProcess({
+    binary: 'git', args: ['rev-parse', '--verify', 'HEAD'], cwd, timeoutMs: Math.min(timeoutMs, 5_000),
+  });
+  const checkedOut = git.stdout.trim();
+  if (git.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(checkedOut)) {
+    throw new Error('run requires a checkout with a 40-character HEAD SHA');
+  }
+  const candidateSha = values.commit ?? checkedOut;
+  if (candidateSha !== checkedOut) throw new Error('Candidate SHA does not match checkout HEAD');
+
+  const runId = randomUUID();
+  const store = new FileStateStore(cwd);
+  const runDir = join(cwd, '.agent-runtime', 'runs', runId);
+  const outputPath = join(runDir, 'file-out.json');
+  const identity = {
+    request_id: requestId, candidate_sha: candidateSha, profile: profileName, config_hash,
+    actual_runtime: runtime.kind, actual_model: profile.model, actual_host: hostname(),
+  };
+  const mark = async (status: string) => {
+    await store.writeState(runId, { ...identity, status });
+    await store.appendEvent(runId, { ...identity, status, time: new Date().toISOString() });
+  };
+  if (values.fixture && runtime.kind !== 'mock') throw new Error('--fixture is reserved for the mock runtime');
+  if (runtime.kind === 'mock' && !values.fixture && !values.check) {
+    throw new Error('The mock runtime needs an explicit --fixture FILE');
+  }
+  const prompt = values.check ? undefined : buildPrompt({
+    task: task as WorkflowTask, outputPath, requestId, candidateSha, configHash: config_hash,
+    runtime: runtime.kind, model: profile.model, host: identity.actual_host,
+    allowedTools: tools.allowed_tools, expectedBuildId: environment.expected_build_id,
+  });
+  await mark('running');
+  try {
+    if (values.check) {
+      const executor = selectExecutor(target);
+      const result = await executor.execute({
+        projectRoot: cwd, commandId: values.check, candidateSha, clientRequestId: requestId, timeoutMs,
+      });
+      await mark(result.exitCode === 0 ? 'completed' : 'failed');
+      console.log(JSON.stringify({ run_id: runId, ...result }));
+      return result.exitCode === 0 ? 0 : 1;
+    }
+
+    assertAgentHost(host);
+    const adapter = createAgentAdapter(runtime.kind);
+    const result = await adapter.run({
+      runtime, model: profile.model, toolProfile: tools, prompt: prompt!, cwd, outputPath, timeoutMs,
+      mockFileOut: values.fixture ? await readFile(values.fixture, 'utf8') : undefined,
+    });
+    if (result.exitCode !== 0 || !result.fileOut) {
+      const detail = result.timedOut ? 'timed out' : result.stderr.trim() || result.stdout.trim() || 'no File-Out result';
+      throw new Error(`${runtime.kind} exit ${result.exitCode ?? 'unavailable'}: ${detail}`);
+    }
+    if (redactText(result.fileOut, environmentSecrets()) !== result.fileOut) {
+      throw new Error('File-Out contains potentially sensitive data');
+    }
+    let output: unknown;
+    try {
+      output = JSON.parse(result.fileOut);
+    } catch {
+      throw new Error('File-Out is not valid JSON');
+    }
+    validateContract('result', output);
+    const parsed = output as FileOutResult;
+    if (parsed.request_id !== requestId || parsed.tested_commit !== candidateSha ||
+        parsed.actual_runtime !== runtime.kind || parsed.actual_model !== profile.model ||
+        parsed.actual_host !== identity.actual_host) {
+      throw new Error('File-Out does not match the request identity');
+    }
+    if (parsed.status === 'passed') {
+      throw new Error('V0.1 single inference cannot authorize an acceptance pass');
+    }
+    await writeFile(outputPath, JSON.stringify(output, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+    await mark('completed');
+    console.log(JSON.stringify({ run_id: runId, file_out: outputPath, status: parsed.status }));
+    return 0;
+  } catch (error) {
+    await mark('failed');
+    throw error;
+  }
+}
+
+async function main([command, ...argv]: string[]): Promise<number> {
+  if (!command || command === '--help') {
+    console.log(usage);
+    return 0;
+  }
+  if (command === 'doctor') return doctor(argv);
+  if (command === 'run') return run(argv);
+  if (command === 'validate') {
+    if (argv.length !== 2) throw new Error('validate requires CONTRACT FILE');
+    validateContract(argv[0] as ContractName, await readData(argv[1]!));
+    console.log(`Valid ${argv[0]}`);
+    return 0;
+  }
+  if (command === 'init' || command === 'sync') {
+    const { positionals, values } = parseArgs({
+      args: argv, allowPositionals: true, options: { 'dry-run': { type: 'boolean' } },
+    });
+    if (positionals.length !== 1) throw new Error(`${command} requires one directory`);
+    const actions = await initProject(positionals[0]!, { mode: command, dryRun: values['dry-run'] });
+    for (const action of actions) console.log(`${action.action} ${action.path}`);
+    return 0;
+  }
+  throw new Error(`Unknown command ${command}. Use --help.`);
+}
+
+main(process.argv.slice(2)).then(code => { process.exitCode = code; }).catch((error: unknown) => {
+  console.error(redactText(error instanceof Error ? error.message : String(error), environmentSecrets()));
+  process.exitCode = 1;
+});

@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://agent-workflow.local/contracts/task.schema.json",
+  "title": "Task",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["plan_key", "depth", "risks", "depends_on", "write_paths"],
+  "properties": {
+    "plan_key": { "$ref": "#/definitions/key" },
+    "depth": { "enum": ["system", "module", "feature", "arch", "quick_change", "bug_fix"] },
+    "title": { "$ref": "#/definitions/text" },
+    "description": { "$ref": "#/definitions/text" },
+    "spec_revision": { "$ref": "#/definitions/sha" },
+    "risks": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/text" } },
+    "depends_on": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/key" } },
+    "write_paths": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/path" } },
+    "acceptance": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "description", "required"],
+        "properties": {
+          "id": { "$ref": "#/definitions/key" },
+          "description": { "$ref": "#/definitions/text" },
+          "required": { "type": "boolean" }
+        }
+      }
+    },
+    "test_diff_justification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["spec_revision", "design_ref", "reason"],
+      "properties": {
+        "spec_revision": { "$ref": "#/definitions/sha" },
+        "design_ref": { "$ref": "#/definitions/path" },
+        "reason": { "$ref": "#/definitions/text" }
+      }
+    }
+  },
+  "definitions": {
+    "key": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$" },
+    "text": { "type": "string", "minLength": 1, "pattern": "\\S" },
+    "sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "path": { "type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//)[^:\\\\\\u0000-\\u001f]+$" }
+  }
+}

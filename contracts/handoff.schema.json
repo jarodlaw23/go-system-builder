@@ -1,0 +1,31 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://agent-workflow.local/contracts/handoff.schema.json",
+  "title": "Handoff",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["request_id", "commit_sha", "spec_revision", "actual_runtime", "actual_model", "actual_host"],
+  "properties": {
+    "request_id": { "$ref": "#/definitions/id" },
+    "client_request_id": { "$ref": "#/definitions/id" },
+    "commit_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "spec_revision": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "plan_key": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$" },
+    "actual_runtime": { "$ref": "#/definitions/text" },
+    "actual_model": { "$ref": "#/definitions/text" },
+    "actual_host": { "$ref": "#/definitions/text" },
+    "pipeline_id": { "$ref": "#/definitions/remoteId" },
+    "job_id": { "$ref": "#/definitions/remoteId" },
+    "build_id": { "$ref": "#/definitions/text" }
+  },
+  "definitions": {
+    "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$" },
+    "text": { "type": "string", "minLength": 1, "pattern": "\\S" },
+    "remoteId": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1 },
+        { "type": "string", "pattern": "^[1-9][0-9]*$" }
+      ]
+    }
+  }
+}

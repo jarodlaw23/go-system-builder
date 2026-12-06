@@ -1,0 +1,196 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { win32 } from 'node:path';
+
+export interface ProcessOptions {
+  binary: string;
+  args: readonly string[];
+  cwd: string;
+  stdin?: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  stdoutLimitBytes?: number;
+  logLimitBytes?: number;
+  secretValues?: readonly string[];
+}
+
+export interface ProcessResult {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  aborted: boolean;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  stdoutTruncated: boolean;
+}
+
+export const LOG_LIMIT_BYTES = 4096;
+export const REDACTED = '[REDACTED]';
+const FORCE_KILL_DELAY_MS = 250;
+const isWindows = process.platform === 'win32';
+
+export function environmentSecrets(env: NodeJS.ProcessEnv = process.env): string[] {
+  return Object.entries(env).flatMap(([key, value]) =>
+    value && value.length >= 4 && /token|password|passwd|secret|api_?key|credential|authorization/i.test(key)
+      ? [value]
+      : []
+  );
+}
+
+export function redactText(value: string, secretValues: readonly string[] = []): string {
+  let text = value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  for (const secret of [...new Set(secretValues)].sort((a, b) => b.length - a.length)) {
+    if (secret) text = text.split(secret).join(REDACTED);
+  }
+  return text
+    .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g, REDACTED)
+    .replace(/\b(Bearer|Basic)\s+[a-zA-Z0-9._~+/=-]+/gi, `$1 ${REDACTED}`)
+    .replace(/([a-z][a-z\d+.-]*:\/\/)[^\s\/@:]+:[^\s\/@]+@/gi, `$1${REDACTED}@`)
+    .replace(/\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|AKIA[A-Z0-9]{16})\b/g, REDACTED)
+    .replace(/((?:["']?[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?)\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;\]}]+)/gi, `$1"${REDACTED}"`);
+}
+
+class Capture {
+  private readonly chunks: Buffer[] = [];
+  private size = 0;
+  truncated = false;
+
+  constructor(private readonly limit: number) {}
+
+  add(chunk: Buffer): void {
+    if (this.truncated) return;
+    if (chunk.length > this.limit - this.size) {
+      // The boundary could cut a credential in half. Omit the stream instead of logging a partial value.
+      this.truncated = true;
+      this.chunks.length = 0;
+      return;
+    }
+    this.size += chunk.length;
+    this.chunks.push(chunk);
+  }
+
+  safeText(secrets: readonly string[]): string {
+    if (this.truncated) return '';
+    const text = redactText(Buffer.concat(this.chunks).toString('utf8'), secrets);
+    if (Buffer.byteLength(text) > this.limit) {
+      this.truncated = true;
+      return '';
+    }
+    return text;
+  }
+}
+
+function unixSignal(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+  }
+}
+
+function windowsKill(child: ChildProcess, pid: number): Promise<void> {
+  return new Promise((resolve) => {
+    const systemRoot = process.env.SystemRoot;
+    const taskkill = systemRoot ? win32.join(systemRoot, 'System32', 'taskkill.exe') : 'taskkill.exe';
+    const killer = spawn(taskkill, ['/PID', String(pid), '/T', '/F'], {
+      shell: false, stdio: 'ignore', windowsHide: true
+    });
+    const fallback = () => { child.kill('SIGKILL'); resolve(); };
+    killer.once('error', fallback);
+    killer.once('close', (code) => code === 0 ? resolve() : fallback());
+  });
+}
+
+function rejectOpaqueShell(binary: string, args: readonly string[]): void {
+  const program = win32.basename(binary).toLowerCase().replace(/\.exe$/, '');
+  const shell = /^(?:sh|bash|dash|ash|zsh|ksh|fish|csh|tcsh)$/;
+  if ((shell.test(program) && args.some((arg) => /^-[^-]*c/.test(arg) || arg === '--command')) ||
+      (program === 'cmd' && args.some((arg) => /^\/[ck]$/i.test(arg))) ||
+      (/^(?:powershell|pwsh)$/.test(program) && args.some((arg) => /^-(?:c|command|e|enc|encodedcommand)$/i.test(arg)))) {
+    throw new Error('Inline shell commands are not allowed. Configure an executable or a script with explicit arguments.');
+  }
+}
+
+export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
+  rejectOpaqueShell(options.binary, options.args);
+  const logLimit = options.logLimitBytes ?? LOG_LIMIT_BYTES;
+  const stdoutLimit = options.stdoutLimitBytes ?? logLimit;
+  if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 2_147_483_647 ||
+      !Number.isSafeInteger(logLimit) || logLimit < 1 || logLimit > LOG_LIMIT_BYTES ||
+      !Number.isSafeInteger(stdoutLimit) || stdoutLimit < 1 || stdoutLimit > 1_048_576) {
+    throw new Error('Invalid timeout or output budget');
+  }
+  const env = options.env ?? process.env;
+  const secretValues = [...environmentSecrets(env), ...(options.secretValues ?? [])];
+  const stdout = new Capture(stdoutLimit);
+  const stderr = new Capture(logLimit);
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null, signal: null, timedOut: false, aborted: true,
+      stdout: '', stderr: '', truncated: false, stdoutTruncated: false
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(options.binary, [...options.args], {
+      cwd: options.cwd, env, shell: false, detached: !isWindows,
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true
+    });
+    let timedOut = false;
+    let aborted = false;
+    let stopping: Promise<void> | undefined;
+
+    const stop = (reason: 'timeout' | 'abort') => {
+      if (timedOut || aborted) return;
+      timedOut = reason === 'timeout';
+      aborted = reason === 'abort';
+      const pid = child.pid;
+      if (pid === undefined) return;
+      stopping = (async () => {
+        if (isWindows) {
+          await windowsKill(child, pid);
+        } else {
+          try { unixSignal(pid, 'SIGTERM'); } catch { child.kill('SIGTERM'); }
+          await new Promise<void>((done) => setTimeout(done, FORCE_KILL_DELAY_MS));
+          try { unixSignal(pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+        }
+        // A process outside the group may retain inherited pipes. Do not let that hold the runner open.
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+      })();
+    };
+
+    const alarm = setTimeout(() => stop('timeout'), options.timeoutMs);
+    const onAbort = () => stop('abort');
+    const cleanup = () => {
+      clearTimeout(alarm);
+      options.signal?.removeEventListener('abort', onAbort);
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (options.signal?.aborted) onAbort();
+
+    child.stdout.on('data', (chunk: Buffer) => stdout.add(chunk));
+    child.stderr.on('data', (chunk: Buffer) => stderr.add(chunk));
+    child.stdin.on('error', () => {
+      // A command may exit without consuming stdin. Its process status is authoritative.
+    });
+    child.once('error', (error: NodeJS.ErrnoException) => {
+      cleanup();
+      reject(new Error(`Could not start configured executable (${error.code ?? 'UNKNOWN'})`));
+    });
+    child.once('close', (exitCode, signal) => {
+      cleanup();
+      void Promise.resolve(stopping).then(() => {
+        const safeStdout = stdout.safeText(secretValues);
+        const safeStderr = stderr.safeText(secretValues);
+        resolve({
+          exitCode, signal, timedOut, aborted, stdout: safeStdout, stderr: safeStderr,
+          truncated: stdout.truncated || stderr.truncated, stdoutTruncated: stdout.truncated
+        });
+      }, reject);
+    });
+    child.stdin.end(options.stdin);
+  });
+}

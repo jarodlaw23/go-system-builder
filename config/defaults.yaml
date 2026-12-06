@@ -1,0 +1,6 @@
+budgets:
+  product_fix_max: 2
+  test_fix_max: 2
+  total_fix_max: 3
+  self_fix_max: 1
+  log_summary_bytes: 4096

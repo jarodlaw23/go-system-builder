@@ -1,0 +1,182 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://agent-workflow.local/contracts/agent-config.schema.json",
+  "title": "Effective Agent Configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "default_profile", "dispatcher_host", "allowed_trigger_users", "profiles", "runtimes",
+    "agent_hosts", "tool_profiles", "execution_targets", "environment_targets"
+  ],
+  "properties": {
+    "default_profile": { "$ref": "#/definitions/key" },
+    "dispatcher_host": { "$ref": "#/definitions/text" },
+    "allowed_trigger_users": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$" }
+    },
+    "profiles": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/definitions/key" },
+      "additionalProperties": { "$ref": "#/definitions/profile" }
+    },
+    "runtimes": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/definitions/key" },
+      "additionalProperties": { "$ref": "#/definitions/runtime" }
+    },
+    "agent_hosts": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/definitions/key" },
+      "additionalProperties": { "$ref": "#/definitions/agentHost" }
+    },
+    "tool_profiles": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/definitions/key" },
+      "additionalProperties": { "$ref": "#/definitions/toolProfile" }
+    },
+    "execution_targets": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/definitions/key" },
+      "additionalProperties": { "$ref": "#/definitions/executionTarget" }
+    },
+    "environment_targets": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/definitions/key" },
+      "additionalProperties": { "$ref": "environment.schema.json" }
+    }
+  },
+  "definitions": {
+    "key": {
+      "type": "string",
+      "pattern": "^(?!(?:constructor|prototype|__proto__)$)[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "text": { "type": "string", "minLength": 1, "pattern": "\\S" },
+    "executable": {"type":"string","minLength":1,"pattern":"^(?=.*\\S)[^\\u0000-\\u001f\\u007f]+$"},
+    "args": { "type": "array", "items": { "type": "string", "pattern": "^[^\\u0000]*$" } },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model", "runtime", "agent_host", "tool_profile", "execution_target", "environment_target"],
+      "properties": {
+        "model": {"type":"string","pattern":"^(?!-)(?=.*\\S)[^\\u0000-\\u001f\\u007f]+$"},
+        "runtime": { "$ref": "#/definitions/key" },
+        "agent_host": { "$ref": "#/definitions/key" },
+        "tool_profile": { "$ref": "#/definitions/key" },
+        "execution_target": { "$ref": "#/definitions/key" },
+        "environment_target": { "$ref": "#/definitions/key" }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["mock", "codex", "agy", "zcode", "claude", "generic-cli"] },
+        "binary_path": { "$ref": "#/definitions/executable" },
+        "node_script_path": { "$ref": "#/definitions/executable" },
+        "node_binary_path": { "$ref": "#/definitions/executable" },
+        "args": { "$ref": "#/definitions/args" },
+        "probe_args": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": { "enum": ["--version", "--help"] }
+        }
+      },
+      "dependencies": { "node_binary_path": ["node_script_path"] },
+      "if": { "properties": { "kind": { "const": "mock" } } },
+      "then": {
+        "not": {
+          "anyOf": [
+            { "required": ["binary_path"] },
+            { "required": ["node_script_path"] },
+            { "required": ["args"] },
+            { "required": ["probe_args"] }
+          ]
+        }
+      },
+      "else": {
+        "oneOf": [
+          { "required": ["binary_path"] },
+          { "required": ["node_script_path"] }
+        ]
+      }
+    },
+    "agentHost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["local", "remote-approved"] },
+        "host": { "$ref": "#/definitions/text" }
+      },
+      "if": { "properties": { "kind": { "const": "remote-approved" } } },
+      "then": { "required": ["host"] }
+    },
+    "toolProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allowed_tools"],
+      "properties": {
+        "allowed_tools": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type":"string","pattern":"^[A-Za-z0-9_:.()-]+$"}
+        }
+      }
+    },
+    "executionTarget": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "enum": ["mock", "gitlab-ci"] } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "commands"],
+          "properties": {
+            "kind": { "const": "local" },
+            "commands": {
+              "type": "object",
+              "propertyNames": { "$ref": "#/definitions/key" },
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["binary_path", "args"],
+                "properties": {
+                  "binary_path": { "$ref": "#/definitions/executable" },
+                  "args": { "$ref": "#/definitions/args" },
+                  "cwd": { "$ref": "#/definitions/executable" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "binary_path", "destination", "verify_path", "status_path"],
+          "properties": {
+            "kind": { "const": "ssh" },
+            "binary_path": { "$ref": "#/definitions/executable" },
+            "destination": { "type": "string", "pattern": "^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?(?:[A-Za-z0-9][A-Za-z0-9.-]*|\\[[0-9A-Fa-f:]+\\])$" },
+            "verify_path": {"type":"string","pattern":"^(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$"},
+            "status_path": {"type":"string","pattern":"^(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$"},
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          }
+        }
+      ]
+    }
+  }
+}

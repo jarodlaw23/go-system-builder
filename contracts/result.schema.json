@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://agent-workflow.local/contracts/result.schema.json",
+  "title": "File-Out Result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["request_id", "tested_commit", "status", "actual_runtime", "actual_model", "actual_host", "acceptance"],
+  "properties": {
+    "request_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$" },
+    "tested_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "build_id": { "$ref": "#/definitions/text" },
+    "status": { "enum": ["passed", "failed", "blocked", "inconclusive"] },
+    "failure_kind": {
+      "enum": [
+        "product_defect", "test_defect", "design_defect", "blocked", "environment",
+        "permissions", "quota", "version_mismatch", "inconclusive", "insufficient_evidence"
+      ]
+    },
+    "summary": { "type": "string", "maxLength": 4096 },
+    "actual_runtime": { "$ref": "#/definitions/text" },
+    "actual_model": { "$ref": "#/definitions/text" },
+    "actual_host": { "$ref": "#/definitions/text" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "acceptance": { "type": "array", "items": { "$ref": "#/definitions/acceptance" } }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "status": { "const": "passed" } } },
+      "then": { "not": { "required": ["failure_kind"] }, "properties": { "acceptance": { "type": "array", "minItems": 1 } } },
+      "else": { "required": ["failure_kind"] }
+    },
+    {
+      "if": { "properties": { "status": { "const": "failed" } } },
+      "then": { "properties": { "failure_kind": { "enum": ["product_defect", "test_defect", "design_defect"] } } }
+    },
+    {
+      "if": { "properties": { "status": { "const": "blocked" } } },
+      "then": { "properties": { "failure_kind": { "enum": ["blocked", "environment", "permissions", "quota", "version_mismatch"] } } }
+    },
+    {
+      "if": { "properties": { "status": { "const": "inconclusive" } } },
+      "then": { "properties": { "failure_kind": { "enum": ["inconclusive", "insufficient_evidence"] } } }
+    }
+  ],
+  "definitions": {
+    "text": { "type": "string", "minLength": 1, "pattern": "\\S" },
+    "acceptance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["acceptance_id", "executed", "status", "producer", "runner_host", "actual_runtime", "actual_model", "evidence_ref"],
+      "properties": {
+        "acceptance_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$" },
+        "executed": { "type": "boolean" },
+        "status": { "enum": ["passed", "failed", "skipped", "not_run"] },
+        "producer": { "enum": ["dev_self_check", "ci_fixed", "qa_supplement"] },
+        "runner_host": { "$ref": "#/definitions/text" },
+        "actual_runtime": { "$ref": "#/definitions/text" },
+        "actual_model": { "$ref": "#/definitions/text" },
+        "evidence_ref": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//)[^:\\\\\\u0000-\\u001f]+$" }
+          ]
+        }
+      },
+      "if": { "properties": { "executed": { "const": true } } },
+      "then": {
+        "properties": {
+          "status": { "enum": ["passed", "failed"] },
+          "evidence_ref": { "type": "string" }
+        }
+      },
+      "else": { "properties": { "status": { "enum": ["skipped", "not_run"] } } }
+    }
+  }
+}

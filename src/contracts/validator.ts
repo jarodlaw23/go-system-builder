@@ -1,0 +1,117 @@
+import { readFileSync } from 'node:fs';
+import { realpath, stat } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { Ajv, type AnySchema, type ValidateFunction } from 'ajv';
+
+const addFormats: typeof import('ajv-formats').default = createRequire(import.meta.url)('ajv-formats');
+const names = ['task', 'agent-config', 'workflow', 'handoff', 'environment', 'result'] as const;
+export type ContractName = typeof names[number];
+
+const contractId = (name: ContractName) => `https://agent-workflow.local/contracts/${name}.schema.json`;
+const validators = new Map<ContractName, ValidateFunction>();
+const ajv = new Ajv({ allErrors: true, strict: true, strictRequired: false, ownProperties: true });
+addFormats(ajv);
+
+for (const name of names) {
+  const path = new URL(`../../contracts/${name}.schema.json`, import.meta.url);
+  ajv.addSchema(JSON.parse(readFileSync(path, 'utf8')) as AnySchema);
+}
+
+export function validateContract(name: ContractName, value: unknown): void {
+  let validate = validators.get(name);
+  if (!validate) {
+    validate = ajv.getSchema(contractId(name));
+    if (!validate) throw new Error(`Unknown contract: ${name}`);
+    validators.set(name, validate);
+  }
+  if (!validate(value)) {
+    const details = validate.errors?.map(({ instancePath, message }) => `${instancePath || '/'} ${message}`);
+    throw new Error(`Invalid ${name}: ${details?.join('; ')}`);
+  }
+  if (name === 'agent-config') validateProfileReferences(value as AgentConfigReferences);
+}
+
+const profileMaps = {
+  runtime: 'runtimes',
+  agent_host: 'agent_hosts',
+  tool_profile: 'tool_profiles',
+  execution_target: 'execution_targets',
+  environment_target: 'environment_targets',
+} as const;
+
+type AgentConfigReferences = Record<typeof profileMaps[keyof typeof profileMaps], Record<string, unknown>> & {
+  default_profile: string;
+  profiles: Record<string, Record<keyof typeof profileMaps, string>>;
+};
+
+function validateProfileReferences(config: AgentConfigReferences): void {
+  if (!Object.hasOwn(config.profiles, config.default_profile)) {
+    throw new Error('Invalid agent-config: default_profile must name a configured profile');
+  }
+  const dimensions = Object.keys(profileMaps) as (keyof typeof profileMaps)[];
+  for (const [id, profile] of Object.entries(config.profiles)) {
+    for (const dimension of dimensions) {
+      if (!Object.hasOwn(config[profileMaps[dimension]], profile[dimension])) {
+        throw new Error(`Invalid agent-config: profile "${id}" has an unknown ${dimension}`);
+      }
+    }
+  }
+}
+
+interface AcceptanceResult {
+  status: 'passed' | 'failed' | 'blocked' | 'inconclusive';
+  tested_commit: string;
+  build_id?: string;
+  acceptance: {
+    acceptance_id: string;
+    executed: boolean;
+    status: 'passed' | 'failed' | 'skipped' | 'not_run';
+    producer: 'dev_self_check' | 'ci_fixed' | 'qa_supplement';
+    evidence_ref: string | null;
+  }[];
+}
+
+interface AcceptanceOptions {
+  candidateSha: string;
+  requiredAcceptanceIds: readonly string[];
+  evidenceRoot: string;
+  expectedBuildId?: string;
+}
+
+function isWithin(root: string, path: string): boolean {
+  const remainder = relative(root, path);
+  return remainder !== '' && !isAbsolute(remainder) && remainder !== '..' && !remainder.startsWith(`..${sep}`);
+}
+
+/** Authorize a passed result only when every required criterion has same-SHA independent evidence. */
+export async function validateAcceptance(value: unknown, options: AcceptanceOptions): Promise<void> {
+  validateContract('result', value);
+  const result = value as AcceptanceResult;
+  if (result.status !== 'passed') throw new Error('Acceptance result did not pass');
+  if (result.tested_commit !== options.candidateSha) throw new Error('Acceptance candidate SHA mismatch');
+  if (options.expectedBuildId !== undefined && result.build_id !== options.expectedBuildId) {
+    throw new Error('Acceptance build ID mismatch');
+  }
+  if (options.requiredAcceptanceIds.length === 0) throw new Error('No required acceptance criteria supplied');
+
+  const entries = new Map(result.acceptance.map((entry) => [entry.acceptance_id, entry]));
+  if (entries.size !== result.acceptance.length) throw new Error('Duplicate acceptance evidence IDs');
+
+  const root = await realpath(options.evidenceRoot);
+  for (const id of options.requiredAcceptanceIds) {
+    const entry = entries.get(id);
+    if (!entry?.executed || entry.status !== 'passed' || entry.evidence_ref === null) {
+      throw new Error(`Required acceptance criterion ${id} lacks passing evidence`);
+    }
+    if (entry.producer === 'dev_self_check') {
+      throw new Error(`Required acceptance criterion ${id} lacks independent evidence`);
+    }
+    try {
+      const path = await realpath(resolve(root, entry.evidence_ref));
+      if (!isWithin(root, path) || !(await stat(path)).isFile()) throw new Error('Evidence is not an in-scope file');
+    } catch {
+      throw new Error(`Invalid or missing evidence for acceptance criterion ${id}`);
+    }
+  }
+}

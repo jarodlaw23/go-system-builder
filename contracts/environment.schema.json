@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://agent-workflow.local/contracts/environment.schema.json",
+  "title": "Environment Target",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "expected_build_id", "prepare", "verify_identity", "reset_data", "teardown"],
+  "properties": {
+    "kind": { "enum": ["isolated_test", "staging", "production"] },
+    "expected_build_id": { "type": "string", "minLength": 1, "pattern": "\\S" },
+    "prepare": { "$ref": "#/definitions/command" },
+    "verify_identity": { "$ref": "#/definitions/command" },
+    "reset_data": { "$ref": "#/definitions/command" },
+    "teardown": { "$ref": "#/definitions/command" }
+  },
+  "definitions": {
+    "command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "args"],
+      "properties": {
+        "command": { "type": "string", "minLength": 1, "pattern": "^[^\\u0000-\\u001f]+$" },
+        "args": { "type": "array", "items": { "type": "string", "pattern": "^[^\\u0000]*$" } }
+      }
+    }
+  }
+}

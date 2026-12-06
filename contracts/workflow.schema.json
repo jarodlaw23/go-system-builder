@@ -1,0 +1,49 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://agent-workflow.local/contracts/workflow.schema.json",
+  "title": "Workflow",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["stages", "budgets"],
+  "properties": {
+    "stages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "profile"],
+        "properties": {
+          "name": { "$ref": "#/definitions/key" },
+          "profile": { "$ref": "#/definitions/key" }
+        }
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["product_fix_max", "test_fix_max", "total_fix_max", "self_fix_max", "log_summary_bytes"],
+      "properties": {
+        "product_fix_max": { "type": "integer", "minimum": 0, "maximum": 2 },
+        "test_fix_max": { "type": "integer", "minimum": 0, "maximum": 2 },
+        "total_fix_max": { "type": "integer", "minimum": 0, "maximum": 3 },
+        "self_fix_max": { "type": "integer", "minimum": 0, "maximum": 1 },
+        "log_summary_bytes": { "type": "integer", "minimum": 1, "maximum": 4096 }
+      }
+    },
+    "status": {
+      "enum": [
+        "Pending", "Designing", "AwaitingApproval", "ReadyForDev", "Developing",
+        "StaticGating", "SelfChecking", "ReadyForTest", "Testing", "FixingProduct", "FixingTest",
+        "AwaitingMerge", "Paused", "PausedRedline", "PausedDesign", "Cancelled", "Done"
+      ]
+    },
+    "paused_from_stage": { "enum": ["StaticGating", "SelfChecking", "Testing"] }
+  },
+  "if": { "required": ["status"], "properties": { "status": { "const": "Paused" } } },
+  "then": { "required": ["paused_from_stage"] },
+  "else": { "not": { "required": ["paused_from_stage"] } },
+  "definitions": {
+    "key": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$" }
+  }
+}
