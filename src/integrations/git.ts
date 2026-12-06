@@ -63,13 +63,23 @@ export async function checkoutSha(repo: string, sha: string): Promise<void> {
 }
 
 export async function assertDescendant(repo: string, base: string, head: string): Promise<void> {
-  const [from, to] = await Promise.all([resolveCommit(repo, base), resolveCommit(repo, head)]);
+  const [from, to] = await Promise.all([commitArg(repo, base), commitArg(repo, head)]);
   await git(repo, ['merge-base', '--is-ancestor', from, to]);
 }
 
 export async function assertCleanWorktree(repo: string): Promise<void> {
   const status = await git(repo, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
   if (status !== '') throw new Error('Candidate worktree contains uncommitted changes');
+}
+
+export async function assertCleanCandidate(repo: string, sha: string): Promise<void> {
+  const [oid, branch, end, ...changes] = (await git(repo, [
+    'status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all',
+  ])).split('\0');
+  if (!isSha(sha) || oid !== `# branch.oid ${sha}`) throw new Error('Candidate SHA drift');
+  if (branch !== '# branch.head (detached)' || end !== '' || changes.length) {
+    throw new Error('Candidate worktree is not a clean detached checkout');
+  }
 }
 
 async function commitArg(repo: string, ref: string): Promise<string> {

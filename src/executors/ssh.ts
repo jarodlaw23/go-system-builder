@@ -13,6 +13,10 @@ import {
 
 const safePath = /^(?:\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$/;
 
+function validJobId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.exec(value)?.[0] === value;
+}
+
 function validDestination(destination: string): boolean {
   const match = /^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?([A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9a-fA-F:]+\])$/.exec(destination);
   const host = match?.[1];
@@ -28,7 +32,8 @@ export class SSHExecutor implements ExecutionAdapter {
   ) {
     if (!validDestination(target.destination) ||
         safePath.exec(target.verify_path)?.[0] !== target.verify_path ||
-        safePath.exec(target.status_path)?.[0] !== target.status_path) {
+        [target.status_path, ...(target.cancel_path === undefined ? [] : [target.cancel_path])]
+          .some(path => safePath.exec(path)?.[0] !== path)) {
       throw new Error('SSH target must provide an approved destination and safe absolute script paths');
     }
     if (target.port !== undefined && (!Number.isInteger(target.port) || target.port < 1 || target.port > 65535)) {
@@ -37,7 +42,9 @@ export class SSHExecutor implements ExecutionAdapter {
     this.target = { ...target };
   }
 
-  private async invoke(path: string, request: ExecutionRequest, identity: ReturnType<typeof executionIdentity>) {
+  private async invoke(
+    path: string, request: ExecutionRequest, identity: ReturnType<typeof executionIdentity>, jobId?: string,
+  ) {
     const args = [
       '-o', 'BatchMode=yes',
       '-o', 'StrictHostKeyChecking=yes',
@@ -49,6 +56,7 @@ export class SSHExecutor implements ExecutionAdapter {
     if (this.target.port !== undefined) args.push('-p', String(this.target.port));
     // SSH joins remote argv internally. Only fixed safe path/SHA/ID tokens cross that boundary.
     args.push('--', this.target.destination, path, identity.candidateSha, identity.clientRequestId);
+    if (jobId !== undefined) args.push(jobId);
     return this.runner({
       binary: this.target.binary_path, args, cwd: await realpath(request.projectRoot),
       timeoutMs: request.timeoutMs, signal: request.signal,
@@ -71,6 +79,18 @@ export class SSHExecutor implements ExecutionAdapter {
     }
   }
 
+  async cancel(request: ExecutionRequest, jobId?: string): Promise<boolean> {
+    const identity = executionIdentity(request);
+    if (jobId !== undefined && !validJobId(jobId)) throw new Error('Unsafe remote job ID');
+    if (!this.target.cancel_path) return false;
+    try {
+      const result = await this.invoke(this.target.cancel_path, request, identity, jobId);
+      return result.exitCode === 0 && !result.timedOut && !result.aborted;
+    } catch {
+      return false;
+    }
+  }
+
   async query(request: ExecutionRequest): Promise<RemoteStatus> {
     const identity = executionIdentity(request);
     const unknown = (reason: string): RemoteStatus => ({ ...identity, state: 'unknown', reason });
@@ -86,7 +106,7 @@ export class SSHExecutor implements ExecutionAdapter {
 
       const jobId = receipt.job_id;
       const exitCode = receipt.exit_code;
-      if (jobId !== undefined && (typeof jobId !== 'string' || !jobId.trim())) {
+      if (jobId !== undefined && !validJobId(jobId)) {
         return unknown('SSH status response has an invalid job ID');
       }
       if (receipt.state === 'not_found' && jobId === undefined && exitCode === undefined) {

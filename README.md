@@ -56,10 +56,18 @@ RUN_REAL_CLI_TESTS=1 REAL_CODEX_MODEL="$CODEX_MODEL_ID" REAL_CLAUDE_MODEL="$CLAU
 
 在 `.agent-runtime/runs/<run-id>/run-summary.md` 查看结果。合前 gate 核对 `mergeRef` 的实时 SHA。测试和验收报告仅适用于其绑定的候选提交。
 
+### 调度与恢复
+
+`agent-workflow approve --request design.json --project DIR` 批准设计并同步本地任务。调度时设置项目的 `dispatcher_host` 为当前唯一主机名，并配置 `allowed_trigger_users`。调度输入为操作员受信的本地笔记文件，格式为 `[{note_id,actor,body,request}]`。请求包含 `project`（项目的真实绝对路径）、`issue`（本地任务 ID 或 plan key）、`request_id`、`candidate_sha`、`spec_revision` 和 `profile`。它通过 `dispatch --once --notes FILE --recipe FILE` 或 `run test --request FILE --recipe FILE` 共用同一领取账本。
+
+`status --run ID` 显示当前阶段。恢复使用同一项目和配置执行 `resume --run ID`，需要人工接管新提交时用 `submit --run ID --commit SHA`。后者从静态门禁继续。活跃任务可用 `cancel --run ID` 请求取消。人工合并前可用 `approve --merge --run ID` 复核本地候选引用并确认交付。自动化与人工操作共享持久化预算和租约。复核时保留原工作区和含版本信息的运行报告。
+
+SSH 适配器支持项目预先配置的固定验证、查询与可选取消脚本，且按 `client_request_id` 保留意图。查询不明确时暂停待核对。V0.3 的远程验收使用本地传输夹具。真实脚本、凭据和 GitLab 接入留待获准的隔离环境验收。
+
 ## 文档和里程碑
 
 - [现行执行计划](docs/plans/active-v0-execution-plan.md)列出各阶段规格与硬验收。[架构蓝图](docs/architecture/framework-blueprint.md)包含数据流与时序图，[核心决策](docs/decisions/ADR-001-core-decisions.md)记录定稿取舍。
-- [能力矩阵](docs/capability-matrix.md)区分本机只读实测与待验证的能力。V0.1 可使用 `agent-workflow init/sync`。V0.2 提供本地设计审批和单机交付。自动调度和 GitLab 联动按执行计划分阶段实施。
+- [能力矩阵](docs/capability-matrix.md)区分本机只读实测与待验证的能力。V0.1 可使用 `agent-workflow init/sync`。V0.2 提供本地设计审批和单机交付。V0.3 支持单次调度、恢复和取消。GitLab 联动按执行计划分阶段实施。
 - [原始终审](docs/plans/2026-12-06-final-execution-plan-v3.md)与[历史草案](docs/plans/archive/)供追溯。旧框架在 `upstream-v0.3.2-workflow` 的 `0bea691fade6bd7dfccbb543dd26dfb14f57d854` 历史提交中备查。
 
 宿主文档见 [Codex Skills](https://developers.openai.com/codex/skills) 和 [Claude Code Skills](https://code.claude.com/docs/en/skills)。

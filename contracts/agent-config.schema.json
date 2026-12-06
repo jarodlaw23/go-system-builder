@@ -173,6 +173,7 @@
             "destination": { "type": "string", "pattern": "^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?(?:[A-Za-z0-9][A-Za-z0-9.-]*|\\[[0-9A-Fa-f:]+\\])$" },
             "verify_path": {"type":"string","pattern":"^(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$"},
             "status_path": {"type":"string","pattern":"^(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$"},
+            "cancel_path": {"type":"string","pattern":"^(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$"},
             "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
           }
         }

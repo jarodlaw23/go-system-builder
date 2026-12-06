@@ -24,10 +24,10 @@ const executor = new LocalExecutor({
   kind: 'local',
   commands: {
     self: { binary_path: process.execPath, args: [
-      '--disable-warning=ExperimentalWarning', '--experimental-strip-types', '--test', 'tests/receipt-ledger.test.ts',
+      '--disable-warning=ExperimentalWarning', '--experimental-strip-types', 'tests/receipt-ledger.test.ts',
     ] },
     fixed: { binary_path: process.execPath, args: [
-      '--disable-warning=ExperimentalWarning', '--experimental-strip-types', '--test', e2e,
+      '--disable-warning=ExperimentalWarning', '--experimental-strip-types', e2e,
     ] },
   },
 }, options => runProcess({ ...options, env: checkEnv }));
@@ -122,7 +122,7 @@ function actions(overrides: Partial<DeliveryActions> = {}): DeliveryActions {
   };
 }
 
-describe('isolated demo receipt delivery', { concurrency: 3 }, () => {
+describe('isolated demo receipt delivery', { concurrency: 5 }, () => {
   test('delivery preserves the maintainer draft and passes with isolated same-SHA QA supplement evidence', async () => {
     const flow = actions();
     let devPath: string;

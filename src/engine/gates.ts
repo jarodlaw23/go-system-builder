@@ -1,6 +1,6 @@
 import { posix } from 'node:path';
 import { validateAcceptance, validateContract } from '../contracts/validator.js';
-import { git, gitDiffEntries, readBlob, resolveCommit } from '../integrations/git.js';
+import { git, gitDiffEntries, isSha, readBlob, resolveCommit, type GitDiffEntry } from '../integrations/git.js';
 
 export interface GateResult {
   exitCode: 0 | 1 | 2;
@@ -67,18 +67,27 @@ function verifyHeading(document: string, anchor?: string): void {
 export async function designGate(repo: string, baseRef: string, approval: DesignApproval): Promise<string> {
   requireSha(approval.specRevision, 'design');
   const { path, anchor } = designPath(approval.designRef);
-  const baseSha = await resolveCommit(repo, baseRef);
+  const baseSha = isSha(baseRef) ? baseRef : await resolveCommit(repo, baseRef);
   if (baseSha === approval.specRevision) {
     verifyHeading(await readBlob(repo, baseSha, path), anchor);
     return baseSha;
   }
-  await git(repo, ['merge-base', '--is-ancestor', approval.specRevision, baseSha]);
   const [approved, active] = await Promise.all([
     readBlob(repo, approval.specRevision, path), readBlob(repo, baseSha, path),
+    git(repo, ['merge-base', '--is-ancestor', approval.specRevision, baseSha]),
   ]);
   verifyHeading(approved, anchor);
   if (active !== approved) throw new Error('Design baseline is stale; approve the changed document');
   return approval.specRevision;
+}
+
+export async function assertDesignUnchanged(repo: string, approvedBase: string, candidateSha: string, designRef: string): Promise<void> {
+  const { path } = designPath(designRef);
+  requireSha(approvedBase, 'approved base');
+  requireSha(candidateSha, 'candidate');
+  const delta = await git(repo, ['diff', '--name-only', '-z', '--no-ext-diff', '--no-textconv',
+    approvedBase + '^{commit}', candidateSha + '^{commit}', '--', `:(literal)${path}`]);
+  if (delta) throw new Error('Design baseline is stale; approve the changed document');
 }
 
 function isTest(path: string): boolean {
@@ -242,11 +251,18 @@ async function isApprovedJustification(repo: string, head: string, rationale?: T
 export async function checkTestTamperingGate(
   repo: string, base: string, head: string, rationale?: TestDiffJustification,
 ): Promise<GateResult> {
-  const [baseSha, headSha] = await Promise.all([resolveCommit(repo, base), resolveCommit(repo, head)]);
+  const [baseSha, headSha] = await Promise.all([
+    isSha(base) ? base : resolveCommit(repo, base), isSha(head) ? head : resolveCommit(repo, head),
+  ]);
+  return testChanges(repo, baseSha, headSha, await gitDiffEntries(repo, baseSha, headSha), rationale);
+}
+
+async function testChanges(repo: string, baseSha: string, headSha: string, entries: readonly GitDiffEntry[],
+  rationale?: TestDiffJustification): Promise<GateResult> {
   const redlines: string[] = [];
   const naming: string[] = [];
   let justified: boolean | undefined;
-  for (const { path, status } of await gitDiffEntries(repo, baseSha, headSha)) {
+  for (const { path, status } of entries) {
     if (!isTest(path)) continue;
     if (status === 'D' || status === 'T') {
       redlines.push(`Removed or replaced existing test file: ${path}`);
@@ -278,13 +294,17 @@ export async function checkTestTamperingGate(
 
 /** A directory prefix must match a complete path segment. An allowed_files entry is always an exact file. */
 export async function checkWriteScopeGate(repo: string, base: string, head: string, scope: WriteScope): Promise<GateResult> {
+  return writeScope(await gitDiffEntries(repo, base, head), scope);
+}
+
+function writeScope(entries: readonly GitDiffEntry[], scope: WriteScope): GateResult {
   if (!['development', 'product_defect', 'test_defect', 'manual'].includes(scope.kind)) {
     throw new Error('Unknown write scope');
   }
   const writePaths = scope.write_paths.map(path => relativePath(path, true));
   const allowedFiles = scope.allowed_files && new Set(scope.allowed_files.map(path => relativePath(path)));
   const reasons = [];
-  for (const entry of await gitDiffEntries(repo, base, head)) {
+  for (const entry of entries) {
     const path = relativePath(entry.path);
     const inScope = writePaths.some(allowed => path === allowed || path.startsWith(`${allowed}/`));
     if (!inScope || (allowedFiles && !allowedFiles.has(path)) ||
@@ -293,6 +313,15 @@ export async function checkWriteScopeGate(repo: string, base: string, head: stri
     }
   }
   return { exitCode: reasons.length ? 1 : 0, reasons };
+}
+
+export async function checkStaticDelta(repo: string, base: string, head: string, scope: WriteScope,
+  rationale?: TestDiffJustification): Promise<GateResult> {
+  const changes = await gitDiffEntries(repo, base, head);
+  const test = await testChanges(repo, base, head, changes, rationale);
+  if (test.exitCode === 2) return test;
+  const writes = writeScope(changes, scope);
+  return { exitCode: test.exitCode || writes.exitCode, reasons: [...test.reasons, ...writes.reasons] };
 }
 
 export function selfCheckGate(value: unknown, expected: { candidateSha: string; clientRequestId: string }): void {

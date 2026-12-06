@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -6,7 +7,10 @@ import { environmentSecrets, redactText } from '../adapters/process-tree.js';
 import { assertAgentHost, loadConfig, readData, type AgentConfig } from '../config/loader.js';
 import { runDesign } from '../engine/runner-design.js';
 import { routeTest, loadEvidence } from '../engine/router.js';
-import { runDelivery, type DeliveryActions, type DeliveryContext, type DeliveryInput } from '../engine/runner-delivery.js';
+import { deliveryClientId, runDelivery, type DeliveryActions, type DeliveryContext, type DeliveryInput } from '../engine/runner-delivery.js';
+import { cancelRemoteIntent, runRemoteIntent, type RemoteIntentRequest, type RemoteIntentTransport } from '../engine/dispatcher.js';
+import { FileStateStore } from '../engine/store.js';
+import { SSHExecutor } from '../executors/ssh.js';
 import { LocalExecutor } from '../executors/local.js';
 import { git, headSha, resolveCommit } from '../integrations/git.js';
 import { LocalTaskBackend, type DesignApproval, type TaskSpec } from '../integrations/task-backend.js';
@@ -15,6 +19,7 @@ export interface DeliveryRecipe {
   planKey: string; developProfile: string; testProfile: string; fixProfile?: string;
   baseSha: string; candidateSha?: string; developer?: DeliveryInput['developer'];
   mergeRef: string; selfCheckCommand: string; supplementCommands: string[];
+  allowedFiles?: string[];
 }
 
 export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: DeliveryRecipe) {
@@ -23,11 +28,11 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
   if (!qaProfile || !Object.hasOwn(config.profiles, recipe.testProfile)) throw new Error('Unknown QA profile');
   const target = config.execution_targets[qaProfile.execution_target]!;
   const environment = config.environment_targets[qaProfile.environment_target]!;
-  if (target.kind !== 'local' || environment.kind !== 'isolated_test') {
-    throw new Error('Sequential delivery requires a configured local executor and isolated_test environment');
+  if ((target.kind !== 'local' && target.kind !== 'ssh') || environment.kind !== 'isolated_test') {
+    throw new Error('Delivery requires a configured Local/SSH executor and isolated_test environment');
   }
   if (!recipe.mergeRef.startsWith('refs/heads/')) throw new Error('A local merge-head reference is required');
-  const executor = new LocalExecutor(target);
+  const executor = target.kind === 'local' ? new LocalExecutor(target) : new SSHExecutor(target);
   const lifecycle = new LocalExecutor({ kind: 'local', commands: Object.fromEntries(
     (['prepare', 'verify_identity', 'reset_data', 'teardown'] as const).map(stage => [
       stage, { binary_path: environment[stage].command, args: environment[stage].args },
@@ -76,7 +81,39 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
   const actions: DeliveryActions = {
     develop: ctx => edit(ctx, 'develop', recipe.developProfile, ctx.task.write_paths),
     fix: recipe.fixProfile ? (ctx, _kind, paths) => edit(ctx, 'fix', recipe.fixProfile!, paths) : undefined,
-    check: (ctx, command, clientId) => executor.execute(connection(ctx, command, clientId)),
+    async check(ctx, command, clientId) {
+      if (!(executor instanceof SSHExecutor)) return executor.execute(connection(ctx, command, clientId));
+      if (ctx.stage !== 'SelfChecking' && ctx.stage !== 'Testing') throw new Error('Unexpected remote stage');
+      const request = connection(ctx, command, clientId);
+      const transport: RemoteIntentTransport = {
+        async launch() {
+          const result = await executor.execute(request);
+          return { candidateSha: result.candidateSha, clientRequestId: result.clientRequestId,
+            ...(result.transportUncertain || result.exitCode === null ? { state: 'unknown' as const }
+              : { state: 'completed' as const, exitCode: result.exitCode }) };
+        },
+        query: () => executor.query(request),
+      };
+      const intent = await runRemoteIntent(repo, ctx.runId, {
+        candidateSha: ctx.candidateSha, commandId: command, clientRequestId: clientId, stage: ctx.stage, resumePaused: true,
+      }, transport, ctx.lease);
+      return { candidateSha: intent.candidateSha, clientRequestId: intent.clientRequestId,
+        exitCode: intent.exitCode ?? null, signal: null, timedOut: false, aborted: ctx.signal?.aborted ?? false,
+        stderr: intent.reason ?? '', stdout: JSON.stringify(intent), truncated: false, stdoutTruncated: false,
+        transportUncertain: intent.status === 'completed' ? undefined : true };
+    },
+    async cancelRemote(state) {
+      if (!(executor instanceof SSHExecutor) || !state.requestId) return;
+      const entries: [RemoteIntentRequest['stage'], readonly string[]][] = [
+        ['SelfChecking', [recipe.selfCheckCommand]], ['Testing', recipe.supplementCommands],
+      ];
+      for (const [stage, commands] of entries) {
+        await Promise.all(commands.map(commandId => cancelRemoteIntent(repo, state.runId, {
+          candidateSha: state.candidateSha, commandId, stage,
+          clientRequestId: deliveryClientId(state.requestId!, stage, commandId),
+        }, { cancel: (identity, jobId) => executor.cancel({ ...identity, projectRoot: repo, timeoutMs: 5000 }, jobId) })));
+      }
+    },
     async prepareEnvironment(ctx) {
       for (const stage of ['prepare', 'reset_data']) {
         if ((await lifecycle.execute(connection(ctx, stage, ctx.requestId))).exitCode !== 0) {
@@ -137,9 +174,22 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
     console.log(JSON.stringify(result, null, 2));
     return 0;
   }
-  const { config } = await loadConfig({ projectRoot: repo, globalPath: values.global, overridePath: values.override });
-  const { input, actions } = await deliveryRecipe(repo, config, request as DeliveryRecipe);
-  const state = await runDelivery(input, actions);
+  const { config, config_hash } = await loadConfig({ projectRoot: repo, globalPath: values.global, overridePath: values.override });
+  const state = await beginDelivery(repo, config, config_hash, request as DeliveryRecipe);
   console.log(JSON.stringify(state, null, 2));
   return state.exitCode;
+}
+
+export async function beginDelivery(repo: string, config: AgentConfig, configHash: string, recipe: DeliveryRecipe,
+  execution: { runId?: string; requestId?: string; signal?: AbortSignal } = {}) {
+  const { input, actions } = await deliveryRecipe(repo, config, recipe);
+  const runId = execution.runId ?? randomUUID();
+  return runDelivery({ ...input, ...execution, runId, configHash, recipe }, actions);
+}
+
+export type SavedRecipe = { recipe: DeliveryRecipe; configHash: string };
+export async function savedRecipe(repo: string, runId: string): Promise<SavedRecipe> {
+  const body = await new FileStateStore(repo).readArtifact(runId, 'local-recipe.json');
+  if (!body) throw new Error('This run has no persisted local delivery recipe');
+  return JSON.parse(body) as SavedRecipe;
 }

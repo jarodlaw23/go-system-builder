@@ -17,10 +17,16 @@ import { SSHExecutor } from '../executors/ssh.js';
 import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js';
 import { initProject } from './init.js';
 import { runWorkflowCommand } from './workflows.js';
+import { lifecycle } from './lifecycle.js';
 
 const usage = `agent-workflow doctor [--project DIR] [--global FILE] [--override FILE]
 agent-workflow validate CONTRACT FILE
 agent-workflow init|sync DIR [--dry-run]
+agent-workflow approve --request FILE | --merge --run ID
+agent-workflow submit --run ID --commit SHA
+agent-workflow dispatch --once --notes FILE --recipe FILE
+agent-workflow run test --request FILE --recipe FILE
+agent-workflow status|resume|cancel --run ID
 agent-workflow run design|delivery --request FILE [--project DIR]
 agent-workflow run --task FILE [--project DIR] [--global FILE] [--override FILE] [--profile NAME]
                    [--commit SHA] [--request-id ID] [--timeout-ms N] [--fixture FILE | --check ID]`;
@@ -188,6 +194,10 @@ async function main([command, ...argv]: string[]): Promise<number> {
     console.log(usage);
     return 0;
   }
+  if (['approve', 'submit', 'dispatch', 'status', 'resume', 'cancel'].includes(command)) {
+    return lifecycle(command, argv);
+  }
+  if (command === 'run' && argv[0] === 'test') return lifecycle('test', argv.slice(1));
   if (command === 'doctor') return doctor(argv);
   if (command === 'run' && (argv[0] === 'design' || argv[0] === 'delivery')) {
     return runWorkflowCommand(argv[0], argv.slice(1));

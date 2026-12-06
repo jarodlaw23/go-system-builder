@@ -113,3 +113,32 @@ test('SSH rejects unexpected script, destination, and request tokens before tran
     /candidate SHA/,
   );
 });
+
+test('SSH uses one configured cancel command bound to candidate, request, and optional job ID', async () => {
+  const request = makeRequest(tmpdir());
+  const target: SshTarget = {
+    kind: 'ssh', binary_path: 'transport-fixture', destination: 'ci@runner.invalid',
+    verify_path: '/fixture/run', status_path: '/fixture/status',
+  };
+  const invocations: ProcessOptions[] = [];
+  let response = processResult();
+  const runner = async (options: ProcessOptions) => {
+    invocations.push(options);
+    return response;
+  };
+  assert.equal(await new SSHExecutor(target, runner).cancel(request, 'job-42'), false);
+  assert.equal(invocations.length, 0);
+  assert.throws(() => new SSHExecutor({ ...target, cancel_path: '/fixture/../unapproved' }, runner), /safe absolute/);
+
+  const executor = new SSHExecutor({ ...target, cancel_path: '/fixture/cancel' }, runner);
+  await assert.rejects(executor.cancel(request, 'job; unsafe'), /Unsafe remote job ID/);
+  assert.equal(invocations.length, 0);
+  assert.equal(await executor.cancel(request, 'job-42'), true);
+  assert.deepEqual(invocations[0]?.args.slice(-4),
+    ['/fixture/cancel', request.candidateSha, request.clientRequestId, 'job-42']);
+
+  response = processResult({ exitCode: 255 });
+  assert.equal(await executor.cancel(request), false);
+  assert.equal(invocations.length, 2);
+  assert.deepEqual(invocations[1]?.args.slice(-3), ['/fixture/cancel', request.candidateSha, request.clientRequestId]);
+});

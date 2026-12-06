@@ -1,12 +1,38 @@
 import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { acquireLease } from '../engine/lease.js';
 import { basename, dirname, join } from 'node:path';
-import { git, headSha, isSha, resolveCommit } from './git.js';
+import { git, headSha, isSha } from './git.js';
 
 const validTaskId = (id: string) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.exec(id)?.[0] === id &&
   !/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(id);
 
 function code(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+const queues = new Map<string, Promise<unknown>>();
+
+// Git scans all registrations during add/remove. Serialize only metadata mutations,
+// while independent candidate checkouts continue executing in parallel.
+async function withRegistry<T>(root: string, operation: () => Promise<T>): Promise<T> {
+  const previous = queues.get(root) ?? Promise.resolve();
+  const running = previous.then(async () => {
+    const deadline = Date.now() + 10_000;
+    let lease;
+    while (!lease) {
+      try { lease = await acquireLease(root, 'git-worktree-registry'); }
+      catch (error) {
+        if (!(error instanceof Error) || !error.message.includes('already held') || Date.now() >= deadline) throw error;
+        await delay(20);
+      }
+    }
+    try { return await operation(); } finally { await lease.release(); }
+  });
+  const settled = running.catch(() => undefined);
+  queues.set(root, settled);
+  try { return await running; }
+  finally { if (queues.get(root) === settled) queues.delete(root); }
 }
 
 async function directory(path: string, create: boolean): Promise<void> {
@@ -29,6 +55,16 @@ async function mainRoot(repo: string): Promise<string> {
   return root;
 }
 
+async function registeredWorktree(root: string, path: string): Promise<string[] | undefined> {
+  const entries = (await git(root, ['worktree', 'list', '--porcelain', '-z'])).split('\0\0');
+  return entries.map(entry => entry.split('\0')).find(fields => fields[0] === `worktree ${path}`);
+}
+
+function isDetached(fields?: string[]): fields is string[] {
+  return fields !== undefined && fields.includes('detached') &&
+    !fields.some(field => field.startsWith('locked'));
+}
+
 export async function assertIsolatedWorktree(worktree: string): Promise<void> {
   await directory(worktree, false);
   const path = await realpath(worktree);
@@ -38,14 +74,39 @@ export async function assertIsolatedWorktree(worktree: string): Promise<void> {
     throw new Error('Expected an isolated registered worktree');
   }
   const root = await mainRoot(dirname(runtime));
-  const entries = (await git(root, ['worktree', 'list', '--porcelain', '-z'])).split('\0\0');
-  const registered = entries.some(entry => {
-    const fields = entry.split('\0');
-    return fields[0] === `worktree ${path}` && fields.includes('detached') &&
-      !fields.some(field => field.startsWith('prunable') || field.startsWith('locked'));
-  });
+  const fields = await withRegistry(root, () => registeredWorktree(root, path));
+  const registered = isDetached(fields) && !fields.some(field => field.startsWith('prunable'));
   const top = (await git(path, ['rev-parse', '--show-toplevel'])).replace(/\r?\n$/, '');
   if (!registered || await realpath(top) !== path) throw new Error('Expected an isolated registered worktree');
+}
+
+/**
+ * Remove only the exact detached candidate left by this run. Caller must hold the recovered run lease.
+ * An unexpected SHA or an unregistered directory is retained for human review.
+ */
+export async function recoverOwnedWorktree(repo: string, taskId: string, expectedSha: string): Promise<boolean> {
+  if (!validTaskId(taskId) || !isSha(expectedSha)) throw new Error('Invalid worktree recovery identity');
+  const root = await mainRoot(repo);
+  const runtime = join(root, '.agent-runtime');
+  const base = join(runtime, 'worktrees');
+  const path = join(base, taskId);
+  return withRegistry(root, async () => {
+    let exists = true;
+    try {
+      for (const directoryPath of [runtime, base, path]) await directory(directoryPath, false);
+    } catch (error) {
+      if (code(error) !== 'ENOENT') throw error;
+      exists = false;
+    }
+    const fields = await registeredWorktree(root, path);
+    if (!exists && !fields) return false;
+    if (!isDetached(fields) || !fields.includes(`HEAD ${expectedSha}`) ||
+        (exists && await headSha(path) !== expectedSha)) {
+      throw new Error('Worktree recovery identity mismatch; checkout retained');
+    }
+    await git(root, ['worktree', 'remove', '--force', '--', path]);
+    return true;
+  });
 }
 
 export async function withWorktree<T>(
@@ -53,7 +114,7 @@ export async function withWorktree<T>(
 ): Promise<T> {
   if (!validTaskId(taskId) || !isSha(sha)) throw new Error('Invalid isolated worktree task ID or candidate SHA');
   const root = await mainRoot(repo);
-  const candidate = await resolveCommit(root, sha);
+  const candidate = sha;
   const runtime = join(root, '.agent-runtime');
   const base = join(runtime, 'worktrees');
   await directory(runtime, true);
@@ -61,7 +122,7 @@ export async function withWorktree<T>(
   const path = join(base, taskId);
   await mkdir(path, { mode: 0o700 }); // Exclusive reservation. Never remove a contender's checkout.
   try {
-    await git(root, ['worktree', 'add', '--detach', '--', path, candidate]);
+    await withRegistry(root, () => git(root, ['worktree', 'add', '--detach', '--', path, candidate + '^{commit}']));
   } catch (error) {
     // A failed add usually unregisters itself. Only release our empty reservation.
     try { await rmdir(path); } catch (cleanup) {
@@ -74,6 +135,6 @@ export async function withWorktree<T>(
     return await callback(path);
   } finally {
     await directory(path, false);
-    await git(root, ['worktree', 'remove', '--force', '--', path]);
+    await withRegistry(root, () => git(root, ['worktree', 'remove', '--force', '--', path]));
   }
 }

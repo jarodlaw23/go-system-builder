@@ -19,6 +19,7 @@ export interface SshTarget {
   destination: string;
   verify_path: string;
   status_path: string;
+  cancel_path?: string;
   port?: number;
 }
 
@@ -49,6 +50,7 @@ export type RemoteStatus = Identity & (
 export interface ExecutionAdapter {
   execute(request: ExecutionRequest): Promise<ExecutionResult>;
   query?(request: ExecutionRequest): Promise<RemoteStatus>;
+  cancel?(request: ExecutionRequest, jobId?: string): Promise<boolean>;
 }
 
 export function executionIdentity(request: ExecutionRequest): Identity {
