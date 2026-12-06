@@ -1,9 +1,9 @@
 ---
 name: project-design
-description: 澄清需求、核对原型与系统接缝并收敛为可开发方案。
+description: 显式调用以澄清需求、确定设计分线并形成可独立验收的批准基线。
 disable-model-invocation: true
 ---
 
-读取 `${CLAUDE_SKILL_DIR}/../../../.agents/skills/project-design/SKILL.md`，按其中的方法处理本次设计。
+读取 `${CLAUDE_SKILL_DIR}/../../../.agents/skills/project-design/SKILL.md`，按共享正文处理本次任务。
 
 $ARGUMENTS

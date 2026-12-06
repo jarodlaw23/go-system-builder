@@ -1,0 +1,15 @@
+# Example only. Copy the shared script to scripts/ci/remote-verify.sh in a disposable
+# project. Register fixed checks before enabling this job. Do not attach deployment
+# secrets to this candidate runner; restrict credentials and network at the runner.
+candidate_verify:
+  stage: test
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH =~ /^feature\//'
+      when: manual
+      allow_failure: false
+    - when: never
+  script:
+    # Supply the client_request_id already recorded by the dispatcher.
+    - bash scripts/ci/remote-verify.sh "$CI_COMMIT_SHA" "${WORKFLOW_CLIENT_REQUEST_ID:-}"
+  # After registering verification commands, collect only the project-approved,
+  # redacted evidence paths. Keep candidate evidence separate from release outputs.

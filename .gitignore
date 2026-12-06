@@ -1,4 +1,22 @@
-# Local Claude configuration and runtime. Track only the five project entrypoints.
+# Keep only shared Layer A entries and references in host configuration directories.
+/.agents/*
+!/.agents/skills/
+!/.agents/references/
+/.agents/references/*
+!/.agents/references/*.md
+/.agents/skills/*
+!/.agents/skills/project-design/
+!/.agents/skills/project-dev/
+!/.agents/skills/project-fix/
+!/.agents/skills/project-test/
+!/.agents/skills/project-review/
+!/.agents/skills/project-compound/
+/.agents/skills/project-*/*
+!/.agents/skills/project-*/SKILL.md
+!/.agents/skills/project-*/agents/
+/.agents/skills/project-*/agents/*
+!/.agents/skills/project-*/agents/openai.yaml
+
 /.claude/*
 !/.claude/skills/
 /.claude/skills/*
@@ -7,51 +25,34 @@
 !/.claude/skills/project-fix/
 !/.claude/skills/project-test/
 !/.claude/skills/project-review/
+!/.claude/skills/project-compound/
 /.claude/skills/project-*/*
-!/.claude/skills/project-design/SKILL.md
-!/.claude/skills/project-dev/SKILL.md
-!/.claude/skills/project-fix/SKILL.md
-!/.claude/skills/project-test/SKILL.md
-!/.claude/skills/project-review/SKILL.md
+!/.claude/skills/project-*/SKILL.md
 /.codex/
 /.aws/
 /CLAUDE.local.md
 /AGENTS.override.md
 
-# Local overlays, former framework runtime and build outputs.
+# Per-machine state, dependencies, build products and local evidence.
 /.local/
-/.loop-submissions/
-/.loop-runtime/
-/docs/project-map.md
-/docs/requirements/REQ-[0-9]*.md
-/bin/
-/build/
-/dist/
-/loop-harness
-/loop-harness.exe
-*.lock.process
-*.test
-*.coverprofile
-coverage.out
-coverage.html
-*.prof
-*.pprof
-
-# Secrets, temporary outputs and editor files.
-.env
-.env.*
-!.env.example
-*.log
-*.tmp
+/.agent-runtime/
+dist/
+node_modules/
 /output/
 /tmp/
 /temp/
+coverage/
+*.log
+*.tmp
+
+# Secrets and editor files.
+.env
+.env.*
+!.env.example
 .idea/
 .vscode/
 *.swp
 *.swo
 *~
-__pycache__/
-*.pyc
 .DS_Store
 Thumbs.db

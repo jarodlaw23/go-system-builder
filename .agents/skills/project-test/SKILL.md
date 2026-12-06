@@ -1,11 +1,13 @@
 ---
 name: project-test
-description: 在指定版本和环境执行功能验证或回归，用于明确选择的测试任务。
+description: 显式调用以对固定提交做独立验收、按同一 SHA 补测并记录 AC 级证据。
 ---
 
-# 测试
+# 独立测试
 
-1. 核对候选版本、未提交改动、验收目标和环境。优先用项目已有测试命令、运行器和可控数据。会影响共享服务或真实数据的检查需要对应授权与隔离。
-2. 根据范围选择检查。涉及页面、接口、权限、持久化或历史数据的跨层验收时，按需读取 [跨层验证参考](../../references/cross-layer-verification.md)。区分单元、模拟集成、真实调用和人工观察。保护既有测试数据。扩大测试范围要有具体风险或验收依据。
-3. 记录实际命令、环境、退出状态和每项结果。区分通过、失败、跳过和环境阻塞。失败时给出复现与证据位置，确认报告对应本次候选版本。
-4. 将结果交回原任务。测试发现问题时报告可定位的失败。产品修复和测试代码改动按本次任务的授权处理。
+1. 从独立新会话开始。核对任务、批准的 `spec_revision`、`candidate_sha`、环境 Build ID、白名单和 AC，记录实际 `runtime/model/host`。采用受控数据，按任务授权执行已有检查；版本漂移、权限或环境不可用时暂停。
+2. 根据 AC 与影响选验证层级。按 [黑盒测试治理](../../references/blackbox-test-governance.md) 组织自描述用例。测试围绕模块与能力命名，浏览器和 API 用例同名语义成对，禁工单号、修复号或日期命名。跨层行为按需读 [跨层验证](../../references/cross-layer-verification.md)。
+3. 按 [证据加载规则](../../references/gitlab-and-remote-ci.md) 渐进读取 L1–L4：版本与概要、AC 与失败片段、关联截图或精确制品、受控的同 SHA 补测或探索。先脱敏；进入模型的失败摘要最多 4KB。发现必测 AC 缺口时，指定白名单脚本或用例 ID 请求同一 `candidate_sha` 补测，归属 `qa_supplement`。
+4. 防合谋。用批准的 AC 推导期望值，优先核对用户可见行为或 API 契约。不要把实现输出、自测结论或开发给定的定位器直接当作通过依据；不得通过降低旧断言、跳过测试或修改候选业务代码来取得通过。
+5. 逐条报告 `acceptance_id`、`executed`、`status`、`producer`（`dev_self_check`、`ci_fixed`、`qa_supplement`）、`runner_host`、`actual_runtime`、`actual_model`、`evidence_ref`。记录实际命令、结果、退出状态与 `tested_commit`。必测 AC 未执行、被跳过、证据缺失、SHA 不匹配或缺独立证据时禁止判通过。
+6. 按五条分流路径交回原任务。 `passed` 记录 `passed_qa_sha`； `product_defect` 按写边界转产品修复； `test_defect` 只允许测试路径修复； `design_defect` 用四行模板回设计； `blocked`（环境、权限、额度或版本阻塞）与 `inconclusive`（无法形成充分证据）分别记录，均暂停。任一新 SHA 使旧验收失效，须重新过静态门禁与验收。

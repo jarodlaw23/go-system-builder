@@ -1,9 +1,9 @@
 ---
 name: project-fix
-description: 定位已知问题，实施小范围修复并验证复现路径。
+description: 显式调用以定位已知失败、按缺陷归属最小修复并复验新候选提交。
 disable-model-invocation: true
 ---
 
-读取 `${CLAUDE_SKILL_DIR}/../../../.agents/skills/project-fix/SKILL.md`，按其中的方法处理本次修复。
+读取 `${CLAUDE_SKILL_DIR}/../../../.agents/skills/project-fix/SKILL.md`，按共享正文处理本次任务。
 
 $ARGUMENTS

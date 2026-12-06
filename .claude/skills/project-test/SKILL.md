@@ -1,9 +1,9 @@
 ---
 name: project-test
-description: 在指定版本和环境中验证功能、执行回归并报告结果。
+description: 显式调用以对固定提交做独立验收、按同一 SHA 补测并记录 AC 级证据。
 disable-model-invocation: true
 ---
 
-读取 `${CLAUDE_SKILL_DIR}/../../../.agents/skills/project-test/SKILL.md`，按其中的方法处理本次验证。
+读取 `${CLAUDE_SKILL_DIR}/../../../.agents/skills/project-test/SKILL.md`，按共享正文处理本次任务。
 
 $ARGUMENTS
