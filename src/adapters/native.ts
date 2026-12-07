@@ -70,16 +70,16 @@ export async function probeRuntime(runtime: RuntimeSpec, cwd: string): Promise<{
   }
 }
 
-interface NativeInvocation { args: string[]; stdin?: string; from: 'file' | 'stdout' }
+interface NativeInvocation { args: string[]; stdin?: string; env?: NodeJS.ProcessEnv; from: 'file' | 'stdout' }
 
-function safeFileOut(value: string): string | undefined {
+function safeFileOut(value: string, secrets = environmentSecrets()): string | undefined {
   const trimmed = value.trim();
-  const sanitized = redactText(trimmed, environmentSecrets());
+  const sanitized = redactText(trimmed, secrets);
   if (!trimmed || sanitized !== trimmed || trimmed.includes(REDACTED)) return undefined;
   return trimmed;
 }
 
-async function readFileOut(path: string): Promise<string | undefined> {
+async function readFileOut(path: string, secrets = environmentSecrets()): Promise<string | undefined> {
   try {
     if (!(await lstat(path)).isFile()) return undefined;
     const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -88,7 +88,7 @@ async function readFileOut(path: string): Promise<string | undefined> {
       const buffer = Buffer.alloc(FILE_OUT_LIMIT_BYTES + 1);
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
       if (bytesRead > FILE_OUT_LIMIT_BYTES) return undefined;
-      return safeFileOut(buffer.subarray(0, bytesRead).toString('utf8'));
+      return safeFileOut(buffer.subarray(0, bytesRead).toString('utf8'), secrets);
     } finally {
       await handle.close();
     }
@@ -108,15 +108,16 @@ export async function runNative(
   try {
     const output = join(scratch, 'reply.json');
     const invocation = makeInvocation(output);
+    const secrets = environmentSecrets(invocation.env);
     const result = await runProcess({
       binary, args: [...prefix, ...invocation.args], cwd: request.cwd,
-      stdin: invocation.stdin, signal: request.signal, timeoutMs: request.timeoutMs,
+      stdin: invocation.stdin, env: invocation.env, signal: request.signal, timeoutMs: request.timeoutMs,
       stdoutLimitBytes: invocation.from === 'stdout' ? FILE_OUT_LIMIT_BYTES : LOG_LIMIT_BYTES
     });
     const fileOut = result.exitCode === 0 && !result.timedOut && !result.aborted
       ? invocation.from === 'file'
-        ? await readFileOut(output)
-        : result.stdoutTruncated ? undefined : safeFileOut(result.stdout)
+        ? await readFileOut(output, secrets)
+        : result.stdoutTruncated ? undefined : safeFileOut(result.stdout, secrets)
       : undefined;
     const stdoutOversize = Buffer.byteLength(result.stdout) > LOG_LIMIT_BYTES;
     // A structured response has a separate bounded data channel. It is not a diagnostic log.

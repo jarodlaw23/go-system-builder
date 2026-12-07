@@ -165,3 +165,43 @@ test('Codex and Antigravity use fixed write modes only for opted-in development 
     }), /fixed sandbox/);
   });
 });
+
+test('ClaudeAdapter forwards only provider env keys from user settings under --restricted', async t => {
+  const fixture = await mkdtemp(join(tmpdir(), 'agent-workflow-claude-env-'));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  await mkdir(join(fixture, '.claude'));
+  await writeFile(join(fixture, '.claude', 'settings.json'), JSON.stringify({
+    hooks: { PreToolUse: ['should-not-load'] },
+    env: {
+      ANTHROPIC_BASE_URL: 'https://provider.example.invalid/anthropic',
+      ANTHROPIC_AUTH_TOKEN: 'fixture-provider-secret-9999',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'GLM-5.3-Flash[1M]',
+      UNRELATED_CUSTOM_VAR: 'ignored',
+    },
+  }));
+  const script = join(fixture, 'fake-claude.mjs');
+  await writeFile(script, [
+    'const args = process.argv.slice(2);',
+    'process.stderr.write("token=" + process.env.ANTHROPIC_AUTH_TOKEN);',
+    'process.stdout.write(JSON.stringify({ restricted: args.includes("--restricted"), base: process.env.ANTHROPIC_BASE_URL, mapped: process.env.ANTHROPIC_DEFAULT_SONNET_MODEL, unrelated: process.env.UNRELATED_CUSTOM_VAR ?? null, configured: process.env.ANTHROPIC_AUTH_TOKEN === "fixture-provider-secret-9999" }));',
+  ].join('\n'));
+  const result = await runProcess({
+    binary: process.execPath, cwd: fixture, timeoutMs: 5_000,
+    env: { PATH: process.env.PATH, HOME: fixture, ANTHROPIC_DEFAULT_SONNET_MODEL: 'caller-override' },
+    args: ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { createAgentAdapter } from ${JSON.stringify(new URL('../dist/adapters/index.js', import.meta.url).href)};
+      const res = await createAgentAdapter('claude').run({
+        cwd: process.cwd(), model: 'sonnet', prompt: 'Inspect', outputPath: 'file-out.json', timeoutMs: 5_000,
+        toolProfile: { allowed_tools: [] }, runtime: { kind: 'claude', node_script_path: ${JSON.stringify(script)} },
+      });
+      assert.equal(res.exitCode, 0, res.stderr);
+      assert.deepEqual(JSON.parse(res.fileOut), {
+        restricted: true, base: 'https://provider.example.invalid/anthropic',
+        mapped: 'caller-override', unrelated: null, configured: true,
+      });
+      assert.doesNotMatch(res.stderr, /fixture-provider-secret-9999/);
+    `],
+  });
+  assert.equal(result.exitCode, 0, result.stderr);
+});

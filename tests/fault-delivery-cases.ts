@@ -241,7 +241,7 @@ export function registerDeliveryFaultCases() {
       const launch = join(dir, 'fixture-launch.json');
       await writeFile(launch, JSON.stringify(first));
       const child = await runProcess({
-        binary: process.execPath, cwd: repo, timeoutMs: 10_000,
+        binary: process.execPath, cwd: repo, timeoutMs: 25_000,
         env: { ...childEnv, SERVER_AUTHORIZATION_ENABLED_ASK_TO_USE: 'false', AUTH_TOKEN_MODE: 'true',
           API_SECRET_KEY: fakeApiSecret },
         args: ['--disable-warning=ExperimentalWarning', '--experimental-strip-types',

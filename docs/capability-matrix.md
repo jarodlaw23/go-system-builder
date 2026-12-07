@@ -34,3 +34,15 @@
 | 两个原生 CLI 的 File-Out 门槛 | 尚未通过。两项均无 File-Out，不能用模拟结果代替。 |
 | ZCode 自定义路径 | 本机以自建 Node 启动器夹具验证参数和私有 File-Out，原生 ZCode 未跑。 |
 | Local / SSH 与进程树 | 本地执行器和 macOS 进程组终止已验证。SSH 用替身传输，未访问远端，Windows 终止路径尚未实机运行。 |
+
+## V0.4-offline 原生双 CLI 实测验收记录
+
+2026-12-07（北京时间），分支 `codex/workflow-lightweight`，基线 `5d2ef8e`（含 `ClaudeAdapter` `--restricted` 网关环境变量安全透传修复），Node `v22.22.2`（macOS Intel 原生终端，无沙箱回环端口封锁）。
+
+| 验证项 | 命令 / 配置 | 退出码 | 实测结果 |
+| --- | --- | ---: | --- |
+| 全量测试套件（含双原生 CLI + 8 项 GitLab 回环 + 14 项故障注入） | `RUN_REAL_CLI_TESTS=1 REAL_CODEX_MODEL="gpt-6.2-sol" REAL_CLAUDE_MODEL="sonnet" npm test` | 0 | **75 通过、0 失败、0 跳过**（总耗时 29.7 秒）。 |
+| 原生 Codex File-Out | `codex-cli 0.173.0`，YAML 注入 `gpt-6.2-sol` | 0 | 在隔离收款样例上真实返回通过 `result.schema.json` 与身份核对的 File-Out（11.5 秒）。 |
+| 原生 Claude CLI（智谱 GLM 网关）File-Out | 本机 `~/.claude/settings.json` 配置 `open.bigmodel.cn/api/anthropic` 并将 `sonnet` 映射至 `GLM-5.3-Flash[1M]` | 0 | 保持 `--restricted` 屏蔽不可信项目配置与 hooks，自动透传用户级 `ANTHROPIC_*` / `CLAUDE_CODE_*` 网关环境；真实返回通过 Schema 与身份核对的 File-Out（10.1 秒）。注：`claude` CLI 本地会拦截带 `[1M]` 后缀的未知模型名，改用映射别名 `sonnet` 可正常命中 `GLM-5.3-Flash[1M]`。 |
+| ZCode / GLM 独立客户端 | `command -v zcode` | 1 | 本机 Mac 尚未安装 `zcode`（`ENOENT`）；自定义 Node 启动器夹具已通过单测，原生 `zcode` 留待已安装主机实测。 |
+| 真实公司 GitLab / 215 SSH / OS 定时调度 | — | 未执行 | 8 项本地回环 HTTP 集成测试已全绿；真实隔离测试 GitLab、215 SSH 与定时调度留待 `fw-v0.4a` / `fw-v0.4b` 现场验收。 |
