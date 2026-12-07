@@ -73,7 +73,8 @@
         "agent_host": { "$ref": "#/definitions/key" },
         "tool_profile": { "$ref": "#/definitions/key" },
         "execution_target": { "$ref": "#/definitions/key" },
-        "environment_target": { "$ref": "#/definitions/key" }
+        "environment_target": { "$ref": "#/definitions/key" },
+        "persist_session": { "type": "boolean" }
       }
     },
     "runtime": {

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { redactText, environmentSecrets } from '../adapters/process-tree.js';
 import { validateContract } from '../contracts/validator.js';
 import type { ExecutionResult } from '../executors/interface.js';
-import { assertCleanCandidate, assertDescendant, headSha, pinCandidate, resolveCommit } from '../integrations/git.js';
+import { assertCleanCandidate, assertDescendant, git, headSha, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
 import { LocalTaskBackend, type DesignApproval, type TaskSpec, type TaskBackend } from '../integrations/task-backend.js';
 import { recoverOwnedWorktree, withWorktree } from '../integrations/worktree.js';
 import {
@@ -12,8 +12,8 @@ import {
   handoffGate, mergeHeadGate, selfCheckGate,
 } from './gates.js';
 import { FileStateStore } from './store.js';
-import { withCancellation, withLease, type Lease } from './lease.js';
-import { isPauseSource, transition, type PauseSource, type WorkflowStage } from './state-machine.js';
+import { ManualPause, withCancellation, withLease, type Lease } from './lease.js';
+import { isEditableStage, isPauseSource, transition, type PauseSource, type WorkflowStage } from './state-machine.js';
 
 export type FixKind = 'product_defect' | 'test_defect';
 export type DeliveryStage = WorkflowStage;
@@ -22,6 +22,8 @@ export type DeliveryContext = {
   cwd: string; candidateSha: string; requestId: string; task: TaskSpec;
   approval: DesignApproval; signal?: AbortSignal;
   runId: string; stage: DeliveryStage; lease: Lease;
+  humanInterventions?: string[]; worktreeWipSummary?: string;
+  recordSession?(runtime: string, sessionId: string): Promise<void>;
 };
 type EvidenceProducer = 'ci_fixed' | 'qa_supplement';
 type EvidenceReceipt<P extends EvidenceProducer> = { evidence_ref: string; producer: P; exit_code: number | null };
@@ -58,6 +60,8 @@ export interface DeliveryState {
   specRevision?: string;
   gateBase?: string; scopeKind?: 'development' | 'manual' | FixKind; developer?: AgentIdentity;
   editKind?: FixKind | 'self_check';
+  pause_reason?: 'budget' | 'manual'; worktreePreserved?: boolean; consumedInterventionIds?: string[];
+  sessionId?: string; sessions?: { runtime: string; sessionId: string }[];
 }
 type QaResult = AgentIdentity & {
   request_id: string; tested_commit: string; build_id?: string;
@@ -97,6 +101,9 @@ function redactEvidence(value: unknown, secrets = environmentSecrets()): unknown
 function safeLine(value: string): string {
   return redactText(value, environmentSecrets()).replace(/[\r\n]+/g, ' ').slice(0, 1024);
 }
+// Nested JSON escapes quotes in masked values. Keep the placeholder without its credential label.
+const promptNote = (text: string) => text.replace(/\b[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*"\[REDACTED\]"/gi, '[REDACTED]');
+
 export function designConflict(designRef: string, summary: string): string {
   return [
     '<!-- workflow-dispatcher:reply kind=design_defect -->',
@@ -118,32 +125,48 @@ export async function checkDeliveryIdentity(ctx: DeliveryContext, buildId: strin
   await checkCheckout();
 }
 
+export function sessionSummary(state: DeliveryState): string[] {
+  return (state.sessions ?? []).flatMap(({ runtime, sessionId }) =>
+    /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.exec(sessionId)?.[0] !== sessionId ? []
+      : runtime === 'codex' ? [`- Native session: codex exec resume ${sessionId}`]
+      : runtime === 'claude' ? [`- Native session: claude --resume ${sessionId}`] : []);
+}
+
 export async function runDelivery(input: DeliveryInput, actions: DeliveryActions): Promise<DeliveryState> {
   const repo = await realpath(input.repo);
   const runId = input.runId ?? randomUUID();
   const store = new FileStateStore(repo);
   return withLease(repo, runId, lease => withCancellation(lease, async signal => {
+    let preserved = false;
     try {
-      return await deliver({ ...input, repo, runId, signal }, actions, lease, store);
+      return await deliver({ ...input, repo, runId, signal }, actions, lease, store, () => { preserved = true; });
     } catch (error) {
       if (!signal.aborted) throw error;
       const state = await store.readState<DeliveryState>(runId);
       if (!state) throw error;
       await actions.cancelRemote?.(state).catch(() => undefined);
-      const cancelled = transition(state, 'Cancelled', { action: 'cancel' });
-      cancelled.exitCode = 1;
-      cancelled.history = [...state.history, 'Cancelled'];
+      const manual = signal.reason instanceof ManualPause && !await lease.cancelRequested();
+      if (manual && !isPauseSource(state.stage)) return state;
+      const stage = manual ? 'Paused' : 'Cancelled';
+      const next = transition(state, stage, { action: manual ? 'pause' : 'cancel' });
+      next.exitCode = 1;
+      next.worktreePreserved = manual && (preserved || state.worktreePreserved) || undefined;
+      next.history = [...state.history, stage];
+      if (manual) next.reason = 'Manual pause requested';
+      else if (preserved || state.worktreePreserved) await recoverOwnedWorktree(repo, runId, state.candidateSha);
       await lease.fenced(async () => {
-        await store.writeState(runId, cancelled);
-        await store.appendEvent(runId, { stage: 'Cancelled', fencing_token: lease.fencing_token });
-        await store.writeArtifact(runId, 'run-summary.md', `# Delivery ${runId}\n- Stage: Cancelled\n- Candidate: ${state.candidateSha}\n`);
+        await store.writeState(runId, next);
+        await store.appendEvent(runId, { stage, fencing_token: lease.fencing_token });
+        await store.writeArtifact(runId, 'run-summary.md', [`# Delivery ${runId}`, `- Stage: ${stage}`,
+          `- Candidate: ${state.candidateSha}`, ...(manual ? [`- Paused from: ${state.stage}`,
+            `- Draft preserved: ${Boolean(next.worktreePreserved)}`] : []), ...sessionSummary(next), ''].join('\n'));
       });
-      return cancelled;
+      return next;
     }
   }, input.signal));
 }
 
-async function deliver(input: DeliveryInput & { runId: string }, actions: DeliveryActions, lease: Lease, store: FileStateStore) {
+async function deliver(input: DeliveryInput & { runId: string }, actions: DeliveryActions, lease: Lease, store: FileStateStore, preserve: () => void) {
   const { task, approval, expectedBuildId, signal, repo, runId } = input;
   validateContract('task', task);
   const base = await resolveCommit(repo, input.baseSha);
@@ -178,14 +201,23 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   let editKind = previous?.editKind ??
     (previous?.stage === 'Developing' && previous.history.at(-2) === 'SelfChecking' ? 'self_check' : undefined);
   let pendingSha: string | undefined;
+  let pendingIds: string[] = [];
   let storedCandidate = previous?.candidateSha;
   const context = (cwd: string): DeliveryContext => ({
     cwd, candidateSha: state.candidateSha, requestId: state.requestId ?? runId, task, approval, signal,
     runId, stage: state.stage, lease,
+    async recordSession(runtime, sessionId) {
+      if (!['codex', 'claude'].includes(runtime) || /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.exec(sessionId)?.[0] !== sessionId ||
+          redactText(sessionId, environmentSecrets()) !== sessionId || state.sessions?.some(s => s.sessionId === sessionId && s.runtime === runtime)) return;
+      state.sessionId = sessionId;
+      state.sessions = [...(state.sessions ?? []), { runtime, sessionId }];
+      await lease.fenced(() => store.writeState(runId, state));
+    },
   });
   const artifact = (name: string, content: string) => lease.fenced(() => store.writeArtifact(runId, name, content));
   const mark = async (stage: DeliveryStage, options?: Parameters<typeof transition>[2]) => {
-    signal?.throwIfAborted();
+    const committed = stage === 'StaticGating' && pendingSha && pendingSha !== state.candidateSha;
+    if (!committed) signal?.throwIfAborted();
     const from = state.stage;
     const edit = stage === 'FixingProduct' ? 'product_defect' : stage === 'FixingTest' ? 'test_defect'
       : from === 'SelfChecking' && stage === 'Developing' ? 'self_check' : undefined;
@@ -200,6 +232,10 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     state.specRevision = approval.specRevision;
     state.gateBase = gateBase;
     state.scopeKind = kind;
+    if (committed) {
+      state.consumedInterventionIds = [...(state.consumedInterventionIds ?? []), ...pendingIds];
+      delete state.worktreePreserved;
+    }
     state.history.push(state.stage);
     await lease.fenced(async () => {
       if (storedCandidate !== state.candidateSha) {
@@ -214,15 +250,21 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     supplementCommands: input.supplementCommands, fixedCheckCommands: input.fixedCheckCommands, allowedFiles: input.allowedFiles, configHash: input.configHash });
   if (previous && input.candidateSha !== undefined) {
     if (resume !== 'StaticGating') throw new Error('A new SHA must enter StaticGating');
+    if (!isSha(input.candidateSha)) throw new Error('Submit requires a full candidate SHA');
     if (input.candidateSha === previous.candidateSha) throw new Error('Submit requires a new candidate SHA');
   }
+  const revisedDesign = previous?.stage === 'PausedDesign' && resume === 'ReadyForDev';
+  const reuseDraft = Boolean(previous?.worktreePreserved && input.candidateSha === undefined);
   if (previous) {
     const old = await store.readArtifact(runId, 'delivery-input.json');
-    if (resume === 'ReadyForDev' && previous.specRevision === approval.specRevision) {
+    if (revisedDesign && previous.specRevision === approval.specRevision) {
       throw new Error('Resume from a design conflict requires a newly approved revision');
     }
-    if (old !== manifest && resume !== 'ReadyForDev') throw new Error('Delivery approval or execution configuration changed');
-    await recoverOwnedWorktree(repo, runId, previous.candidateSha);
+    if (old !== manifest && !revisedDesign) throw new Error('Delivery approval or execution configuration changed');
+    if (input.candidateSha !== undefined) await assertDescendant(repo, base, input.candidateSha);
+    if (!reuseDraft) await recoverOwnedWorktree(repo, runId, previous.candidateSha,
+      previous.worktreePreserved ? { submittedSha: input.candidateSha } : undefined);
+    if (!reuseDraft) delete state.worktreePreserved;
     await recoverOwnedWorktree(repo, qaId, previous.candidateSha);
     state.exitCode = 0;
     state.reason = undefined;
@@ -238,7 +280,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         redlineReviewed: previous.stage === 'PausedRedline' });
     }
   }
-  if (!previous || resume === 'ReadyForDev') {
+  if (!previous || revisedDesign) {
     await artifact('delivery-input.json', manifest);
     if (input.recipe) await artifact('local-recipe.json', JSON.stringify({ recipe: input.recipe, configHash: input.configHash }));
   }
@@ -254,17 +296,25 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   const start = resume === 'ReadyForDev' ? base : input.candidateSha ?? previous?.candidateSha ?? base;
   await assertDescendant(repo, base, start);
   await withWorktree(repo, runId, start, async cwd => {
+    const editContext = async () => {
+      signal?.throwIfAborted();
+      const notes = (await store.readInterventions(runId)).filter(note => !state.consumedInterventionIds?.includes(note.id));
+      pendingIds = notes.map(note => note.id);
+      return { ...context(cwd), humanInterventions: notes.map(note => promptNote(note.message)),
+        worktreeWipSummary: state.worktreePreserved ? promptNote(safeLine((await git(cwd, ['status', '--short'])) +
+          '\n' + (await git(cwd, ['diff', '--stat=4096,4080', 'HEAD'])))) : undefined };
+    };
     const fix = async (failure: FixKind | 'self_check') => {
       if (!actions.fix) throw new Error('No authorized fix action');
       gateBase = state.candidateSha;
       kind = failure === 'self_check' ? 'development' : failure;
       const paths = failure === 'test_defect' ? ['tests/'] : (input.allowedFiles ?? task.write_paths);
-      developer = await actions.fix(context(cwd), failure, paths);
+      developer = await actions.fix(await editContext(), failure, paths);
       pendingSha = await headSha(cwd);
       if (pendingSha === gateBase) throw new Error('Fix must produce a new candidate SHA');
     };
     const develop = async () => {
-      developer = await actions.develop(context(cwd));
+      developer = await actions.develop(await editContext());
       pendingSha = await headSha(cwd);
     };
     if (!previous && input.candidateSha) {
@@ -288,9 +338,11 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     for (;;) {
       const continueAt = startingStage;
       startingStage = undefined;
-      if (continueAt !== 'Testing' && continueAt !== 'SelfChecking') {
+      const resumingQa = continueAt === 'Testing' || continueAt === 'ReadyForTest';
+      if (!resumingQa && continueAt !== 'SelfChecking') {
         if (state.history.at(-1) !== 'StaticGating' || pendingSha) await mark('StaticGating', { candidateSha: pendingSha });
         pendingSha = undefined;
+        signal?.throwIfAborted();
         try {
           await Promise.all([assertCleanCandidate(cwd, state.candidateSha),
             assertDescendant(repo, gateBase, state.candidateSha), assertDesignUnchanged(repo, base, state.candidateSha, approval.designRef)]);
@@ -309,10 +361,10 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         } catch (error) { await pause(error); break; }
       }
 
-      const keepRequest = continueAt === 'Testing' || continueAt === 'SelfChecking';
+      const keepRequest = resumingQa || continueAt === 'SelfChecking';
       if (!keepRequest) state.requestId = state.history.filter(stage => stage === 'SelfChecking').length ? randomUUID() : input.requestId ?? randomUUID();
       if (!state.requestId) throw new Error('Missing persisted TestRequest');
-      if (continueAt !== 'Testing') {
+      if (!resumingQa) {
         if (state.stage !== 'SelfChecking') await mark('SelfChecking');
         const clientId = deliveryClientId(state.requestId, 'SelfChecking', input.selfCheckCommand);
         try {
@@ -469,7 +521,10 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       await mark(failure === 'product_defect' ? 'FixingProduct' : 'FixingTest');
       try { await fix(failure); } catch (error) { await pause(error); break; }
     }
-  }).catch(async error => {
+  }, { reuseExisting: reuseDraft, preserveOnExit: () => {
+    if (signal?.reason instanceof ManualPause && isEditableStage(state.stage)) { preserve(); return true; }
+    return Boolean(state.worktreePreserved && !signal?.aborted);
+  } }).catch(async error => {
     if (!state.history.length || signal?.aborted || error instanceof ReportInterrupted) throw error;
     await pause(error);
   });
@@ -480,6 +535,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     `- Developer: ${safeLine(JSON.stringify(developer ?? {}))}`,
     `- Checks: ${input.selfCheckCommand}; QA supplements: ${input.supplementCommands.join(', ')}`,
     `- Repairs: product ${state.productFixes}; test ${state.testFixes}; self ${state.selfFixes}`,
+    ...sessionSummary(state),
     `- Path: ${state.history.join(' → ')}`, `- Reason: ${state.reason ?? 'none'}`, '',
   ].join('\n'));
   return state;

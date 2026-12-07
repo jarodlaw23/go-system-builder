@@ -9,7 +9,7 @@ import { environmentSecrets, redactText, runProcess } from '../adapters/process-
 import { assertAgentHost, exampleAgentsPath, loadConfig, readData } from '../config/loader.js';
 import { type ContractName, validateContract } from '../contracts/validator.js';
 import { buildPrompt } from '../engine/prompt-builder.js';
-import { FileStateStore } from '../engine/store.js';
+import { FileStateStore, transcriptSink } from '../engine/store.js';
 import type { ExecutionAdapter, ExecutionTarget } from '../executors/interface.js';
 import { LocalExecutor } from '../executors/local.js';
 import { MockExecutionAdapter } from '../executors/mock.js';
@@ -19,6 +19,7 @@ import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js
 import { initProject } from './init.js';
 import { remoteCheck, runWorkflowCommand } from './workflows.js';
 import { lifecycle } from './lifecycle.js';
+import { ops } from './ops.js';
 
 const usage = `agent-workflow doctor [--project DIR] [--global FILE] [--override FILE]
 agent-workflow validate CONTRACT FILE
@@ -27,7 +28,10 @@ agent-workflow approve --request FILE | --merge --run ID
 agent-workflow submit --run ID --commit SHA
 agent-workflow dispatch --once --recipe FILE [--notes FILE] [--project DIR]
 agent-workflow run test --request FILE --recipe FILE
-agent-workflow status|resume|cancel --run ID
+agent-workflow status|resume|pause|cancel --run ID
+agent-workflow runs [--project DIR] [--limit N] [--json]
+agent-workflow logs --run ID [-f|--follow] [--raw]
+agent-workflow steer --run ID (--message TEXT | --file PATH)
 agent-workflow run design|delivery --request FILE [--project DIR]
 agent-workflow run --task FILE [--project DIR] [--global FILE] [--override FILE] [--profile NAME]
                    [--commit SHA] [--request-id ID] [--timeout-ms N] [--fixture FILE | --check ID]`;
@@ -126,8 +130,9 @@ async function run(argv: string[]): Promise<number> {
     request_id: requestId, candidate_sha: candidateSha, profile: profileName, config_hash,
     actual_runtime: runtime.kind, actual_model: profile.model, actual_host: hostname(),
   };
+  let sessionId: string | undefined;
   const mark = async (status: string) => {
-    await store.writeState(runId, { ...identity, status });
+    await store.writeState(runId, { ...identity, status, sessionId });
     await store.appendEvent(runId, { ...identity, status, time: new Date().toISOString() });
   };
   if (values.fixture && runtime.kind !== 'mock') throw new Error('--fixture is reserved for the mock runtime');
@@ -154,10 +159,13 @@ async function run(argv: string[]): Promise<number> {
 
     assertAgentHost(host);
     const adapter = createAgentAdapter(runtime.kind);
+    const transcript = transcriptSink(store, runId);
     const result = await adapter.run({
       runtime, model: profile.model, toolProfile: tools, prompt: prompt!, cwd, outputPath, timeoutMs,
       mockFileOut: values.fixture ? await readFile(values.fixture, 'utf8') : undefined,
-    });
+      onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
+    }).finally(transcript.flush);
+    sessionId = result.sessionId;
     if (result.exitCode !== 0 || !result.fileOut) {
       const detail = result.timedOut ? 'timed out' : result.stderr.trim() || result.stdout.trim() || 'no File-Out result';
       throw new Error(`${runtime.kind} exit ${result.exitCode ?? 'unavailable'}: ${detail}`);
@@ -196,7 +204,8 @@ async function main([command, ...argv]: string[]): Promise<number> {
     console.log(usage);
     return 0;
   }
-  if (['approve', 'submit', 'dispatch', 'status', 'resume', 'cancel'].includes(command)) {
+  if (['runs', 'logs', 'steer'].includes(command)) return ops(command, argv);
+  if (['approve', 'submit', 'dispatch', 'status', 'resume', 'pause', 'cancel'].includes(command)) {
     return lifecycle(command, argv);
   }
   if (command === 'run' && argv[0] === 'test') return lifecycle('test', argv.slice(1));

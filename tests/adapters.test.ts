@@ -205,3 +205,87 @@ test('ClaudeAdapter forwards only provider env keys from user settings under --r
   });
   assert.equal(result.exitCode, 0, result.stderr);
 });
+
+test('child line streaming buffers split UTF-8 and credentials, discards oversized lines, and flushes natural tails', async () => {
+  const secret = 'testCredentialSplitAtChunkBoundary';
+  const lines: Array<[string, string]> = [];
+  const result = await runProcess({
+    binary: process.execPath, args: ['-e', `
+      const bytes = Buffer.from('收款 ' + process.env.FIXTURE_SECRET);
+      process.stdout.write(bytes.subarray(0, 1));
+      setTimeout(() => {
+        process.stdout.write(bytes.subarray(1, 15));
+        setTimeout(() => {
+          process.stdout.write(bytes.subarray(15));
+          process.stdout.write('\\n' + process.env.FIXTURE_SECRET + 'x'.repeat(100) + '\\nnext\\r\\n尾行');
+          process.stderr.write('-----BEGIN PRIVATE KEY-----\\nfixture key material\\n-----END PRIVATE KEY-----\\n' + 'x'.repeat(100) + '-----BEGIN PRIVATE');
+          setTimeout(() => process.stderr.write(' KEY-----\\nfixture hidden key material\\n-----END PRIVATE KEY-----\\nafter'), 30);
+        }, 30);
+      }, 30);
+    `], cwd: process.cwd(), timeoutMs: 5000, lineLimitBytes: 64,
+    env: { ...process.env, FIXTURE_SECRET: secret }, onLine: (stream, line) => lines.push([stream, line]),
+  });
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(lines.filter(([stream]) => stream === 'stdout').map(([, line]) => line), [
+    '收款 [REDACTED]', '[truncated line]', 'next', '尾行',
+  ]);
+  assert.deepEqual(lines.filter(([stream]) => stream === 'stderr').map(([, line]) => line), [
+    ...Array(3).fill('[REDACTED]'), '[truncated line]', '[REDACTED]', '[REDACTED]', 'after',
+  ]);
+  assert.doesNotMatch(JSON.stringify(lines), /testCredential|ChunkBoundary|fixture (?:hidden )?key material/);
+});
+
+test('Codex and Claude stream readable events, retain editable sessions only, and protect File-Out', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'agent-workflow-streams-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const script = join(cwd, 'fixture.mjs');
+  await writeFile(script, `
+    import assert from 'node:assert/strict';
+    import { readFileSync, writeFileSync } from 'node:fs';
+    const args = process.argv.slice(2);
+    const prompt = readFileSync(0, 'utf8');
+    const codex = args[0] === 'exec';
+    assert.equal(args.includes(codex ? '--ephemeral' : '--no-session-persistence'), prompt !== 'retain');
+    const emit = event => process.stdout.write(JSON.stringify(event) + '\\n');
+    if (codex) {
+      assert(args.includes('--json'));
+      emit({ type: 'thread.started', thread_id: 'codex-session' });
+      emit({ type: 'item.completed', item: { type: 'agent_message', text: 'Synthetic answer sk-proj-abcdefghijklmnop' } });
+      emit({ type: 'item.completed', item: { type: 'command_execution' } });
+      emit({ type: 'turn.completed' });
+      writeFileSync(args[args.indexOf('--output-last-message') + 1], JSON.stringify({ from: 'codex' }));
+    } else {
+      assert.equal(args[args.indexOf('--output-format') + 1], 'stream-json');
+      assert(args.includes('--verbose'));
+      emit({ type: 'system', subtype: 'init', session_id: 'claude-session' });
+      emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'Synthetic answer sk-proj-abcdefghijklmnop' }, { type: 'tool_use', name: 'Read' }] } });
+      emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'a'.repeat(68000) }] } });
+      emit({ type: 'result', is_error: prompt === 'stream-error', result: JSON.stringify({ from: 'claude', data: 'x'.repeat(69000) }) });
+    }
+    process.stderr.write('right before EOF');
+  `);
+  for (const kind of ['codex', 'claude'] as const) {
+    const adapter = createAgentAdapter(kind);
+    const entries: Array<{ type: string; text?: string }> = [];
+    const request = { cwd, model: 'fixture', outputPath: join(cwd, 'external.json'), timeoutMs: 5000,
+      runtime: { kind, node_script_path: script }, toolProfile: { allowed_tools: [] },
+      onTranscript: (entry: typeof entries[number]) => entries.push(entry),
+    };
+    for (const stage of ['develop', 'fix', 'review', 'test'] as const) {
+      entries.length = 0;
+      const retain = stage === 'develop' || stage === 'fix';
+      const result = await adapter.run({ ...request, stage, persistSession: stage !== 'test', prompt: retain ? 'retain' : 'default' });
+      assert.equal(result.exitCode, 0, result.stderr);
+      assert.equal(result.sessionId, `${kind}-session`);
+      assert.equal(JSON.parse(result.fileOut!).from, kind);
+      assert.ok(entries.some(entry => entry.type === 'assistant' && entry.text === 'Synthetic answer [REDACTED]'));
+      for (const type of ['session', 'tool', 'result', 'stderr']) assert.ok(entries.some(entry => entry.type === type), type);
+      assert.equal(result.stdoutTruncated, kind === 'claude');
+    }
+    await assert.rejects(adapter.run({ ...request, stage: 'test', persistSession: true, prompt: 'default' }), /QA forbids persist_session/);
+    if (kind === 'claude') {
+      const error = await adapter.run({ ...request, stage: 'test', prompt: 'stream-error' });
+      assert.equal(error.fileOut, undefined);
+    }
+  }
+});

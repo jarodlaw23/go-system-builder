@@ -28,6 +28,8 @@ const agentExamples = await readData('config/agents.example.yaml') as Record<str
 const projectExamples = await readData('config/project.example.yaml') as Record<string, unknown>;
 const { budgets } = await readData('config/defaults.yaml') as { budgets: Record<string, number> };
 const config = { ...agentExamples, ...projectExamples };
+const opsPaths = ['.agents/skills/project-ops/SKILL.md', '.agents/skills/project-ops/agents/openai.yaml',
+  '.claude/skills/project-ops/SKILL.md'];
 
 const cases: [ContractName, unknown, unknown][] = [
   ['task', { ...task, test_diff_justification: { spec_revision: sha, design_ref: 'docs/design.md', reason: 'Approved correction' } },
@@ -126,6 +128,7 @@ test('init dry-run is read-only and init fills missing business and framework fi
   const root = join(await fixture(t), 'empty');
   const preview = await initProject(root, { mode: 'init', dryRun: true });
   assert(preview.some(action => action.path === 'AGENTS.md' && action.action === 'create'));
+  for (const path of opsPaths) assert(preview.some(action => action.path === path && action.action === 'create'));
   await assert.rejects(readFile(join(root, 'AGENTS.md')), { code: 'ENOENT' });
   await initProject(root, { mode: 'init' });
   for (const path of ['AGENTS.md', 'CLAUDE.md', '.workflow/agents.yaml', '.workflow/project.yaml',
@@ -134,6 +137,11 @@ test('init dry-run is read-only and init fills missing business and framework fi
     assert((await readFile(join(root, path), 'utf8')).length > 0);
   }
   assert.match(await readFile(join(root, '.gitignore'), 'utf8'), /\/\.agent-runtime\//);
+  const [ops, metadata, claude] = await Promise.all(opsPaths.map(path => readFile(join(root, path), 'utf8')));
+  assert.match(ops, /^name: project-ops$/m);
+  assert.match(metadata, /^  allow_implicit_invocation: false$/m);
+  assert.match(claude, /^disable-model-invocation: true$/m);
+  assert.match(claude, /\.agents\/skills\/project-ops\/SKILL\.md/);
   const globalPath = join(root, 'global.json');
   await writeFile(globalPath, '{}');
   assert.equal((await loadConfig({ projectRoot: root, globalPath })).config.default_profile, 'demo');
@@ -155,9 +163,13 @@ test('init and sync preserve existing business configuration while replacing onl
   for (const [path, value] of Object.entries(entries)) await writeFile(join(root, path), value);
   const managed = join(root, '.agents/skills/project-dev/SKILL.md');
   await writeFile(managed, 'drift');
+  await Promise.all(opsPaths.map(path => writeFile(join(root, path), 'ops drift')));
   await initProject(root, { mode: 'sync' });
   for (const [path, value] of Object.entries(entries)) assert.equal(await readFile(join(root, path), 'utf8'), value);
   assert.notEqual(await readFile(managed, 'utf8'), 'drift');
+  for (const path of opsPaths) {
+    assert.equal(await readFile(join(root, path), 'utf8'), await readFile(path, 'utf8'));
+  }
 
   await writeFile(managed, 'drift again');
   await initProject(root, { mode: 'init' });

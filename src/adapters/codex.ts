@@ -1,13 +1,14 @@
 import type { AgentAdapter, AgentRequest, AgentResult } from './interface.js';
-import { nativeWriteAllowed, runNative } from './native.js';
+import { nativeWriteAllowed, retainSession, runNative } from './native.js';
 
 export class CodexAdapter implements AgentAdapter {
   async run(request: AgentRequest): Promise<AgentResult> {
+    const retain = retainSession(request);
     if (request.runtime.args?.length) throw new Error('Codex uses fixed arguments; use GenericCli for a custom launcher');
     const writable = await nativeWriteAllowed(request);
     return runNative(request, (output) => ({
       args: [
-        'exec', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check',
+        'exec', '--ignore-user-config', ...(retain ? [] : ['--ephemeral']), '--skip-git-repo-check', '--json',
         '--sandbox', writable ? 'workspace-write' : 'read-only', '--config', 'approval_policy="never"',
         ...(writable ? [
           '--config', 'sandbox_workspace_write.network_access=false',

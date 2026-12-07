@@ -1,16 +1,17 @@
 import { isSha } from '../integrations/git.js';
 
-const pauseSources = ['Developing', 'StaticGating', 'SelfChecking', 'Testing', 'FixingProduct', 'FixingTest'] as const;
+const editable = ['Developing', 'FixingProduct', 'FixingTest'] as const;
+const pauseSources = ['ReadyForDev', 'StaticGating', 'SelfChecking', 'ReadyForTest', 'Testing', ...editable] as const;
 
 const edges = {
   Pending: ['Designing', 'ReadyForDev'],
   Designing: ['AwaitingApproval'],
   AwaitingApproval: ['Designing', 'ReadyForDev'],
-  ReadyForDev: ['Developing'],
+  ReadyForDev: ['Developing', 'Paused'],
   Developing: ['StaticGating', 'Paused'],
   StaticGating: ['PausedRedline', 'Paused', 'SelfChecking'],
   SelfChecking: ['Developing', 'Paused', 'ReadyForTest'],
-  ReadyForTest: ['Testing'],
+  ReadyForTest: ['Testing', 'Paused'],
   Testing: ['AwaitingMerge', 'FixingProduct', 'FixingTest', 'PausedDesign', 'Paused'],
   FixingProduct: ['StaticGating', 'Paused'],
   FixingTest: ['StaticGating', 'Paused'],
@@ -34,11 +35,11 @@ export interface WorkflowState {
   testFixes: number;
   selfFixes: number;
   qa?: string;
-  pause_reason?: 'budget';
+  pause_reason?: 'budget' | 'manual';
 }
 
 export interface TransitionOptions {
-  action?: 'advance' | 'approve' | 'resume' | 'submit' | 'merge' | 'stale' | 'cancel';
+  action?: 'advance' | 'approve' | 'resume' | 'submit' | 'merge' | 'stale' | 'cancel' | 'pause';
   candidateSha?: string;
   passedQaSha?: string;
   mrHeadSha?: string;
@@ -48,6 +49,10 @@ export interface TransitionOptions {
 
 export function isPauseSource(stage: string | undefined): stage is PauseSource {
   return stage !== undefined && (pauseSources as readonly string[]).includes(stage);
+}
+
+export function isEditableStage(stage: WorkflowStage): stage is typeof editable[number] {
+  return (editable as readonly WorkflowStage[]).includes(stage);
 }
 
 export function isTerminal(stage: WorkflowStage): boolean {
@@ -87,6 +92,7 @@ export function transition<T extends WorkflowState>(state: T, to: WorkflowStage,
     return next as T;
   }
   if (action === 'cancel') throw new Error('Cancel cannot advance work');
+  if (action === 'pause' && to !== 'Paused') throw new Error('Pause cannot advance work');
   if ((action === 'resume' && from !== 'Paused' && from !== 'PausedDesign' && from !== 'PausedRedline') ||
       (action === 'approve' && (from !== 'AwaitingApproval' || to !== 'ReadyForDev')) ||
       (action === 'merge' && (from !== 'AwaitingMerge' || to !== 'Done')) ||
@@ -116,6 +122,7 @@ export function transition<T extends WorkflowState>(state: T, to: WorkflowStage,
   if (to === 'Paused') {
     if (!isPauseSource(from)) throw new Error('This stage cannot pause');
     next.paused_from_stage = from;
+    if (action === 'pause') next.pause_reason = 'manual';
   }
 
   const repair = from === 'Testing' && to === 'FixingProduct' ? 'productFixes'

@@ -10,13 +10,14 @@ Layer A 可以在 Codex 和 Claude Code 中手动调用。V0.1 增加本地 CLI�
 | 在新会话独立验收 | `$project-test` | `/project-test` |
 | 审查代码或方案 | `$project-review` | `/project-review` |
 | 沉淀一页以内的可复用经验 | `$project-compound` | `/project-compound` |
+| 查询运行、暂停、纠偏及人工交接 | `$project-ops` | `/project-ops` |
 
 从项目根目录打开会话，显式选择入口并给出目标、任务和验收依据。开发自测结束后，给独立 QA 一个新的会话、已批准的规格、完整候选 SHA 与脱敏的证据索引。QA 按必测 AC 逐项判定，交接记录实际 runtime、model、host。合并前由人工核对 MR HEAD 仍等于 QA 通过的 SHA。
 
 ## 在业务项目中手工接入
 
 1. 将 [AGENTS.md](AGENTS.md) 的通用约定并入项目规则，将 `@AGENTS.md` 导入 Claude 的项目入口，保留项目自己的权限、架构、运行与发布要求。
-2. 以相同项目相对路径放置六套 [.agents Skill](.agents/skills/)、九份[短参考](.agents/references/)、对应的 [.claude 薄入口](.claude/skills/)及[实施计划模板](templates/implementation-plan.md)。核对命名、忽略规则和已有定制。
+2. 以相同项目相对路径放置七套 [.agents Skill](.agents/skills/)、九份[短参考](.agents/references/)、对应的 [.claude 薄入口](.claude/skills/)及[实施计划模板](templates/implementation-plan.md)。核对命名、忽略规则和已有定制。
 3. 在新会话显式调用相应入口运行范围明确的任务。测试数据、浏览器、服务及数据库使用项目现有隔离与验证条件。复制模板前按项目需要接入。
 4. 用 [GitLab 模板](templates/gitlab/)记录开发、提测和 MR 交接。业务项目从[验证脚本模板](templates/ci/remote-verify.sh)配置固定测试入口，供 SSH 与 GitLab CI 共用。受保护命令由[策略数据](config/protected-commands.json)和宿主权限约束。
 
@@ -63,6 +64,23 @@ RUN_REAL_CLI_TESTS=1 REAL_CODEX_MODEL="$CODEX_MODEL_ID" REAL_CLAUDE_MODEL="$CLAU
 `status --run ID` 显示当前阶段。恢复使用同一项目和配置执行 `resume --run ID`，需要人工接管新提交时用 `submit --run ID --commit SHA`。后者从静态门禁继续。活跃任务可用 `cancel --run ID` 请求取消。人工合并前可用 `approve --merge --run ID` 复核本地候选引用并确认交付。自动化与人工操作共享持久化预算和租约。复核时保留原工作区和含版本信息的运行报告。
 
 SSH 适配器支持项目预先配置的固定验证、查询与可选取消脚本。SSH 与 GitLab CI 都在发起远程任务前保存 `client_request_id`。恢复时先查询同一请求，远端结果不明确则暂停待人工核对。
+
+### 运行日志、暂停与纠偏
+
+```sh
+agent-workflow runs --limit 10
+agent-workflow status --run RUN_ID
+agent-workflow logs --run RUN_ID -f
+agent-workflow pause --run RUN_ID
+agent-workflow steer --run RUN_ID --message '保持现有断言，补充金额边界的测试'
+agent-workflow resume --run RUN_ID
+```
+
+`runs` 默认列出最近 20 条运行，可用 `--limit` 指定 1 至 200 条，或用 `--json` 获取结构化结果。`logs` 默认渲染脱敏记录，`--raw` 输出 JSONL，`-f` 追踪至结束或暂停，也可按 Ctrl+C 停止查看。过长的行会整行丢弃，每次运行的过程记录最多 2 MiB。
+
+`pause` 保留开发或修复 worktree 内的未提交改动。待 `status` 显示已暂停后，可用 `steer --message TEXT` 或 `steer --file PATH` 加入一条最多 8 KiB 的纠偏指令。续跑时开发或修复阶段会读取这些指令与工作区摘要，生成新提交后重新经过静态门禁。`ReadyForTest`、`Testing` 以及从 `Testing` 暂停的运行禁止插话。`cancel` 结束运行并清理已保留的 worktree。使用显式调用的 `project-ops` 时，每次状态变更均须先确认动作与目标。
+
+Codex 与 Claude Code 的开发或修复 Profile 可设置 `persist_session: true` 以保留原生会话。默认关闭。独立 QA 始终使用新会话，且拒绝开启该配置。运行状态与摘要会记录捕获到的会话 ID，并提示可用的原生接管命令。工作流续跑使用 `agent-workflow resume`。
 
 ## GitLab 与 GitLab CI 离线版
 

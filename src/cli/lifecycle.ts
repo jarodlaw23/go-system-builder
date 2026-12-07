@@ -4,12 +4,13 @@ import { resolve } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { loadConfig, readData } from '../config/loader.js';
 import { consumeTestRequest, dispatchOnce, type Consume, type TestNote, type TestRequest } from '../engine/dispatcher.js';
-import { assertDispatcherHost, requestLeaseCancellation, withLease } from '../engine/lease.js';
-import { type DeliveryInput, type DeliveryState, runDelivery } from '../engine/runner-delivery.js';
+import { assertDispatcherHost, requestLeaseCancellation, requestLeasePause, withLease } from '../engine/lease.js';
+import { type DeliveryInput, type DeliveryState, runDelivery, sessionSummary } from '../engine/runner-delivery.js';
 import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
 import { FileStateStore } from '../engine/store.js';
 import { pinCandidate } from '../integrations/git.js';
 import { GitLabTaskBackend } from '../integrations/gitlab.js';
+import { recoverOwnedWorktree } from '../integrations/worktree.js';
 import { beginDelivery, deliveryRecipe, publishDelivery, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
 export async function lifecycle(command: string, argv: string[]): Promise<number> {
@@ -81,8 +82,33 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     await store.writeState(runId, state);
     await store.appendEvent(runId, { stage, candidateSha: state.candidateSha, fencing_token: token });
   };
+  const stop = async (state: DeliveryState, stage: 'Paused' | 'Cancelled', token: string) => {
+    state.exitCode = 1;
+    await save(state, stage, token);
+    await store.writeArtifact(runId, 'run-summary.md', [`# Delivery ${runId}`, `- Stage: ${stage}`, `- Candidate: ${state.candidateSha}`,
+      ...(state.paused_from_stage ? [`- Paused from: ${state.paused_from_stage} (${state.pause_reason})`] : []), ...sessionSummary(state), ''].join('\n'));
+  };
   if (command === 'status') {
     console.log(JSON.stringify(await read(), null, 2));
+    return 0;
+  }
+  if (command === 'pause') {
+    const canPause = (state: DeliveryState) => {
+      if (state.stage === 'Paused' || state.stage === 'PausedDesign' || state.stage === 'PausedRedline') return false;
+      if (!isPauseSource(state.stage)) throw new Error(`Cannot pause a run in ${state.stage}`);
+      return true;
+    };
+    if (canPause(await read())) {
+      if (await requestLeasePause(repo, runId)) {
+        console.log('Pause requested');
+        return 0;
+      }
+      await withLease(repo, runId, async lease => {
+        const state = await read();
+        if (canPause(state)) await lease.fenced(() => stop(transition(state, 'Paused', { action: 'pause' }), 'Paused', lease.fencing_token));
+      });
+    }
+    console.log('Paused');
     return 0;
   }
   if (command === 'cancel') {
@@ -98,9 +124,10 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       if (config_hash !== saved.configHash) throw new Error('Run configuration changed before cancellation');
       const { actions } = await deliveryRecipe(repo, config, saved.recipe);
       const next = transition(state, 'Cancelled', { action: 'cancel' });
-      next.exitCode = 1;
-      await actions.cancelRemote?.(state);
-      await lease.fenced(() => save(next, 'Cancelled', lease.fencing_token));
+      await actions.cancelRemote?.(state).catch(() => undefined);
+      if (state.worktreePreserved) await recoverOwnedWorktree(repo, runId, state.candidateSha);
+      delete next.worktreePreserved;
+      await lease.fenced(() => stop(next, 'Cancelled', lease.fencing_token));
     });
     console.log('Cancelled');
     return 0;

@@ -20,6 +20,7 @@ export interface Profile {
   tool_profile: string;
   execution_target: string;
   environment_target: string;
+  persist_session?: boolean;
 }
 
 export interface AgentHost {

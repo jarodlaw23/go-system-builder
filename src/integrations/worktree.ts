@@ -84,8 +84,10 @@ export async function assertIsolatedWorktree(worktree: string): Promise<void> {
  * Remove only the exact detached candidate left by this run. Caller must hold the recovered run lease.
  * An unexpected SHA or an unregistered directory is retained for human review.
  */
-export async function recoverOwnedWorktree(repo: string, taskId: string, expectedSha: string): Promise<boolean> {
-  if (!validTaskId(taskId) || !isSha(expectedSha)) throw new Error('Invalid worktree recovery identity');
+export async function recoverOwnedWorktree(repo: string, taskId: string, expectedSha: string,
+  options: { submittedSha?: string } = {}): Promise<boolean> {
+  if (!validTaskId(taskId) || !isSha(expectedSha) ||
+      (options.submittedSha !== undefined && !isSha(options.submittedSha))) throw new Error('Invalid worktree recovery identity');
   const root = await mainRoot(repo);
   const runtime = join(root, '.agent-runtime');
   const base = join(runtime, 'worktrees');
@@ -100,8 +102,9 @@ export async function recoverOwnedWorktree(repo: string, taskId: string, expecte
     }
     const fields = await registeredWorktree(root, path);
     if (!exists && !fields) return false;
-    if (!isDetached(fields) || !fields.includes(`HEAD ${expectedSha}`) ||
-        (exists && await headSha(path) !== expectedSha)) {
+    const actualSha = exists ? await headSha(path) : expectedSha;
+    if (!isDetached(fields) || !fields.includes(`HEAD ${actualSha}`) ||
+        (actualSha !== expectedSha && actualSha !== options.submittedSha)) {
       throw new Error('Worktree recovery identity mismatch; checkout retained');
     }
     await git(root, ['worktree', 'remove', '--force', '--', path]);
@@ -111,6 +114,7 @@ export async function recoverOwnedWorktree(repo: string, taskId: string, expecte
 
 export async function withWorktree<T>(
   repo: string, taskId: string, sha: string, callback: (path: string) => Promise<T>,
+  options: { reuseExisting?: boolean; preserveOnExit?: () => boolean } = {},
 ): Promise<T> {
   if (!validTaskId(taskId) || !isSha(sha)) throw new Error('Invalid isolated worktree task ID or candidate SHA');
   const root = await mainRoot(repo);
@@ -120,21 +124,28 @@ export async function withWorktree<T>(
   await directory(runtime, true);
   await directory(base, true);
   const path = join(base, taskId);
-  await mkdir(path, { mode: 0o700 }); // Exclusive reservation. Never remove a contender's checkout.
-  try {
-    await withRegistry(root, () => git(root, ['worktree', 'add', '--detach', '--', path, candidate + '^{commit}']));
-  } catch (error) {
-    // A failed add usually unregisters itself. Only release our empty reservation.
-    try { await rmdir(path); } catch (cleanup) {
-      if (code(cleanup) !== 'ENOENT') throw new AggregateError([error, cleanup], 'Worktree creation failed; path retained');
+  if (options.reuseExisting) {
+    await assertIsolatedWorktree(path);
+    if (await headSha(path) !== candidate) throw new Error('Preserved worktree candidate mismatch');
+  } else {
+    await mkdir(path, { mode: 0o700 }); // Exclusive reservation. Never remove a contender's checkout.
+    try {
+      await withRegistry(root, () => git(root, ['worktree', 'add', '--detach', '--', path, candidate + '^{commit}']));
+    } catch (error) {
+      // A failed add usually unregisters itself. Only release our empty reservation.
+      try { await rmdir(path); } catch (cleanup) {
+        if (code(cleanup) !== 'ENOENT') throw new AggregateError([error, cleanup], 'Worktree creation failed; path retained');
+      }
+      throw error;
     }
-    throw error;
   }
   try {
-    if (await headSha(path) !== candidate) throw new Error('Isolated worktree candidate mismatch');
+    if (!options.reuseExisting && await headSha(path) !== candidate) throw new Error('Isolated worktree candidate mismatch');
     return await callback(path);
   } finally {
-    await directory(path, false);
-    await withRegistry(root, () => git(root, ['worktree', 'remove', '--force', '--', path]));
+    if (!options.preserveOnExit?.()) {
+      await directory(path, false);
+      await withRegistry(root, () => git(root, ['worktree', 'remove', '--force', '--', path]));
+    }
   }
 }

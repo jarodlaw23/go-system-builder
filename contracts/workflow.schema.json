@@ -38,11 +38,12 @@
         "AwaitingMerge", "Paused", "PausedRedline", "PausedDesign", "Cancelled", "Done"
       ]
     },
-    "paused_from_stage": { "enum": ["Developing", "StaticGating", "SelfChecking", "Testing", "FixingProduct", "FixingTest"] }
+    "paused_from_stage": { "enum": ["ReadyForDev", "Developing", "StaticGating", "SelfChecking", "ReadyForTest", "Testing", "FixingProduct", "FixingTest"] },
+    "pause_reason": { "enum": ["budget", "manual"] }
   },
   "if": { "required": ["status"], "properties": { "status": { "const": "Paused" } } },
   "then": { "required": ["paused_from_stage"] },
-  "else": { "not": { "required": ["paused_from_stage"] } },
+  "else": { "not": { "anyOf": [{ "required": ["paused_from_stage"] }, { "required": ["pause_reason"] }] } },
   "definitions": {
     "key": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$" }
   }

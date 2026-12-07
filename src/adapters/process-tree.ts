@@ -12,6 +12,8 @@ export interface ProcessOptions {
   stdoutLimitBytes?: number;
   logLimitBytes?: number;
   secretValues?: readonly string[];
+  onLine?: (stream: 'stdout' | 'stderr', line: string) => void;
+  lineLimitBytes?: number;
 }
 
 export interface ProcessResult {
@@ -27,6 +29,7 @@ export interface ProcessResult {
 
 export const LOG_LIMIT_BYTES = 4096;
 export const REDACTED = '[REDACTED]';
+export const TRUNCATED_LINE = '[truncated line]';
 const FORCE_KILL_DELAY_MS = 250;
 const isWindows = process.platform === 'win32';
 
@@ -57,9 +60,9 @@ export function redactText(value: string, secretValues: readonly string[] = []):
   return text
     .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g, REDACTED)
     .replace(/\b(Bearer|Basic)\s+[a-zA-Z0-9._~+/=-]+/gi, `$1 ${REDACTED}`)
-    .replace(/([a-z][a-z\d+.-]*:\/\/)[^\s\/@:]+:[^\s\/@]+@/gi, `$1${REDACTED}@`)
+    .replace(/:\/\/[^\s\/@:]+:[^\s\/@]+@/g, `://${REDACTED}@`)
     .replace(/\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|AKIA[A-Z0-9]{16})\b/g, REDACTED)
-    .replace(/((?:["']?[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?)\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;\]}]+)/gi, `$1"${REDACTED}"`);
+    .replace(/(?<![\w-])(["']?[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;\]}]+)/gi, `$1"${REDACTED}"`);
 }
 
 class Capture {
@@ -90,6 +93,47 @@ class Capture {
     }
     return text;
   }
+}
+
+class Lines {
+  private parts: Buffer[] = [];
+  private size = 0;
+  private inPrivateKey = false;
+  private sensitiveLine = false;
+  private suffix = '';
+  constructor(private limit: number, private secrets: string[], private emit: (line: string) => void) {}
+
+  add(chunk: Buffer): void {
+    for (let start = 0; start < chunk.length;) {
+      const end = chunk.indexOf(10, start);
+      const part = chunk.subarray(start, end < 0 ? undefined : end);
+      const scan = this.suffix + part.toString('latin1');
+      for (const match of scan.matchAll(/-----(BEGIN|END) [^-\r\n]{0,128}PRIVATE KEY-----/g)) {
+        if (match.index + match[0].length <= this.suffix.length) continue;
+        this.sensitiveLine = true;
+        this.inPrivateKey = match[1] === 'BEGIN';
+      }
+      this.suffix = scan.slice(-160);
+      this.size = Math.min(this.limit + 1, this.size + part.length);
+      if (this.size > this.limit) this.parts = [];
+      else if (part.length) this.parts.push(part);
+      if (end < 0) break;
+      this.finish();
+      start = end + 1;
+    }
+  }
+
+  finish(): void {
+    const oversized = this.size > this.limit;
+    const text = oversized ? '' : Buffer.concat(this.parts).toString('utf8').replace(/\r$/, '');
+    this.parts = [];
+    this.size = 0;
+    this.emit(oversized ? TRUNCATED_LINE : this.sensitiveLine ? REDACTED : redactText(text, this.secrets));
+    this.sensitiveLine = this.inPrivateKey;
+    this.suffix = '';
+  }
+
+  flush(): void { if (this.size) this.finish(); }
 }
 
 function unixSignal(pid: number, signal: NodeJS.Signals): void {
@@ -127,9 +171,11 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
   rejectOpaqueShell(options.binary, options.args);
   const logLimit = options.logLimitBytes ?? LOG_LIMIT_BYTES;
   const stdoutLimit = options.stdoutLimitBytes ?? logLimit;
+  const lineLimit = options.lineLimitBytes ?? 131_072;
   if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 2_147_483_647 ||
       !Number.isSafeInteger(logLimit) || logLimit < 1 || logLimit > LOG_LIMIT_BYTES ||
-      !Number.isSafeInteger(stdoutLimit) || stdoutLimit < 1 || stdoutLimit > 1_048_576) {
+      !Number.isSafeInteger(stdoutLimit) || stdoutLimit < 1 || stdoutLimit > 1_048_576 ||
+      !Number.isSafeInteger(lineLimit) || lineLimit < 1 || lineLimit > 1_048_576) {
     throw new Error('Invalid timeout or output budget');
   }
   const env = options.env ?? process.env;
@@ -182,8 +228,19 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
     options.signal?.addEventListener('abort', onAbort, { once: true });
     if (options.signal?.aborted) onAbort();
 
-    child.stdout.on('data', (chunk: Buffer) => stdout.add(chunk));
-    child.stderr.on('data', (chunk: Buffer) => stderr.add(chunk));
+    let observerFailed = false;
+    let closed = false;
+    const lineSecrets = secretValues.flatMap(secret => [JSON.stringify(secret).slice(1, -1), ...secret.split(/\r?\n/)]);
+    const observers = (['stdout', 'stderr'] as const).map(stream => {
+      const capture = stream === 'stdout' ? stdout : stderr;
+      const lines = options.onLine && new Lines(lineLimit, lineSecrets, line => {
+        if (observerFailed) return;
+        try { options.onLine!(stream, line); }
+        catch { observerFailed = true; if (!closed) stop('abort'); }
+      });
+      child[stream].on('data', (chunk: Buffer) => { capture.add(chunk); lines?.add(chunk); });
+      return lines;
+    });
     child.stdin.on('error', () => {
       // A command may exit without consuming stdin. Its process status is authoritative.
     });
@@ -192,8 +249,11 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
       reject(new Error(`Could not start configured executable (${error.code ?? 'UNKNOWN'})`));
     });
     child.once('close', (exitCode, signal) => {
+      closed = true;
       cleanup();
       void Promise.resolve(stopping).then(() => {
+        if (!timedOut && !aborted && signal === null) for (const observer of observers) observer?.flush();
+        if (observerFailed) return reject(new Error('Process line observer failed'));
         const safeStdout = stdout.safeText(secretValues);
         const safeStderr = stderr.safeText(secretValues);
         resolve({

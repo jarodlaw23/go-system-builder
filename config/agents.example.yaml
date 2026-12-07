@@ -3,6 +3,7 @@ default_profile: demo
 profiles:
   demo:
     model: receipt-fixture
+    # persist_session: true  # Codex/Claude 开发或修复 Profile 专用；独立 QA 禁止。
     runtime: mock
     agent_host: developer
     tool_profile: no-tools

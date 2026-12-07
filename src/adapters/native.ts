@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { assertIsolatedWorktree } from '../integrations/worktree.js';
 import type { RuntimeSpec } from '../types/index.js';
-import type { AgentRequest, AgentResult } from './interface.js';
-import { environmentSecrets, LOG_LIMIT_BYTES, REDACTED, redactText, runProcess } from './process-tree.js';
+import type { AgentRequest, AgentResult, TranscriptEntry } from './interface.js';
+import { environmentSecrets, LOG_LIMIT_BYTES, REDACTED, TRUNCATED_LINE, redactText, runProcess } from './process-tree.js';
 
 const FILE_OUT_LIMIT_BYTES = 65_536;
 
@@ -19,14 +19,22 @@ function launcher(runtime: RuntimeSpec, cwd: string): { binary: string; prefix: 
   throw new Error('Configure exactly one binary_path or node_script_path for this runtime');
 }
 
+export function retainSession(request: AgentRequest): boolean {
+  if (request.stage === 'test' && request.persistSession) throw new Error('Independent QA forbids persist_session');
+  return request.persistSession === true && (request.stage === 'develop' || request.stage === 'fix');
+}
+
 export function validateRequest(request: AgentRequest): void {
-  if (!request.model || request.model.startsWith('-') || /[\u0000-\u001f\u007f]/.test(request.model)) {
+  retainSession(request);
+  const secrets = environmentSecrets();
+  if (!request.model || request.model.startsWith('-') || /[\u0000-\u001f\u007f]/.test(request.model) ||
+      redactText(request.model, secrets) !== request.model) {
     throw new Error('Invalid configured model ID');
   }
   if (request.toolProfile.allowed_tools.some((tool) => !/^[A-Za-z0-9_:.()-]+$/.test(tool))) {
     throw new Error('Tool Profile entries must be individual tool IDs');
   }
-  if (redactText(request.prompt, environmentSecrets()) !== request.prompt) {
+  if (redactText(request.prompt, secrets) !== request.prompt) {
     throw new Error('Prompt contains unredacted sensitive text');
   }
 }
@@ -109,21 +117,58 @@ export async function runNative(
     const output = join(scratch, 'reply.json');
     const invocation = makeInvocation(output);
     const secrets = environmentSecrets(invocation.env);
+    const args = [...prefix, ...invocation.args];
+    if ([binary, ...args].some(arg => redactText(arg, secrets) !== arg)) throw new Error('Runtime arguments contain sensitive text');
+    if (invocation.stdin && redactText(invocation.stdin, secrets) !== invocation.stdin) throw new Error('Prompt contains unredacted sensitive text');
+    const kind = request.runtime.kind;
+    const emit = (type: TranscriptEntry['type'], text?: string, sessionId?: string) =>
+      request.onTranscript?.({ type, text: text === undefined ? undefined : redactText(text, secrets), sessionId,
+        runtime: kind, model: request.model });
+    let sessionId: string | undefined;
+    let envelope = false;
+    let terminal: string | undefined;
+    const onLine = (stream: 'stdout' | 'stderr', line: string) => {
+      if (line === TRUNCATED_LINE) return emit('truncated', line);
+      if (stream === 'stderr' || (kind !== 'codex' && kind !== 'claude')) return emit(stream, line);
+      let event;
+      try { event = JSON.parse(line); } catch { return emit('stdout', line); }
+      const id = kind === 'codex' ? event?.thread_id : event?.session_id;
+      if (!sessionId && typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.exec(id)?.[0] === id && redactText(id, secrets) === id) {
+        sessionId = id;
+        emit('session', undefined, id);
+      }
+      if (kind === 'claude') {
+        envelope ||= ['system', 'assistant', 'user', 'result', 'stream_event'].includes(event?.type);
+        if (event?.type === 'result') {
+          terminal = !event.is_error && typeof event.result === 'string' ? event.result : undefined;
+          return emit('result', event.is_error ? 'error' : 'completed');
+        }
+        if (Array.isArray(event?.message?.content)) for (const item of event.message.content) {
+          if (item?.type === 'text' && typeof item.text === 'string') emit('assistant', item.text);
+          if (item?.type === 'tool_use' || item?.type === 'tool_result') emit('tool', typeof item.name === 'string' ? item.name : item.type);
+        }
+        if (!envelope) emit('stdout', line);
+      } else if (event?.item?.type === 'agent_message' && typeof event.item.text === 'string') emit('assistant', event.item.text);
+      else if (event?.item && typeof event.item.type === 'string') emit('tool', event.item.type);
+      else if (event?.type === 'turn.completed' || event?.type === 'turn.failed') emit('result', event.type);
+      else if (event?.type !== 'thread.started' && event?.type !== 'turn.started') emit('stdout', line);
+    };
     const result = await runProcess({
-      binary, args: [...prefix, ...invocation.args], cwd: request.cwd,
+      binary, args, cwd: request.cwd,
       stdin: invocation.stdin, env: invocation.env, signal: request.signal, timeoutMs: request.timeoutMs,
-      stdoutLimitBytes: invocation.from === 'stdout' ? FILE_OUT_LIMIT_BYTES : LOG_LIMIT_BYTES
+      stdoutLimitBytes: invocation.from === 'stdout' ? FILE_OUT_LIMIT_BYTES : LOG_LIMIT_BYTES,
+      onLine: request.onTranscript || kind === 'codex' || kind === 'claude' ? onLine : undefined,
     });
     const fileOut = result.exitCode === 0 && !result.timedOut && !result.aborted
       ? invocation.from === 'file'
         ? await readFileOut(output, secrets)
-        : result.stdoutTruncated ? undefined : safeFileOut(result.stdout, secrets)
+        : envelope ? safeFileOut(terminal ?? '', secrets) : result.stdoutTruncated ? undefined : safeFileOut(result.stdout, secrets)
       : undefined;
     const stdoutOversize = Buffer.byteLength(result.stdout) > LOG_LIMIT_BYTES;
     // A structured response has a separate bounded data channel. It is not a diagnostic log.
     return {
-      ...result, stdout: stdoutOversize || fileOut === result.stdout.trim() ? '' : result.stdout,
-      truncated: result.truncated || stdoutOversize, fileOut
+      ...result, stdout: envelope || stdoutOversize || fileOut === result.stdout.trim() ? '' : result.stdout,
+      truncated: result.truncated || stdoutOversize, fileOut, sessionId
     };
   } finally {
     await rm(scratch, { recursive: true, force: true });

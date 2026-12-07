@@ -12,7 +12,7 @@ import { routeTest, loadEvidence, type EvidenceRef } from '../engine/router.js';
 import { deliveryClientId, runDelivery, type DeliveryActions, type DeliveryContext, type DeliveryInput, type DeliveryState } from '../engine/runner-delivery.js';
 import { cancelRemoteIntent, runRemoteIntent, type RemoteIntentRequest, type RemoteIntentTransport } from '../engine/dispatcher.js';
 import { withLease } from '../engine/lease.js';
-import { FileStateStore } from '../engine/store.js';
+import { FileStateStore, transcriptSink } from '../engine/store.js';
 import { GitLabCIExecutor } from '../executors/gitlab-ci.js';
 import type { ExecutionRequest, RemoteStatus } from '../executors/interface.js';
 import { GitLabTaskBackend } from '../integrations/gitlab.js';
@@ -94,9 +94,10 @@ export async function publishDelivery(repo: string, config: AgentConfig, planKey
 
 export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: DeliveryRecipe) {
   const backend = taskBackend(repo, config);
-  const approved = await backend.assertReady(recipe.planKey);
   const qaProfile = config.profiles[recipe.testProfile];
   if (!qaProfile || !Object.hasOwn(config.profiles, recipe.testProfile)) throw new Error('Unknown QA profile');
+  if (qaProfile.persist_session) throw new Error('Independent QA cannot enable persist_session');
+  const approved = await backend.assertReady(recipe.planKey);
   const target = config.execution_targets[qaProfile.execution_target]!;
   const environment = config.environment_targets[qaProfile.environment_target]!;
   if (target.kind === 'mock' || environment.kind !== 'isolated_test') {
@@ -116,6 +117,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
   const invoke = async (ctx: DeliveryContext, profileName: string, stage: 'develop' | 'fix' | 'test', directives: object) => {
     const profile = Object.hasOwn(config.profiles, profileName) && config.profiles[profileName];
     if (!profile) throw new Error('Unknown stage profile');
+    if (stage === 'test' && profile.persist_session) throw new Error('Independent QA cannot enable persist_session');
     assertAgentHost(config.agent_hosts[profile.agent_host]!);
     const runtime = config.runtimes[profile.runtime]!;
     const toolProfile = config.tool_profiles[profile.tool_profile]!;
@@ -130,18 +132,23 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     if (Buffer.byteLength(prompt) > 65_536 || redactText(prompt, environmentSecrets()) !== prompt) {
       throw new Error('Stage envelope contains sensitive data or exceeds its size limit');
     }
+    const transcript = transcriptSink(new FileStateStore(repo), ctx.runId);
     const output = await createAgentAdapter(runtime.kind).run({
       runtime, model: profile.model, toolProfile, prompt, cwd: ctx.cwd, stage,
+      persistSession: profile.persist_session,
+      onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
       worktreeRoot: ctx.cwd, outputPath: resolve(ctx.cwd, 'file-out.json'), timeoutMs: 90_000, signal: ctx.signal,
-    });
+    }).finally(transcript.flush);
+    if (profile.persist_session && output.sessionId) await ctx.recordSession?.(runtime.kind, output.sessionId);
     if (output.exitCode !== 0 || output.timedOut || output.aborted || !output.fileOut) throw new Error(`${stage} runtime failed`);
     return { body: JSON.parse(output.fileOut), identity };
   };
   const edit = async (ctx: DeliveryContext, stage: 'develop' | 'fix', profile: string, paths: readonly string[]) => {
     const { body, identity } = await invoke(ctx, profile, stage, {
       instructions: 'Modify only the allowed paths. Return a JSON object with completed:true. Do not commit or publish.',
-      allowed_paths: paths,
+      allowed_paths: paths, human_interventions: ctx.humanInterventions, worktree_wip_summary: ctx.worktreeWipSummary,
     });
+    ctx.signal?.throwIfAborted();
     if (body?.completed !== true) throw new Error('No completed edit receipt');
     if (await headSha(ctx.cwd) !== ctx.candidateSha) throw new Error('Only the workflow may commit in this worktree');
     if (await git(ctx.cwd, ['status', '--porcelain', '-z'])) {
