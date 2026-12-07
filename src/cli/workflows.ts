@@ -97,14 +97,18 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
   const qaProfile = config.profiles[recipe.testProfile];
   if (!qaProfile || !Object.hasOwn(config.profiles, recipe.testProfile)) throw new Error('Unknown QA profile');
   if (qaProfile.persist_session) throw new Error('Independent QA cannot enable persist_session');
+  if (backend instanceof GitLabTaskBackend) {
+    if (!Number.isSafeInteger(recipe.mrIid) || recipe.mrIid! < 1) throw new Error('A GitLab MR IID is required');
+  } else if (recipe.mergeRef !== undefined &&
+      (typeof recipe.mergeRef !== 'string' || !recipe.mergeRef.startsWith('refs/heads/'))) {
+    throw new Error('A local mergeRef must start with refs/heads/');
+  }
   const approved = await backend.assertReady(recipe.planKey);
   const target = config.execution_targets[qaProfile.execution_target]!;
   const environment = config.environment_targets[qaProfile.environment_target]!;
   if (target.kind === 'mock' || environment.kind !== 'isolated_test') {
     throw new Error('Delivery requires a Local/SSH/GitLab CI executor and isolated_test environment');
   }
-  if (backend instanceof GitLabTaskBackend ? !Number.isSafeInteger(recipe.mrIid) || recipe.mrIid! < 1
-    : !recipe.mergeRef?.startsWith('refs/heads/')) throw new Error('An MR IID or local merge-head reference is required');
   const executor = target.kind === 'local' ? new LocalExecutor(target)
     : target.kind === 'ssh' ? new SSHExecutor(target) : new GitLabCIExecutor(target);
   const lifecycle = new LocalExecutor({ kind: 'local', commands: Object.fromEntries(
@@ -141,7 +145,21 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     }).finally(transcript.flush);
     if (profile.persist_session && output.sessionId) await ctx.recordSession?.(runtime.kind, output.sessionId);
     if (output.exitCode !== 0 || output.timedOut || output.aborted || !output.fileOut) throw new Error(`${stage} runtime failed`);
-    return { body: JSON.parse(output.fileOut), identity };
+    const trimmed = output.fileOut.trim();
+    let body;
+    try { body = JSON.parse(trimmed); }
+    catch {
+      const blocks = [...trimmed.matchAll(/```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```/gu)];
+      const block = blocks[0]!;
+      // Reject other Markdown fence markers outside the JSON block, including other language tags.
+      const otherFence = /^ {0,3}(?:`{3,}[^`\r\n]*|~{3,}[^\r\n]*)\r?$/mu;
+      if (blocks.length !== 1 || otherFence.test(trimmed.slice(0, block.index)) ||
+          otherFence.test(trimmed.slice(block.index + block[0].length))) {
+        throw new Error(`${stage} File-Out requires valid JSON or exactly one JSON code fence`);
+      }
+      body = JSON.parse(block[1]!);
+    }
+    return { body, identity };
   };
   const edit = async (ctx: DeliveryContext, stage: 'develop' | 'fix', profile: string, paths: readonly string[]) => {
     const { body, identity } = await invoke(ctx, profile, stage, {
@@ -231,8 +249,27 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
           return loadEvidence(ctx.evidenceRoot, refs, route.evidenceLevel);
         })().finally(() => Promise.all(scratch.map(path => rm(path, { recursive: true, force: true }))));
         return invoke(ctx, recipe.testProfile, 'test', {
-          instructions: 'Return a result.schema.json outcome. For passing ACs use the exact producer and evidence_ref of the provided receipts.' +
-            (allowSupplement ? ' If more evidence is needed, return JSON {supplement_commands:[...]} selecting only configured IDs.' : ''),
+          instructions: 'Review only the supplied evidence receipts. Do not look up files or include a preamble. ' +
+            'Reply with a single raw JSON object matching result.schema.json. Replace placeholders with real values. ' +
+            'For each passing AC copy producer and evidence_ref verbatim from its receipt. Omit failure_kind on a pass. ' +
+            'Use JSON booleans for executed. For an unexecuted AC use skipped or not_run and a null evidence_ref.' +
+            (allowSupplement && route.supplementCommandIds.length
+              ? ' If more evidence is needed, return only {"supplement_commands":[...]} with configured IDs.' : ''),
+          required_result_shape: {
+            request_id: ctx.requestId, tested_commit: ctx.candidateSha, build_id: ctx.buildId,
+            status: '<passed | failed | blocked | inconclusive>',
+            failure_kind: '<failed: product_defect | test_defect | design_defect; ' +
+              'blocked: blocked | environment | permissions | quota | version_mismatch; ' +
+              'inconclusive: inconclusive | insufficient_evidence; omit when passed>',
+            summary: '<brief evidence-based summary>',
+            actual_runtime: '<identity.actual_runtime>', actual_model: '<identity.actual_model>', actual_host: '<identity.actual_host>',
+            acceptance: [{
+              acceptance_id: '<task acceptance ID>', executed: '<boolean>', status: '<passed | failed | skipped | not_run>',
+              producer: '<dev_self_check | ci_fixed | qa_supplement; copy from receipt for a pass>',
+              runner_host: '<actual host that ran the check>',
+              actual_runtime: '<actual runtime>', actual_model: '<actual model>', evidence_ref: '<exact evidence_ref from receipt>',
+            }],
+          },
           route, build_id: ctx.buildId, session_id: ctx.sessionId, evidence: [...proofs, ...evidence],
         });
       };
@@ -246,12 +283,24 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       }
       return { ...reply.body, ...reply.identity };
     },
-    mergeHead: () => backend instanceof GitLabTaskBackend
-      ? backend.getMergeRequestHeadSha(recipe.mrIid!) : resolveCommit(repo, recipe.mergeRef!),
+    mergeHead: (_candidateSha, runId) => backend instanceof GitLabTaskBackend
+      ? backend.getMergeRequestHeadSha(recipe.mrIid!) : resolveCommit(repo, recipe.mergeRef ?? `refs/agent-workflow/runs/${runId}`),
   };
   const input: DeliveryInput = { ...recipe, repo, backend, task: approved.task, approval: approved.approval,
     expectedBuildId: environment.expected_build_id };
   return { input, actions };
+}
+
+export async function readWorkflowInput(repo: string, path: string | undefined, flag: '--request' | '--recipe',
+  mode: 'design' | 'delivery'): Promise<unknown> {
+  if (path !== undefined) return readData(path);
+  const paths = (mode === 'design' ? ['design.json'] : ['delivery.json', 'delivery-recipe.yaml'])
+    .map(file => resolve(repo, '.workflow', file));
+  for (const candidate of paths) {
+    try { return await readData(candidate); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
+  throw new Error(`No workflow file found at ${paths.join(' or ')}. Use ${flag} FILE to specify a path.`);
 }
 
 export async function runWorkflowCommand(mode: string, args: string[]): Promise<number> {
@@ -259,9 +308,9 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
     project: { type: 'string' }, request: { type: 'string' }, approve: { type: 'boolean' },
     global: { type: 'string' }, override: { type: 'string' },
   } });
-  if (!values.request) throw new Error('A local workflow --request file is required');
+  if (values.request === '') throw new Error('A local workflow --request file is required');
   const repo = resolve(values.project ?? '.');
-  const request = await readData(values.request);
+  const request = await readWorkflowInput(repo, values.request, '--request', mode === 'design' ? 'design' : 'delivery');
   if (mode === 'design') {
     const plan = request as { tasks: TaskSpec[]; approval?: DesignApproval };
     if (values.approve && !plan.approval) throw new Error('Approval requires a design path and SHA');

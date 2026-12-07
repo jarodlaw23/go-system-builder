@@ -1,0 +1,281 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir, userInfo } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import YAML from 'yaml';
+import type { DeliveryRecipe } from '../dist/cli/workflows.js';
+import { validateContract } from '../dist/contracts/validator.js';
+import type { DeliveryState } from '../dist/engine/runner-delivery.js';
+import { FileStateStore } from '../dist/engine/store.js';
+import { git, headSha, resolveCommit } from '../dist/integrations/git.js';
+import { LocalTaskBackend, type TaskSpec } from '../dist/integrations/task-backend.js';
+
+const exec = promisify(execFile);
+const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
+const runRef = (id: string) => 'refs/agent-workflow/runs/' + id;
+const build = 'offline-build';
+const upstream = 'receipt.record';
+const downstream = 'receipt.acknowledge';
+const gitAuthor = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false'];
+
+async function fixture(t: TestContext, reply = 'fenced') {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workflow-ux-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const workflow = join(repo, '.workflow');
+  const designPath = join(workflow, 'design.json');
+  const recipePath = join(workflow, 'delivery.json');
+  const yamlPath = join(workflow, 'delivery-recipe.yaml');
+  await mkdir(workflow, { recursive: true });
+  await git(repo, ['init', '-q', '--initial-branch=main']);
+  const designRef = 'design.md';
+  await writeFile(join(repo, designRef), '# Receipt workflow\n');
+  await writeFile(join(repo, 'receipt.txt'), 'pending\n');
+  await git(repo, ['add', '.']);
+  await git(repo, [...gitAuthor, 'commit', '-qm', 'Approve design']);
+  const baseSha = await headSha(repo);
+  const task = {
+    plan_key: upstream, depth: 'feature', risks: [], depends_on: [], write_paths: ['receipt.txt'],
+    acceptance: [{ id: 'AC-1', required: true, description: 'Verify the recorded receipt.' }],
+  } satisfies TaskSpec;
+  await writeFile(designPath, JSON.stringify({
+    approval: { designRef, specRevision: baseSha },
+    tasks: [task, { ...task, plan_key: downstream, depends_on: [upstream] }],
+  }));
+  const recipe = {
+    planKey: upstream, baseSha, developProfile: 'dev', testProfile: 'qa',
+    selfCheckCommand: 'self', supplementCommands: [], fixedCheckCommands: ['receipt'],
+  } satisfies DeliveryRecipe;
+  await writeFile(recipePath, JSON.stringify(recipe));
+
+  const capture = join(root, 'qa-prompt.json');
+  const runtime = join(root, 'agent.mjs');
+  await writeFile(runtime, 'const reply = ' + JSON.stringify(reply) + '\nconst capture = ' + JSON.stringify(capture) + '\n' + [
+    "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';",
+    "const prompt = JSON.parse(readFileSync(0, 'utf8'));",
+    "if (prompt.stage === 'develop') {",
+    "  appendFileSync('receipt.txt', 'recorded\\n');",
+    "  writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], '{\"completed\":true}');",
+    "} else {",
+    "  if (prompt.stage !== 'test') throw Error('Unexpected fixture stage');",
+    "  writeFileSync(capture, JSON.stringify(prompt));",
+    "  const { producer, evidence_ref } = prompt.directives.evidence[0];",
+    "  const { actual_runtime, actual_model, actual_host: runner_host } = prompt.identity;",
+    "  const result = { request_id: prompt.request_id, tested_commit: prompt.candidate_sha,",
+    "    build_id: prompt.directives.build_id, status: 'passed', summary: 'Receipt verified.', acceptance: [{",
+    "      acceptance_id: 'AC-1', executed: true, status: 'passed', producer, evidence_ref, runner_host, actual_runtime, actual_model,",
+    "    }] };",
+    "  if (reply === 'extra-key') result.unexpected = true;",
+    "  if (reply === 'wrong-build') result.build_id = 'unrelated-build';",
+    "  if (reply === 'wrong-producer') result.acceptance[0].producer = 'qa_supplement';",
+    "  const delimiter = String.fromCharCode(96).repeat(3);",
+    "  const fence = delimiter + 'json\\r\\n' + JSON.stringify(result) + '\\r\\n' + delimiter;",
+    "  const resultText = reply === 'plain' ? 'The receipt appears correct.'",
+    "    : reply === 'multiple' ? fence + '\\n\\n' + fence",
+    "    : reply === 'mixed' ? fence + '\\n\\n' + delimiter + 'python\\npass\\n' + delimiter",
+    "    : 'Receipt evaluation complete.\\r\\n' + fence;",
+    "  console.log(JSON.stringify({type: 'result', is_error: false, result: resultText}));",
+    "}",
+  ].join('\n'));
+  const profile = { model: 'offline-fixture', agent_host: 'local', execution_target: 'local', environment_target: 'isolated' };
+  const noop = { command: process.execPath, args: ['--version'] };
+  const config = {
+    default_profile: 'qa', dispatcher_host: hostname(), allowed_trigger_users: [userInfo().username],
+    profiles: { dev: { ...profile, runtime: 'codex', tool_profile: 'write' }, qa: { ...profile, runtime: 'claude', tool_profile: 'read' } },
+    runtimes: { codex: { kind: 'codex', node_script_path: runtime }, claude: { kind: 'claude', node_script_path: runtime } },
+    agent_hosts: { local: { kind: 'local' } },
+    tool_profiles: { write: { allowed_tools: ['workspace-write'] }, read: { allowed_tools: [] } },
+    execution_targets: { local: { kind: 'local', commands: {
+      self: { binary_path: 'git', args: ['diff', '--check', 'HEAD^', 'HEAD'] },
+      receipt: { binary_path: 'git', args: ['grep', '-q', 'recorded', '--', 'receipt.txt'] },
+    } } },
+    environment_targets: { isolated: {
+      kind: 'isolated_test', expected_build_id: build, prepare: noop, reset_data: noop, teardown: noop,
+      verify_identity: { command: process.execPath, args: ['-e',
+        "const sha = require('node:child_process').execFileSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).trim();" +
+        "console.log(JSON.stringify({candidate_sha: sha, build_id: 'offline-build'}));",
+      ] },
+    } },
+  };
+  const configPath = join(root, 'config.json');
+  await writeFile(configPath, JSON.stringify(config));
+  const run = async (...args: string[]) => {
+    try {
+      const { stdout, stderr } = await exec(process.execPath, [cli, ...args, '--global', configPath, '--project', repo],
+        { cwd: root, env: { ...process.env, HOME: root } });
+      return { code: 0, stdout, stderr };
+    } catch (error) {
+      const failure = error as { code: number; stdout: string; stderr: string };
+      if (typeof failure.code !== 'number') throw error;
+      return failure;
+    }
+  };
+  const approve = async () => {
+    const result = await run('approve');
+    assert.equal(result.code, 0, result.stderr);
+  };
+  return {
+    root, repo, baseSha, recipe, recipePath, designPath, yamlPath, config, configPath, capture, run, approve,
+    store: new FileStateStore(repo), backend: new LocalTaskBackend(repo),
+  };
+}
+
+test('default design and delivery requests support fenced QA and explicit approval of the pinned local candidate', async t => {
+  const f = await fixture(t);
+  const design = await f.run('run', 'design');
+  assert.equal(design.code, 0, design.stderr);
+  assert.equal(JSON.parse(design.stdout).routes[0].plan_key, upstream);
+  assert.equal(await f.backend.get(upstream), undefined);
+  await f.approve();
+  await assert.rejects(f.backend.assertReady(downstream), /waiting on receipt\.record/);
+
+  const delivery = await f.run('run', 'delivery');
+  assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'AwaitingMerge');
+  assert.notEqual(state.candidateSha, f.baseSha);
+  assert.equal(state.passedQaSha, state.candidateSha);
+  assert.equal(await resolveCommit(f.repo, runRef(state.runId)), state.candidateSha);
+  assert.equal(await headSha(f.repo), f.baseSha);
+
+  const prompt = JSON.parse(await readFile(f.capture, 'utf8'));
+  assert.equal(prompt.stage, 'test');
+  assert.match(prompt.directives.instructions, /single raw JSON object/);
+  assert.match(prompt.directives.instructions, /unexecuted AC use skipped or not_run and a null evidence_ref/);
+  const shape = prompt.directives.required_result_shape;
+  assert.deepEqual(Object.keys(shape).sort(), [
+    'acceptance', 'actual_host', 'actual_model', 'actual_runtime', 'build_id', 'failure_kind',
+    'request_id', 'status', 'summary', 'tested_commit',
+  ]);
+  assert.deepEqual(Object.keys(shape.acceptance[0]).sort(),
+    ['acceptance_id', 'actual_model', 'actual_runtime', 'evidence_ref', 'executed', 'producer', 'runner_host', 'status']);
+  assert.equal(shape.request_id, state.requestId);
+  assert.equal(shape.tested_commit, state.candidateSha);
+  assert.equal(shape.build_id, build);
+  assert.match(shape.failure_kind, /failed: product_defect \| test_defect \| design_defect/);
+  const result = JSON.parse((await f.store.readArtifact(state.runId, 'result.json'))!);
+  validateContract('result', result);
+  const [proof] = prompt.directives.evidence;
+  assert.equal(result.acceptance[0].producer, proof.producer);
+  assert.equal(result.acceptance[0].evidence_ref, proof.evidence_ref);
+  assert.equal(result.status, 'passed');
+  assert.ok(!Object.hasOwn(result, 'failure_kind'));
+
+  const merged = await f.run('approve', '--merge', '--run', state.runId);
+  assert.equal(merged.code, 0, merged.stderr);
+  assert.equal(JSON.parse(merged.stdout).stage, 'Done');
+  assert.equal((await f.backend.assertReady(downstream)).task.plan_key, downstream);
+  assert.equal(await headSha(f.repo), f.baseSha);
+});
+
+for (const [mode, expected] of [
+  ['multiple', /exactly one JSON code fence/],
+  ['mixed', /exactly one JSON code fence/],
+  ['plain', /exactly one JSON code fence/],
+  ['extra-key', /additional properties/],
+  ['wrong-build', /identity drift/],
+  ['wrong-producer', /mismatched producer/],
+] as const) {
+  test('QA fails closed for ' + mode + ' output', async t => {
+    const f = await fixture(t, mode);
+    await f.approve();
+    const delivery = await f.run('run', 'delivery');
+    assert.equal(delivery.code, 1, delivery.stderr || delivery.stdout);
+    const state = JSON.parse(delivery.stdout) as DeliveryState;
+    assert.equal(state.stage, 'Paused');
+    assert.equal(state.paused_from_stage, 'Testing');
+    assert.match(state.reason!, expected);
+    assert.equal(await f.store.readArtifact(state.runId, 'result.json'), undefined);
+  });
+}
+
+test('merge approval sends an altered pinned candidate back to static gates', async t => {
+  const f = await fixture(t);
+  await f.approve();
+  const delivery = await f.run('run', 'delivery');
+  assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'AwaitingMerge');
+  const tree = (await git(f.repo, ['rev-parse', state.candidateSha + '^{tree}'])).trim();
+  const changed = (await git(f.repo, [...gitAuthor, 'commit-tree', tree, '-p', state.candidateSha, '-m', 'New candidate'])).trim();
+  await git(f.repo, ['update-ref', runRef(state.runId), changed]);
+  const approval = await f.run('approve', '--merge', '--run', state.runId);
+  assert.equal(approval.code, 1, approval.stderr || approval.stdout);
+  const stale = JSON.parse(approval.stdout) as DeliveryState;
+  assert.equal(stale.stage, 'StaticGating');
+  assert.equal(stale.qa, 'stale');
+  assert.equal(stale.candidateSha, changed);
+  assert.equal(stale.passedQaSha, undefined);
+  assert.equal(await headSha(f.repo), f.baseSha);
+  await assert.rejects(f.backend.assertReady(downstream), /waiting on receipt\.record/);
+});
+
+test('delivery enforces explicit local branch refs and requires a GitLab MR IID even with a local ref', async t => {
+  const f = await fixture(t);
+  await f.approve();
+  const explicit = join(f.root, 'explicit.json');
+  await writeFile(explicit, JSON.stringify({ ...f.recipe, mergeRef: 'refs/tags/latest' }));
+  const invalid = await f.run('run', 'delivery', '--request', 'explicit.json');
+  assert.equal(invalid.code, 1);
+  assert.match(invalid.stderr, /mergeRef must start with refs\/heads\//);
+  await writeFile(explicit, JSON.stringify({ ...f.recipe, mergeRef: 'refs/heads/main' }));
+  const delivery = await f.run('run', 'delivery', '--request', 'explicit.json');
+  assert.equal(delivery.code, 1, delivery.stderr || delivery.stdout);
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'StaticGating');
+  assert.equal(state.qa, 'stale');
+  assert.equal(state.candidateSha, f.baseSha);
+  await writeFile(f.configPath, JSON.stringify({ ...f.config, gitlab: {
+    api_base_url: 'http://127.0.0.1:1/api/v4', project_id: 1, token_env: 'WORKFLOW_UNUSED_GITLAB_AUTH',
+  } }));
+  const missingMr = await f.run('run', 'delivery', '--request', 'explicit.json');
+  assert.equal(missingMr.code, 1);
+  assert.match(missingMr.stderr, /GitLab MR IID is required/);
+});
+
+test('delivery and dispatch fall back to the project YAML recipe when delivery.json is absent', async t => {
+  const f = await fixture(t);
+  await f.approve();
+  await rm(f.recipePath);
+  const developer = { actual_runtime: 'codex', actual_model: 'offline-fixture', actual_host: hostname() };
+  await writeFile(f.yamlPath, YAML.stringify({ ...f.recipe, developer }));
+  const delivery = await f.run('run', 'delivery');
+  assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'AwaitingMerge');
+  const notes = join(f.root, 'notes.json');
+  const requestId = 'yaml-dispatch';
+  await writeFile(notes, JSON.stringify([{
+    note_id: 'offline-note', actor: userInfo().username, body: '/agent test profile=qa',
+    request: { project: f.repo, issue: upstream, request_id: requestId, candidate_sha: state.candidateSha,
+      spec_revision: f.baseSha, profile: 'qa' },
+  }]));
+  const dispatch = await f.run('dispatch', '--once', '--notes', notes);
+  assert.equal(dispatch.code, 0, dispatch.stderr || dispatch.stdout);
+  assert.deepEqual(JSON.parse(dispatch.stdout), [{ state: 'consumed', requestId, noteId: 'offline-note' }]);
+  assert.equal((await f.store.readState<DeliveryState>(requestId))?.stage, 'AwaitingMerge');
+});
+
+test('missing project request paths explain the file flags, while malformed preferred files fail closed', async t => {
+  const f = await fixture(t);
+  await rm(f.designPath);
+  await rm(f.recipePath);
+  const approval = await f.run('approve');
+  assert.equal(approval.code, 1);
+  assert.match(approval.stderr, /\.workflow\/design\.json.*--request FILE/);
+  const delivery = await f.run('run', 'delivery');
+  assert.equal(delivery.code, 1);
+  assert.match(delivery.stderr, /\.workflow\/delivery\.json.*\.workflow\/delivery-recipe\.yaml.*--request FILE/);
+  const dispatch = await f.run('dispatch', '--once');
+  assert.equal(dispatch.code, 1);
+  assert.match(dispatch.stderr, /\.workflow\/delivery\.json.*\.workflow\/delivery-recipe\.yaml.*--recipe FILE/);
+  await writeFile(f.recipePath, '{');
+  await writeFile(f.yamlPath, YAML.stringify(f.recipe));
+  const malformed = await f.run('run', 'delivery');
+  assert.equal(malformed.code, 1);
+  assert.match(malformed.stderr, /JSON/);
+});

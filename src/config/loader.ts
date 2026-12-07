@@ -93,8 +93,13 @@ function canonical(value: unknown): unknown {
   return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
 }
 
+export function defaultGlobalConfig(): { home: string; path: string } {
+  const home = resolve(process.env.HOME || homedir());
+  return { home, path: resolve(home, '.config/agent-workflow/config.yaml') };
+}
+
 async function readEffectiveConfig(options: ConfigOptions): Promise<RecordValue> {
-  const global = options.globalPath ?? resolve(homedir(), '.config/agent-workflow/config.yaml');
+  const global = options.globalPath ?? defaultGlobalConfig().path;
   const [globalConfig, agents, project, task] = await Promise.all([
     readMapping(global, options.globalPath === undefined),
     readMapping(resolve(options.projectRoot, '.workflow/agents.yaml'), true),

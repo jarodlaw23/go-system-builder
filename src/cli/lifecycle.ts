@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { loadConfig, readData } from '../config/loader.js';
 import { consumeTestRequest, dispatchOnce, type Consume, type TestNote, type TestRequest } from '../engine/dispatcher.js';
+import { mergeHeadGate } from '../engine/gates.js';
 import { assertDispatcherHost, requestLeaseCancellation, requestLeasePause, withLease } from '../engine/lease.js';
 import { type DeliveryInput, type DeliveryState, runDelivery, sessionSummary } from '../engine/runner-delivery.js';
 import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
@@ -11,7 +12,7 @@ import { FileStateStore } from '../engine/store.js';
 import { pinCandidate } from '../integrations/git.js';
 import { GitLabTaskBackend } from '../integrations/gitlab.js';
 import { recoverOwnedWorktree } from '../integrations/worktree.js';
-import { beginDelivery, deliveryRecipe, publishDelivery, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
+import { beginDelivery, deliveryRecipe, publishDelivery, readWorkflowInput, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
 export async function lifecycle(command: string, argv: string[]): Promise<number> {
   if (command === 'approve' && !argv.includes('--merge')) return runWorkflowCommand('design', [...argv, '--approve']);
@@ -25,9 +26,9 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
   const store = new FileStateStore(repo);
   const configured = () => loadConfig({ projectRoot: repo, globalPath: values.global, overridePath: values.override });
   if (command === 'dispatch' || command === 'test') {
-    if (!values.recipe || (command === 'dispatch' && !values.once) ||
-        (command === 'test' && !values.request)) throw new Error('Expected --recipe and --once (or --request for run test)');
-    const recipe = await readData(values.recipe) as DeliveryRecipe;
+    if (values.recipe === '' || (command === 'dispatch' && !values.once) ||
+        (command === 'test' && (!values.request || !values.recipe))) throw new Error('Expected --recipe and --once (or --request for run test)');
+    const recipe = await readWorkflowInput(repo, values.recipe, '--recipe', 'delivery') as DeliveryRecipe;
     if (!recipe.developer) throw new Error('TestRequest consumption requires the developer identity in its handoff recipe');
     const { config, config_hash } = await configured();
     if (command === 'dispatch') assertDispatcherHost(config.dispatcher_host);
@@ -155,8 +156,8 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         return state.exitCode;
       }
       const { actions } = await deliveryRecipe(repo, config, saved.recipe);
-      const live = await actions.mergeHead(state.candidateSha);
-      const stage = live === state.passedQaSha ? 'Done' : 'StaticGating';
+      const live = await actions.mergeHead(state.candidateSha, runId);
+      const stage = mergeHeadGate(live, state.passedQaSha).status === 'passed' ? 'Done' : 'StaticGating';
       const next = transition(state, stage, { action: stage === 'Done' ? 'merge' : 'stale', mrHeadSha: live });
       next.exitCode = stage === 'Done' ? 0 : 1;
       await lease.fenced(async () => {

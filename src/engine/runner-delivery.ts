@@ -43,7 +43,7 @@ export interface DeliveryActions {
   test(context: QaContext): Promise<unknown>;
   afterReport?(state: Readonly<DeliveryState>): Promise<void>;
   cancelRemote?(state: Readonly<DeliveryState>): Promise<void>;
-  mergeHead(candidateSha: string): Promise<string>;
+  mergeHead(candidateSha: string, runId: string): Promise<string>;
 }
 export interface DeliveryInput {
   repo: string; task: TaskSpec; approval: DesignApproval; baseSha: string; expectedBuildId: string;
@@ -502,7 +502,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         }
       });
       if (state.stage === 'AwaitingMerge') {
-        const liveHead = await actions.mergeHead(state.candidateSha);
+        const liveHead = await actions.mergeHead(state.candidateSha, runId);
         if (mergeHeadGate(liveHead, state.passedQaSha!).status === 'stale') {
           gateBase = base;
           kind = 'manual';

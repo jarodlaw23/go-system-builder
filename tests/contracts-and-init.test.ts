@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, mkdir, open, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { processEnvironment } from '../dist/adapters/process-tree.js';
 import { initProject } from '../dist/cli/init.js';
 import { isAllowedTrigger, loadConfig, loadTaskBackendConfig, readData } from '../dist/config/loader.js';
 import { validateAcceptance, validateContract, validateGitLabTarget, type ContractName } from '../dist/contracts/validator.js';
 import { buildPrompt } from '../dist/engine/prompt-builder.js';
+import { LocalExecutor } from '../dist/executors/local.js';
+import { git, headSha } from '../dist/integrations/git.js';
 
 const sha = 'a'.repeat(40);
 const task = { depth: 'feature', plan_key: 'receipt.register', risks: [], depends_on: [], write_paths: ['src/receipt.ts'] };
@@ -184,6 +188,146 @@ test('init and sync preserve existing business configuration while replacing onl
   const withRule = await readFile(join(root, '.gitignore'), 'utf8');
   await initProject(root, { mode: 'init' });
   assert.equal(await readFile(join(root, '.gitignore'), 'utf8'), withRule);
+});
+
+function configCli(home: string, args: string[], env: NodeJS.ProcessEnv = {}) {
+  const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
+  return spawnSync(process.execPath, [cli, ...args], {
+    encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home, ...env },
+  });
+}
+
+test('setup writes a validated private config and atomically replaces it only with force', async t => {
+  const home = await fixture(t);
+  const bin = join(home, 'bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'codex'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  await writeFile(join(bin, 'claude'), '#!/bin/sh\nexit 1\n', { mode: 0o600 });
+  const dir = join(home, 'global');
+  const path = join(dir, 'agent.yaml');
+  const secret = 'fixture-sk-plain-credential-should-not-be-written';
+  const env = { PATH: bin, OPENAI_API_KEY: secret, ANTHROPIC_AUTH_TOKEN: secret };
+  const args = ['setup', '--path', path];
+  const create = configCli(home, args, env);
+  assert.equal(create.status, 0, create.stderr);
+  assert(create.stdout.includes(path));
+  assert(create.stdout.includes('agent-workflow init <dir> --minimal'));
+  assert.equal((await stat(dir)).mode & 0o777, 0o700);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  const generated = await readFile(path, 'utf8');
+  assert(!generated.includes(secret));
+  assert.doesNotMatch(generated, /token|api_key/i);
+  assert.match(generated, /verified choices/);
+  const data = await readData(path) as Record<string, unknown>;
+  validateContract('agent-config', data);
+  assert.equal(data.dispatcher_host, hostname());
+  assert.deepEqual(data.allowed_trigger_users, [userInfo().username]);
+  assert.deepEqual(data.runtimes, { mock: { kind: 'mock' }, codex: { kind: 'codex', binary_path: 'codex' } });
+  assert.deepEqual(data.agent_hosts, { developer: { kind: 'local' } });
+  assert.deepEqual(data.tool_profiles, {
+    'dev-write': { allowed_tools: ['workspace-write'] }, 'qa-readonly': { allowed_tools: [] }, 'no-tools': { allowed_tools: [] },
+  });
+  const original = 'original configuration bytes\n';
+  await writeFile(path, original);
+  const decline = configCli(home, args, env);
+  assert.equal(decline.status, 1);
+  assert.match(decline.stderr, /already exists.*--force/);
+  assert.equal(await readFile(path, 'utf8'), original);
+  const existing = await open(path, 'r');
+  try {
+    const replace = configCli(home, [...args, '--force'], env);
+    assert.equal(replace.status, 0, replace.stderr);
+    assert.equal(await existing.readFile('utf8'), original);
+    assert.equal(await readFile(path, 'utf8'), generated);
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+  } finally {
+    await existing.close();
+  }
+});
+
+test('setup rejects symlink targets and managed parent links even with force', async t => {
+  const home = await fixture(t);
+  const outside = join(home, 'outside');
+  await mkdir(outside);
+  const file = join(outside, 'target.yaml');
+  await writeFile(file, 'original');
+  const symlinkFile = join(home, 'entry.yaml');
+  await symlink(file, symlinkFile);
+  const target = configCli(home, ['setup', '--force', '--path', symlinkFile]);
+  assert.equal(target.status, 1);
+  assert.match(target.stderr, /Expected an ordinary file/);
+  assert.equal(await readFile(file, 'utf8'), 'original');
+  await symlink(outside, join(home, '.config'));
+  const parent = configCli(home, ['setup', '--force']);
+  assert.equal(parent.status, 1);
+  assert.match(parent.stderr, /Unsafe managed directory/);
+  await assert.rejects(stat(join(outside, 'agent-workflow')), { code: 'ENOENT' });
+});
+
+for (const stack of [
+  { manifest: 'go.mod', source: 'module example.invalid/fixture\n', binary_path: 'go', args: ['test', './...'] },
+  { manifest: 'package.json', source: '{}\n', binary_path: 'npm', args: ['test'] },
+]) {
+  test(`minimal init detects ${stack.manifest} and loads the project with global setup`, async t => {
+    const home = await fixture(t);
+    const projectRoot = join(home, 'project');
+    await mkdir(projectRoot);
+    await writeFile(join(projectRoot, stack.manifest), stack.source);
+    const setup = configCli(home, ['setup']);
+    assert.equal(setup.status, 0, setup.stderr);
+    const globalPath = join(home, '.config/agent-workflow/config.yaml');
+    assert(setup.stdout.includes(globalPath));
+    const init = configCli(home, ['init', projectRoot, '--minimal']);
+    assert.equal(init.status, 0, init.stderr);
+    await assert.rejects(stat(join(projectRoot, '.workflow/agents.yaml')), { code: 'ENOENT' });
+    const projectPath = join(projectRoot, '.workflow/project.yaml');
+    const project = await readFile(projectPath, 'utf8');
+    assert(project.trimEnd().split('\n').length <= 15);
+    assert.match(project, /^# gitlab:$/m);
+    assert.deepEqual(Object.keys(await readData(projectPath) as object).sort(), ['environment_targets', 'execution_targets']);
+    const { config: loaded } = await loadConfig({ projectRoot, globalPath });
+    const { binary_path, args } = stack;
+    assert.deepEqual(loaded.execution_targets['project-local'], { kind: 'local', commands: { test: { binary_path, args } } });
+    const local = loaded.environment_targets['isolated-project'];
+    assert.equal(local.kind, 'isolated_test');
+    await git(projectRoot, ['init', '--quiet']);
+    await git(projectRoot, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+      '-c', 'commit.gpgsign=false', 'commit', '--quiet', '--allow-empty', '-m', 'Fixture']);
+    const candidateSha = await headSha(projectRoot);
+    const identity = await new LocalExecutor({ kind: 'local', commands: {
+      verify: { binary_path: local.verify_identity.command, args: local.verify_identity.args },
+    } }).execute({ projectRoot, commandId: 'verify', candidateSha, clientRequestId: 'verify', timeoutMs: 5000 });
+    assert.equal(identity.exitCode, 0, identity.stderr);
+    assert.deepEqual(JSON.parse(identity.stdout), { candidate_sha: candidateSha, build_id: local.expected_build_id });
+    for (const path of ['AGENTS.md', 'CLAUDE.md', '.agents/skills/project-design/SKILL.md', ...opsPaths,
+      '.agents/references/security-review.md', 'templates/implementation-plan.md']) {
+      assert.equal(await readFile(join(projectRoot, path), 'utf8'), await readFile(path, 'utf8'));
+    }
+    assert.match(await readFile(join(projectRoot, '.gitignore'), 'utf8'), /^\/\.agent-runtime\/$/m);
+  });
+}
+
+test('minimal init preserves existing agents and project instructions', async t => {
+  const root = await fixture(t);
+  await mkdir(join(root, '.workflow'));
+  const entries = { 'CLAUDE.md': 'existing Claude rules', '.workflow/agents.yaml': 'existing config' };
+  for (const [path, body] of Object.entries(entries)) await writeFile(join(root, path), body);
+  const args = ['init', root, '--minimal'];
+  const preview = configCli(root, [...args, '--dry-run']);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /^preserve \.workflow\/agents\.yaml$/m);
+  await assert.rejects(stat(join(root, '.workflow/project.yaml')), { code: 'ENOENT' });
+  const init = configCli(root, args);
+  assert.equal(init.status, 0, init.stderr);
+  for (const [path, body] of Object.entries(entries)) assert.equal(await readFile(join(root, path), 'utf8'), body);
+  const project = await readData(join(root, '.workflow/project.yaml')) as { execution_targets: {
+    'project-local': ConstructorParameters<typeof LocalExecutor>[0];
+  } };
+  const check = await new LocalExecutor(project.execution_targets['project-local']).execute({
+    projectRoot: root, commandId: 'test', candidateSha: sha, clientRequestId: 'placeholder', timeoutMs: 5000,
+  });
+  assert.equal(check.exitCode, 1);
+  assert.match(check.stderr, /Configure the project test command/);
 });
 
 test('six dimensions can be overridden by project and task, with a stable effective hash and whitelist', async t => {

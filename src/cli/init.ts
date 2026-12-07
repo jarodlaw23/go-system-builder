@@ -1,7 +1,12 @@
 import { constants, type Stats } from 'node:fs';
-import { lstat, link, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { access, lstat, link, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { hostname, userInfo } from 'node:os';
+import { basename, delimiter, dirname, join, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import YAML from 'yaml';
+import { defaultGlobalConfig, type AgentConfig } from '../config/loader.js';
+import { validateContract } from '../contracts/validator.js';
+import type { EnvironmentTarget } from '../types/index.js';
 
 const frameworkRoot = fileURLToPath(new URL('../../', import.meta.url));
 const runtimeRule = '/.agent-runtime/';
@@ -15,6 +20,7 @@ const businessTemplates = {
 export interface InitOptions {
   mode: 'init' | 'sync';
   dryRun?: boolean;
+  minimal?: boolean;
 }
 
 export interface InitAction {
@@ -53,14 +59,14 @@ async function resolveRoot(path: string, isTarget = true): Promise<string> {
   return join(await resolveRoot(dirname(path), false), basename(path));
 }
 
-async function targetParent(root: string, relative: string, create: boolean): Promise<string> {
+async function targetParent(root: string, relative: string, create: boolean, mode?: number): Promise<string> {
   let path = root;
   for (const component of relative.split('/').slice(0, -1)) {
     path = join(path, component);
     let info = await inspect(path);
     if (!info && create) {
       try {
-        await mkdir(path);
+        await mkdir(path, { mode });
       } catch (error) {
         if (errorCode(error) !== 'EEXIST') throw error;
       }
@@ -118,7 +124,44 @@ function ignoreAddition(content: Buffer): Buffer | undefined {
   return Buffer.from(`${content.length && !text.endsWith('\n') ? eol : ''}${runtimeRule}${eol}`);
 }
 
-async function operations(root: string, mode: InitOptions['mode']): Promise<Operation[]> {
+function localEnvironment(buildId: string): EnvironmentTarget {
+  const version = () => ({ command: 'node', args: ['--version'] });
+  const script = [
+    'const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));',
+    'Object.assign(env, { GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0",',
+    '  GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" });',
+    'const candidate_sha = require("node:child_process").execFileSync("git",',
+    '  ["rev-parse", "--verify", "HEAD^{commit}"], { encoding: "utf8", env }).trim();',
+    'console.log(JSON.stringify({ candidate_sha, build_id: process.argv[1] }));',
+  ].join('\n');
+  return { kind: 'isolated_test', expected_build_id: buildId,
+    prepare: version(), reset_data: version(), teardown: version(),
+    verify_identity: { command: 'node', args: ['--input-type=commonjs', '-e', script, buildId] },
+  };
+}
+
+async function minimalProject(root: string): Promise<Buffer> {
+  const test = (await inspect(join(root, 'go.mod')))?.isFile() ? { binary_path: 'go', args: ['test', './...'] }
+    : (await inspect(join(root, 'package.json')))?.isFile() ? { binary_path: 'npm', args: ['test'] }
+    : { binary_path: 'node', args: ['-e', 'console.error("Configure the project test command"); process.exitCode = 1'] };
+  const { kind, expected_build_id, prepare, verify_identity, reset_data, teardown } = localEnvironment('local-project');
+  return Buffer.from(`execution_targets:
+  project-local:
+    kind: local
+    commands:
+      test: ${JSON.stringify(test)}
+environment_targets:
+  isolated-project: { kind: ${kind}, expected_build_id: ${expected_build_id},
+    prepare: ${JSON.stringify(prepare)}, verify_identity: ${JSON.stringify(verify_identity)},
+    reset_data: ${JSON.stringify(reset_data)}, teardown: ${JSON.stringify(teardown)} }
+# gitlab:
+#   api_base_url: https://gitlab.example.invalid/api/v4
+#   project_id: example/project
+#   token_env: WORKFLOW_GITLAB_TOKEN
+`);
+}
+
+async function operations(root: string, { mode, minimal }: InitOptions): Promise<Operation[]> {
   const result: Operation[] = [];
   for (const path of await syncPaths()) {
     await targetParent(root, path, false);
@@ -132,8 +175,9 @@ async function operations(root: string, mode: InitOptions['mode']): Promise<Oper
     await targetParent(root, path, false);
     if (await inspect(join(root, path))) {
       result.push({ path, action: 'preserve' });
-    } else {
-      result.push({ path, action: 'create', content: await sourceFile(template) });
+    } else if (!minimal || path !== '.workflow/agents.yaml') {
+      const content = minimal && path === '.workflow/project.yaml' ? await minimalProject(root) : await sourceFile(template);
+      result.push({ path, action: 'create', content });
     }
   }
   const ignore = await readRegular(join(root, '.gitignore'));
@@ -188,11 +232,86 @@ async function install(root: string, operation: Operation): Promise<void> {
 
 export async function initProject(projectDir: string, options: InitOptions): Promise<InitAction[]> {
   const root = await resolveRoot(resolve(projectDir));
-  const changes = await operations(root, options.mode);
+  const changes = await operations(root, options);
   if (!options.dryRun) {
     await mkdir(root, { recursive: true });
     if (!(await inspect(root))?.isDirectory()) throw new Error(`Unsafe project directory: ${root}`);
     for (const operation of changes) await install(root, operation);
   }
   return changes.map(({ path, action }) => ({ path, action }));
+}
+
+async function setupConfig(): Promise<AgentConfig> {
+  const runtimes: AgentConfig['runtimes'] = { mock: { kind: 'mock' } };
+  const directories = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  for (const kind of ['codex', 'claude', 'agy', 'zcode'] as const) {
+    const executable = process.platform === 'win32' ? `${kind}.exe` : kind;
+    for (const directory of directories) {
+      const candidate = join(directory, executable);
+      const info = await stat(candidate).catch(() => undefined);
+      if (info?.isFile() && await access(candidate, constants.X_OK).then(() => true, () => false)) {
+        runtimes[kind] = { kind, binary_path: executable };
+        break;
+      }
+    }
+  }
+  return {
+    default_profile: 'demo', dispatcher_host: hostname(), allowed_trigger_users: [userInfo().username], runtimes,
+    profiles: { demo: { model: 'receipt-fixture', runtime: 'mock', agent_host: 'developer', tool_profile: 'no-tools',
+      execution_target: 'deterministic-mock', environment_target: 'isolated-demo' } },
+    agent_hosts: { developer: { kind: 'local' } },
+    tool_profiles: { 'dev-write': { allowed_tools: ['workspace-write'] }, 'qa-readonly': { allowed_tools: [] },
+      'no-tools': { allowed_tools: [] } },
+    execution_targets: { 'deterministic-mock': { kind: 'mock' } },
+    environment_targets: { 'isolated-demo': localEnvironment('synthetic-demo') },
+  };
+}
+
+export async function setupGlobal(pathOption?: string, force = false): Promise<string> {
+  const defaults = defaultGlobalConfig();
+  const path = pathOption === undefined ? defaults.path : resolve(pathOption);
+  // Trust the selected home and platform temp roots; check each managed component beneath them.
+  let base = parse(path).root;
+  const aliases = process.platform === 'darwin' ? ['/tmp', '/var'] : [];
+  for (const candidate of [defaults.home, ...aliases]) {
+    if (path.startsWith(candidate + sep) && await inspect(candidate)) { base = candidate; break; }
+  }
+  const root = await realpath(base);
+  const managed = relative(base, path).split(sep).join('/');
+  const parent = await targetParent(root, managed, false);
+  const target = join(parent, basename(path));
+  const exists = await inspect(target);
+  const alreadyExists = () => new Error(`Config already exists: ${path}. Use --force to replace it.`);
+  if (exists && !force) throw alreadyExists();
+  if (exists && !exists.isFile()) throw new Error(`Expected an ordinary file: ${path}`);
+  const config = await setupConfig();
+  validateContract('agent-config', config);
+  await targetParent(root, managed, true, 0o700);
+  const scratch = await mkdtemp(join(parent, '.agent-workflow-setup-'));
+  try {
+    const staging = join(scratch, 'config.yaml');
+    const file = await open(staging, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0), 0o600);
+    try {
+      await file.chmod(0o600);
+      await file.writeFile('# For a native runtime, copy profiles.demo and set runtime and model to your verified choices.\n'
+        + YAML.stringify(config));
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    if (force) {
+      const current = await inspect(target);
+      if (current && !current.isFile()) throw new Error(`Expected an ordinary file: ${path}`);
+      await rename(staging, target);
+    } else {
+      // Publish without a race between checking for an existing file and creating it.
+      await link(staging, target);
+    }
+  } catch (error) {
+    if (errorCode(error) === 'EEXIST') throw alreadyExists();
+    throw error;
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+  return path;
 }

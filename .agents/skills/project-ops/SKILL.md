@@ -7,6 +7,8 @@ description: 显式调用以用自然语言查询已登记的工作流运行，�
 
 以当前项目目录为起点。先用 `agent-workflow runs --limit 10` 核对项目运行，按 `agent-workflow status --run ID` 确认阶段和候选提交。人工提交后用 `git rev-parse HEAD` 只读核对候选 SHA。目标不明确时向用户澄清，严禁猜测 `runId` 或 SHA。操作另一项目时附 `--project DIR`。
 
+当用户要求“初始化当前项目工作流”时，可执行 `agent-workflow init . --minimal`，再用 `agent-workflow doctor --project .` 检查配置。
+
 以下操作使用官方 `agent-workflow` CLI。执行任何审批、暂停、纠偏、续跑、提测、取消或合前核对前，必须先用一句话向用户确认具体动作与目标 `runId` 或 SHA，并等待明确答复。审批拆单时还须确认设计 SHA 与请求文件。
 
 | 用户意图 | 命令 |

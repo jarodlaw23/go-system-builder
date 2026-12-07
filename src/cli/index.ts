@@ -16,23 +16,25 @@ import { MockExecutionAdapter } from '../executors/mock.js';
 import { GitLabCIExecutor } from '../executors/gitlab-ci.js';
 import { SSHExecutor } from '../executors/ssh.js';
 import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js';
-import { initProject } from './init.js';
+import { initProject, setupGlobal } from './init.js';
 import { remoteCheck, runWorkflowCommand } from './workflows.js';
 import { lifecycle } from './lifecycle.js';
 import { ops } from './ops.js';
 
 const usage = `agent-workflow doctor [--project DIR] [--global FILE] [--override FILE]
 agent-workflow validate CONTRACT FILE
-agent-workflow init|sync DIR [--dry-run]
-agent-workflow approve --request FILE | --merge --run ID
+agent-workflow setup [--force] [--path FILE]
+agent-workflow init DIR [--dry-run] [--minimal]
+agent-workflow sync DIR [--dry-run]
+agent-workflow approve [--request FILE] | --merge --run ID
 agent-workflow submit --run ID --commit SHA
-agent-workflow dispatch --once --recipe FILE [--notes FILE] [--project DIR]
+agent-workflow dispatch --once [--recipe FILE] [--notes FILE] [--project DIR]
 agent-workflow run test --request FILE --recipe FILE
 agent-workflow status|resume|pause|cancel --run ID
 agent-workflow runs [--project DIR] [--limit N] [--json]
 agent-workflow logs --run ID [-f|--follow] [--raw]
 agent-workflow steer --run ID (--message TEXT | --file PATH)
-agent-workflow run design|delivery --request FILE [--project DIR]
+agent-workflow run design|delivery [--request FILE] [--project DIR]
 agent-workflow run --task FILE [--project DIR] [--global FILE] [--override FILE] [--profile NAME]
                    [--commit SHA] [--request-id ID] [--timeout-ms N] [--fixture FILE | --check ID]`;
 
@@ -220,12 +222,21 @@ async function main([command, ...argv]: string[]): Promise<number> {
     console.log(`Valid ${argv[0]}`);
     return 0;
   }
+  if (command === 'setup') {
+    const { values } = parseArgs({ args: argv, options: { force: { type: 'boolean' }, path: { type: 'string' } } });
+    console.log(`Created ${await setupGlobal(values.path, values.force)}\nNext: agent-workflow init <dir> --minimal`);
+    return 0;
+  }
   if (command === 'init' || command === 'sync') {
     const { positionals, values } = parseArgs({
-      args: argv, allowPositionals: true, options: { 'dry-run': { type: 'boolean' } },
+      args: argv, allowPositionals: true, options: {
+        'dry-run': { type: 'boolean' }, ...(command === 'init' ? { minimal: { type: 'boolean' } as const } : {}),
+      },
     });
     if (positionals.length !== 1) throw new Error(`${command} requires one directory`);
-    const actions = await initProject(positionals[0]!, { mode: command, dryRun: values['dry-run'] });
+    const actions = await initProject(positionals[0]!, {
+      mode: command, dryRun: values['dry-run'] === true, minimal: values.minimal === true,
+    });
     for (const action of actions) console.log(`${action.action} ${action.path}`);
     return 0;
   }

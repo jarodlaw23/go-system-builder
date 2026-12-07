@@ -36,7 +36,19 @@ node dist/cli/index.js sync /path/to/project
 node dist/cli/index.js validate task /path/to/task.json
 ```
 
-可用 `npm install -g .` 将已构建的 CLI 装为 `agent-workflow`。业务仓保存各自的 `.workflow/agents.yaml` 和 `.workflow/project.yaml`。配置优先级为全局、项目、受信任的任务覆盖文件，后者覆盖前者。全局路径默认为 `~/.config/agent-workflow/config.yaml`，可用 `--global` 明确指定。映射按键合并，数组整体替换，最终配置通过 Schema 和 Profile 引用检查后生成稳定的 `config_hash`。任务配置文件由操作员指定，里面的启动器和路径应与项目配置同样可信。
+可用 `npm install -g .` 将已构建的 CLI 装为 `agent-workflow`。首次在本机接入时，先生成一份全局配置，再初始化业务仓。
+
+```sh
+agent-workflow setup
+agent-workflow init /path/to/project --minimal
+agent-workflow doctor --project /path/to/project
+```
+
+`setup` 探测本机原生 CLI，将主机、用户和基础执行配置写到 `~/.config/agent-workflow/config.yaml`，文件权限为 `0600`。按配置中的注释填写自己的模型名，凭据由客户端登录或受控环境提供。可用 `setup --path FILE` 生成到其他位置，再给工作流命令传 `--global FILE`。覆盖已有文件需显式传 `setup --force`。
+
+`init --minimal` 同步项目 Skill、参考和模板，并在缺少 `.workflow/project.yaml` 时按 Go 或 Node 项目生成精简配置。项目共用全局 Agent 配置，已有 `.workflow/agents.yaml` 会保留。完整模板仍可用 `init /path/to/project` 生成，预览可加 `--dry-run`。
+
+配置优先级为全局、项目、受信任的任务覆盖文件，后者覆盖前者。映射按键合并，数组整体替换，最终配置通过 Schema 和 Profile 引用检查后生成稳定的 `config_hash`。任务配置文件由操作员指定，里面的启动器和路径应与项目配置同样可信。
 
 [模型与宿主样例](config/agents.example.yaml)及[执行与环境样例](config/project.example.yaml)展示了六个维度。切换 Profile 或模型时修改 YAML；模型 ID 和自定义启动路径由项目提供。ZCode 和 Generic CLI 可用 `binary_path` 或 `node_script_path`。参数槽以独立参数传入，如 `{{model}}`、`{{prompt}}`、`{{output_path}}`、`{{cwd}}`、`{{allowed_tools}}`。内置 Codex 采用空工具名单和只读沙箱，Claude 将工具名单传给客户端。Antigravity 的默认参数使用计划模式和沙箱，非空工具名单需要配置客户端支持的对应参数。自定义入口应先核实客户端是否能执行所选工具限制。
 
@@ -53,9 +65,11 @@ RUN_REAL_CLI_TESTS=1 REAL_CODEX_MODEL="$CODEX_MODEL_ID" REAL_CLAUDE_MODEL="$CLAU
 
 `agent-workflow run design --request design.json --project DIR` 先给出任务路由与适用参考。设计请求包含 `tasks` 和可选的 `approval: {specRevision, designRef}`。人工核对已提交的文档后以同一请求加 `--approve` 发布本地任务。重复批准同一 `plan_key` 更新原任务。
 
-`agent-workflow run delivery --request delivery.json --project DIR` 消费已批准任务。请求使用 `planKey`、`baseSha`、`mergeRef`（本地候选分支引用）、`developProfile`、`testProfile`、`selfCheckCommand` 和 `supplementCommands`。可选 `fixProfile`，也可传已提交的 `candidateSha` 和 `developer` 直接进入静态门禁。交付使用隔离工作区、配置选定的 Execution Target 和 `isolated_test` Environment Target。环境的 `verify_identity` 必须输出 `{candidate_sha, build_id}`。开发与修复使用明确配置的写入权限，独立 QA 可请求同一候选 SHA 的白名单补测。
+`agent-workflow run delivery --request delivery.json --project DIR` 消费已批准任务。请求使用 `planKey`、`baseSha`、`developProfile`、`testProfile`、`selfCheckCommand` 和 `supplementCommands`。可选 `fixProfile`，也可传已提交的 `candidateSha` 和 `developer` 直接进入静态门禁。交付使用隔离工作区、配置选定的 Execution Target 和 `isolated_test` Environment Target。环境的 `verify_identity` 必须输出 `{candidate_sha, build_id}`。开发与修复使用明确配置的写入权限，独立 QA 可请求同一候选 SHA 的白名单补测。
 
-在 `.agent-runtime/runs/<run-id>/run-summary.md` 查看结果。本地模式的合前门禁核对 `mergeRef` 的实时 SHA。测试和验收报告仅适用于其绑定的候选提交。
+在 `.agent-runtime/runs/<run-id>/run-summary.md` 查看结果。本地模式可省略 `mergeRef`，交付和 `approve --merge` 都核对 `refs/agent-workflow/runs/<runId>`，自动开发完成后在 `AwaitingMerge` 等待人工审核。若显式填写 `mergeRef`，请使用 `refs/heads/` 下的分支引用。引用指向变化会使原 QA 结果失效并回到静态门禁。GitLab 模式必填 `mrIid`。
+
+`run design` 和设计审批 `approve` 省略 `--request` 时读取项目的 `.workflow/design.json`。`run delivery` 省略 `--request` 或 `dispatch --once` 省略 `--recipe` 时，先尝试 `.workflow/delivery.json`，缺失时再尝试 `.workflow/delivery-recipe.yaml`。显式参数可直接选用其他文件。
 
 ### 调度与恢复
 
@@ -112,6 +126,7 @@ agent-workflow approve --merge --project /path/to/project --run RUN_ID
 
 - [现行执行计划](docs/plans/active-v0-execution-plan.md)列出各阶段规格与硬验收。[架构蓝图](docs/architecture/framework-blueprint.md)包含数据流与时序图，[核心决策](docs/decisions/ADR-001-core-decisions.md)记录定稿取舍。
 - [能力矩阵](docs/capability-matrix.md)区分本机只读实测与待验证的能力。V0.1 可使用 `agent-workflow init/sync`。V0.2 提供本地设计审批和单机交付。V0.3 支持单次调度、恢复和取消。`fw-v0.4-offline` 交付 GitLab、CI 与定时调度模板的离线实现，`fw-v0.4a` 和 `fw-v0.4b` 对应后续现场验收。
+- `fw-v0.4-ux` 增加全局配置、极简接入、默认请求路径和本地运行引用核对。独立 QA 提示词包含结果结构，输出解析兼容单个 Markdown 代码围栏中的 JSON，仍按既有门禁验收。
 - [原始终审](docs/plans/2026-12-06-final-execution-plan-v3.md)与[历史草案](docs/plans/archive/)供追溯。旧框架在 `upstream-v0.3.2-workflow` 的 `0bea691fade6bd7dfccbb543dd26dfb14f57d854` 历史提交中备查。
 
 宿主文档见 [Codex Skills](https://developers.openai.com/codex/skills) 和 [Claude Code Skills](https://code.claude.com/docs/en/skills)。
