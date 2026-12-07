@@ -29,6 +29,7 @@ async function setup(t: TestContext) {
   t.after(() => rm(projectRoot, { recursive: true, force: true }));
   const state = {
     triggered: 0, status: 'running', exitCode: 0, responseSha: sha, discoveryError: false, hidden: false,
+    buildId: undefined as string | undefined, commandId: 'verify',
     cancellations: [] as string[], variables: [] as { key: string; value: string }[], read: [] as string[],
   };
   const errors: unknown[] = [];
@@ -76,7 +77,7 @@ async function setup(t: TestContext) {
         state.read.push(artifact);
         if (artifact === 'workflow/receipt.json') return json(res, {
           candidate_sha: state.responseSha, client_request_id: state.variables[1]?.value,
-          verify_command_id: 'verify', exit_code: state.exitCode,
+          verify_command_id: state.commandId, build_id: state.buildId, exit_code: state.exitCode,
         });
         if (artifact === 'workflow/failure.txt') return res.end('Failure details ' + secret);
         if (artifact === 'workflow/junit.xml') return res.end('<testsuite tests="1"/>');
@@ -148,6 +149,16 @@ test('GitLab CI triggers a controlled pipeline, checks exact job receipt, and ca
   assert.equal(direct.exitCode, 0);
   assert.equal(direct.jobId, '57');
   assert.equal(state.triggered, 1);
+});
+
+test('GitLab CI returns the optional Build ID only for the matching command receipt', async t => {
+  const { executor, request, state } = await setup(t);
+  await executor.start(request);
+  state.status = 'success';
+  state.buildId = 'fixture-build';
+  assert.equal((await executor.execute(request)).buildId, 'fixture-build');
+  state.commandId = 'other-command';
+  assert.equal((await executor.query(request, '41')).state, 'unknown');
 });
 
 test('GitLab CI reuses the pipeline after a process exits between POST and recording its ID', async t => {

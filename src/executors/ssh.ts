@@ -2,7 +2,7 @@ import { realpath } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { runProcess } from '../adapters/process-tree.js';
 import {
-  executionIdentity,
+  executionIdentity, remoteBuildId, safeExecutionId,
   type ExecutionAdapter,
   type ExecutionRequest,
   type ExecutionResult,
@@ -13,8 +13,19 @@ import {
 
 const safePath = /^(?:\/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$/;
 
-function validJobId(value: unknown): value is string {
-  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.exec(value)?.[0] === value;
+function checkedIdentity(request: ExecutionRequest, jobId?: string) {
+  if (request.commandId !== undefined && !safeExecutionId(request.commandId)) throw new Error('Unsafe SSH verification command ID');
+  if (jobId !== undefined && !safeExecutionId(jobId)) throw new Error('Unsafe remote job ID');
+  return executionIdentity(request);
+}
+
+function readReceipt(stdout: string, request: ExecutionRequest, requireCommand = false): Record<string, unknown> {
+  const receipt = JSON.parse(stdout) as Record<string, unknown> | null;
+  if (!receipt || receipt.candidate_sha !== request.candidateSha || receipt.client_request_id !== request.clientRequestId ||
+      ((requireCommand || receipt.verify_command_id !== undefined) && receipt.verify_command_id !== request.commandId)) {
+    throw new Error('SSH receipt does not match the requested SHA, request and command');
+  }
+  return receipt;
 }
 
 function validDestination(destination: string): boolean {
@@ -56,6 +67,7 @@ export class SSHExecutor implements ExecutionAdapter {
     if (this.target.port !== undefined) args.push('-p', String(this.target.port));
     // SSH joins remote argv internally. Only fixed safe path/SHA/ID tokens cross that boundary.
     args.push('--', this.target.destination, path, identity.candidateSha, identity.clientRequestId);
+    if (request.commandId !== undefined) args.push(request.commandId);
     if (jobId !== undefined) args.push(jobId);
     return this.runner({
       binary: this.target.binary_path, args, cwd: await realpath(request.projectRoot),
@@ -64,24 +76,28 @@ export class SSHExecutor implements ExecutionAdapter {
   }
 
   async execute(request: ExecutionRequest): Promise<ExecutionResult> {
-    const identity = executionIdentity(request);
+    const identity = checkedIdentity(request);
     try {
       const result = await this.invoke(this.target.verify_path, request, identity);
       const uncertain = result.exitCode === null || result.exitCode === 255 || result.timedOut || result.aborted;
-      return { ...result, ...identity, ...(uncertain && { transportUncertain: true as const }) };
+      if (uncertain) return { ...result, ...identity, transportUncertain: true };
+      if (request.commandId === undefined) return { ...result, ...identity };
+      if (result.stdoutTruncated) throw new Error('Incomplete SSH verification receipt');
+      const receipt = readReceipt(result.stdout, request, true);
+      if (receipt.exit_code !== result.exitCode) throw new Error('SSH verification exit code mismatch');
+      return { ...result, ...identity, ...remoteBuildId(receipt.build_id) };
     } catch {
       return {
         ...identity,
         exitCode: null, signal: null, timedOut: false, aborted: request.signal?.aborted ?? false,
-        stdout: '', stderr: 'SSH process could not be reached or started',
+        stdout: '', stderr: 'SSH process or verification receipt could not be confirmed',
         truncated: false, stdoutTruncated: false, transportUncertain: true,
       };
     }
   }
 
   async cancel(request: ExecutionRequest, jobId?: string): Promise<boolean> {
-    const identity = executionIdentity(request);
-    if (jobId !== undefined && !validJobId(jobId)) throw new Error('Unsafe remote job ID');
+    const identity = checkedIdentity(request, jobId);
     if (!this.target.cancel_path) return false;
     try {
       const result = await this.invoke(this.target.cancel_path, request, identity, jobId);
@@ -91,22 +107,18 @@ export class SSHExecutor implements ExecutionAdapter {
     }
   }
 
-  async query(request: ExecutionRequest): Promise<RemoteStatus> {
-    const identity = executionIdentity(request);
+  async query(request: ExecutionRequest, knownJobId?: string): Promise<RemoteStatus> {
+    const identity = checkedIdentity(request, knownJobId);
     const unknown = (reason: string): RemoteStatus => ({ ...identity, state: 'unknown', reason });
     try {
-      const result = await this.invoke(this.target.status_path, request, identity);
+      const result = await this.invoke(this.target.status_path, request, identity, knownJobId);
       if (result.exitCode !== 0 || result.timedOut || result.aborted || result.stdoutTruncated) {
         return unknown('SSH status command did not return a complete successful response');
       }
-      const receipt = JSON.parse(result.stdout) as Record<string, unknown> | null;
-      if (!receipt || receipt.candidate_sha !== identity.candidateSha || receipt.client_request_id !== identity.clientRequestId) {
-        return unknown('SSH status response does not match the requested SHA and request ID');
-      }
-
+      const receipt = readReceipt(result.stdout, request);
       const jobId = receipt.job_id;
       const exitCode = receipt.exit_code;
-      if (jobId !== undefined && !validJobId(jobId)) {
+      if (jobId !== undefined && (!safeExecutionId(jobId) || (knownJobId !== undefined && jobId !== knownJobId))) {
         return unknown('SSH status response has an invalid job ID');
       }
       if (receipt.state === 'not_found' && jobId === undefined && exitCode === undefined) {
@@ -117,11 +129,11 @@ export class SSHExecutor implements ExecutionAdapter {
       }
       if (receipt.state === 'completed' && typeof exitCode === 'number' &&
           Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255) {
-        return { ...identity, state: 'completed', exitCode, jobId };
+        return { ...identity, state: 'completed', exitCode, jobId, ...remoteBuildId(receipt.build_id) };
       }
       return unknown('SSH status response has an unsupported state or malformed result');
     } catch {
-      return unknown('SSH status connection or JSON parsing failed');
+      return unknown('SSH status connection or candidate receipt could not be verified');
     }
   }
 }

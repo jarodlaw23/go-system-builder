@@ -4,12 +4,11 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { validateGitLabTarget } from '../contracts/validator.js';
 import { GitLabClient, GitLabHttpError, gitlabId } from '../integrations/gitlab.js';
-import { executionIdentity, type ExecutionAdapter, type ExecutionRequest, type ExecutionResult, type GitLabCiTarget, type RemoteStatus } from './interface.js';
+import { executionIdentity, remoteBuildId, safeExecutionId, type ExecutionAdapter, type ExecutionRequest, type ExecutionResult, type GitLabCiTarget, type RemoteStatus } from './interface.js';
 
 const receiptPath = 'workflow/receipt.json';
 const active = new Set(['created', 'waiting_for_resource', 'preparing', 'pending', 'running', 'scheduled']);
 const final = new Set(['success', 'failed']);
-const safeCommand = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const device = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 type Pipeline = { id: number; ref: string; status: string };
 type Job = { id: number; name: string; status: string; pipeline?: { id: number } };
@@ -45,7 +44,7 @@ export class GitLabCIExecutor implements ExecutionAdapter {
   private variables(request: ExecutionRequest): Variable[] {
     const { candidateSha, clientRequestId } = executionIdentity(request);
     const command = request.commandId;
-    if (!command || safeCommand.exec(command)?.[0] !== command) throw new Error('Invalid GitLab verification command ID');
+    if (!safeExecutionId(command)) throw new Error('Invalid GitLab verification command ID');
     return [
       { key: 'CANDIDATE_SHA', value: candidateSha },
       { key: 'CLIENT_REQUEST_ID', value: clientRequestId },
@@ -121,7 +120,7 @@ export class GitLabCIExecutor implements ExecutionAdapter {
       if (receipt.candidate_sha !== identity.candidateSha || receipt.client_request_id !== identity.clientRequestId ||
           receipt.verify_command_id !== request.commandId || !Number.isInteger(exitCode) || exitCode < 0 || exitCode > 255 ||
           (job!.status === 'success') !== (exitCode === 0)) throw new Error('Invalid verification receipt');
-      return { ...identity, state: 'completed', pipelineId: id, jobId, exitCode };
+      return { ...identity, state: 'completed', pipelineId: id, jobId, exitCode, ...remoteBuildId(receipt.build_id) };
     } catch {
       return { ...identity, state: 'unknown', reason: 'GitLab pipeline, job or candidate receipt could not be verified' };
     }
@@ -147,6 +146,7 @@ export class GitLabCIExecutor implements ExecutionAdapter {
       timedOut: signal.aborted && !request.signal?.aborted, aborted: request.signal?.aborted ?? false,
       stdout: completed ? JSON.stringify(status) : '', stderr: completed ? '' : 'GitLab execution requires reconciliation',
       truncated: false, stdoutTruncated: false, ...(!completed && { transportUncertain: true }),
+      ...(status.state === 'completed' && status.buildId !== undefined && { buildId: status.buildId }),
       ...('pipelineId' in status && { pipelineId: status.pipelineId, jobId: status.jobId }),
     };
   }

@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import yaml from 'yaml';
 import { lifecycle } from '../dist/cli/lifecycle.js';
+import { publishDelivery } from '../dist/cli/workflows.js';
 import { loadConfig, readData } from '../dist/config/loader.js';
 import { dispatchOnce } from '../dist/engine/dispatcher.js';
 import { mergeHeadGate } from '../dist/engine/gates.js';
-import { designConflict } from '../dist/engine/runner-delivery.js';
+import { designConflict, type DeliveryState } from '../dist/engine/runner-delivery.js';
 import { FileStateStore } from '../dist/engine/store.js';
 import { GitLabClient, GitLabTaskBackend } from '../dist/integrations/gitlab.js';
 import { fixtureHead } from './fixture-head.ts';
@@ -34,7 +36,7 @@ async function fixture(t) {
   const issues = [];
   const notes = [];
   const calls = [];
-  const merge = { head: approval.specRevision, sha: approval.specRevision };
+  const merge = { head: approval.specRevision, sha: approval.specRevision, state: 'opened' };
   const authorizationHeaders: unknown[] = [];
   const server = createServer(async (req, res) => {
     const route = new URL(req.url, 'http://127.0.0.1');
@@ -70,7 +72,7 @@ async function fixture(t) {
       issue.labels = [...new Set([...issue.labels.filter(label => !removed.includes(label)), ...(input.add_labels?.split(',') ?? [])])];
       return json(issue);
     }
-    if (path === 'merge_requests/7') return json({ diff_refs: { head_sha: merge.head }, sha: merge.sha });
+    if (path === 'merge_requests/7') return json({ diff_refs: { head_sha: merge.head }, sha: merge.sha, state: merge.state });
     if (path === 'oversize') { res.write('x'.repeat(800_000)); return res.end('x'.repeat(800_000)); }
     if (path === 'redirect') return res.writeHead(302, { location: prefix + 'merge_requests/7' }).end();
     if (path === 'slow') return;
@@ -208,10 +210,114 @@ test('GitLab MR HEAD passes only on the QA SHA and returns new pushes to StaticG
   await assert.rejects(backend.getMergeRequestHeadSha(7), /Invalid GitLab merge request head SHA/);
   await assert.rejects(backend.getMergeRequestHeadSha('7/../8'), /Invalid GitLab ID/);
   merge.head = specRevision;
+  merge.state = 'merged';
   await seed('passed-mr');
   assert.equal(await approve('passed-mr'), 0);
   assert.equal((await store.readState('passed-mr')).stage, 'Done');
   assert.deepEqual(issues[0].labels, ['stage:done']);
+});
+
+test('GitLab CLI publishes QA details and unlocks dependent work only after the MR is merged', async t => {
+  const { backend, repo, task, approval, merge, config, issues, notes, git, calls } = await fixture(t);
+  const plan = task('receipt.merge');
+  const next = task('receipt.follow-up', [plan.plan_key]);
+  await backend.syncPlanByKey(approval, [plan, next]);
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'Candidate');
+  const candidate = git('rev-parse', 'HEAD');
+  merge.head = merge.sha = candidate;
+  const qaPath = join(repo, 'qa-fixture.mjs');
+  await writeFile(qaPath, `import { readFileSync } from 'node:fs';
+const prompt = JSON.parse(readFileSync(0, 'utf8'));
+if (prompt.stage !== 'test') throw new Error('Unexpected workflow stage');
+const evidence = prompt.directives.evidence[0];
+console.log(JSON.stringify({request_id: prompt.request_id, tested_commit: prompt.candidate_sha,
+  build_id: prompt.directives.build_id, status: 'passed', summary: 'Balance verified', acceptance: [{
+    acceptance_id: 'AC-1', executed: true, status: 'passed', producer: evidence.producer,
+    evidence_ref: evidence.evidence_ref, runner_host: prompt.identity.actual_host,
+    actual_runtime: prompt.identity.actual_runtime, actual_model: prompt.identity.actual_model,
+  }]}));`);
+  const configPath = join(repo, 'fixture-config.json');
+  const noop = { command: process.execPath, args: ['--version'] };
+  await writeFile(configPath, JSON.stringify({
+    gitlab: config, default_profile: 'qa', dispatcher_host: hostname(), allowed_trigger_users: [],
+    profiles: { qa: { model: 'fixture-qa-model', runtime: 'qa', agent_host: 'local', tool_profile: 'readonly',
+      execution_target: 'local', environment_target: 'isolated' } },
+    runtimes: { qa: { kind: 'generic-cli', node_script_path: qaPath, args: ['{{model}}'] } },
+    agent_hosts: { local: { kind: 'local' } }, tool_profiles: { readonly: { allowed_tools: [] } },
+    execution_targets: { local: { kind: 'local', commands: { verify: { binary_path: noop.command, args: noop.args } } } },
+    environment_targets: { isolated: { kind: 'isolated_test', expected_build_id: 'fixture-build',
+      prepare: noop, reset_data: noop, teardown: noop, verify_identity: { command: process.execPath, args: ['-e',
+        `console.log(${JSON.stringify(JSON.stringify({ candidate_sha: candidate, build_id: 'fixture-build' }))})`] } } },
+  }));
+  const recipe = join(repo, 'delivery.json');
+  await writeFile(recipe, JSON.stringify({ planKey: plan.plan_key, candidateSha: candidate, baseSha: approval.specRevision, mrIid: 7,
+    developer: { actual_host: hostname(), actual_runtime: 'generic-cli', actual_model: 'fixture-dev' },
+    developProfile: 'qa', testProfile: 'qa', selfCheckCommand: 'verify', fixedCheckCommands: ['verify'], supplementCommands: [],
+  }));
+  const home = await mkdtemp(join(repo, 'home-'));
+  const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
+  const run = async (...args) => {
+    const { stdout, stderr } = await promisify(execFile)(process.execPath,
+      [cli, ...args, '--project', repo, '--global', configPath],
+      { env: { ...process.env, HOME: home, USERPROFILE: home }, timeout: 40_000 });
+    assert.equal(stderr, '');
+    return JSON.parse(stdout);
+  };
+  const delivery = await run('run', 'delivery', '--request', recipe);
+  assert.equal(delivery.stage, 'AwaitingMerge');
+  const store = new FileStateStore(repo);
+  const before = await store.readState(delivery.runId);
+  const approve = () => run('approve', '--merge', '--run', delivery.runId);
+  const beforeApproval = calls.length;
+  const opened = await approve();
+  assert.equal(opened.merge_check, 'ready_to_merge');
+  assert.equal(opened.mr_state, 'opened');
+  assert.equal(opened.stage, 'AwaitingMerge');
+  assert(calls.slice(beforeApproval).every(call => call.method === 'GET'));
+  assert.deepEqual(await store.readState(delivery.runId), before);
+  assert.deepEqual(issues[0].labels, ['stage:ready-merge']);
+  await assert.rejects(backend.assertReady(next.plan_key), /waiting on/);
+  merge.state = 'merged';
+  assert.equal((await approve()).stage, 'Done');
+  assert.equal((await store.readState(delivery.runId)).stage, 'Done');
+  assert.deepEqual(issues[0].labels, ['stage:done']);
+  assert.equal((await backend.assertReady(next.plan_key)).id, '2');
+  const reply = notes.at(-1).body;
+  assert.match(reply, /^<!-- workflow-dispatcher:reply kind=passed -->/);
+  assert.match(reply, /generic-cli \/ fixture-qa-model/);
+  assert.match(reply, /AC-1: passed \(ci_fixed\)/);
+  assert.match(reply, /Balance verified/);
+});
+
+test('GitLab delivery comments bound and redact failed QA details and show a missing report reason', async t => {
+  const { backend, repo, task, approval, config, notes } = await fixture(t);
+  const plan = task('receipt.qa-failure');
+  await backend.syncPlanByKey(approval, [plan]);
+  const candidate = approval.specRevision;
+  const store = new FileStateStore(repo);
+  const state: DeliveryState = { runId: 'failed-report', candidateSha: candidate, stage: 'Paused', history: ['Testing', 'Paused'],
+    requestId: 'request-qa', qa: 'blocked', paused_from_stage: 'Testing', reason: 'No QA result', exitCode: 1,
+    productFixes: 0, testFixes: 0, selfFixes: 0 };
+  await store.writeState(state.runId, state);
+  await publishDelivery(repo, { gitlab: config }, plan.plan_key, state);
+  assert.match(notes.at(-1).body, /^<!-- workflow-dispatcher:reply kind=blocked -->[\s\S]*No QA result/);
+
+  const secret = 'fictional-private-credential';
+  await store.writeArtifact(state.runId, 'result.json', JSON.stringify({ request_id: state.requestId,
+    tested_commit: candidate, status: 'failed', failure_kind: 'test_defect', actual_runtime: 'generic-cli',
+    actual_host: hostname(), actual_model: 'fixture-qa-model', summary: 'Authorization: Bearer ' + secret + '\n' + 'x'.repeat(4000),
+    acceptance: [{ acceptance_id: 'AC-1', executed: true, status: 'failed', producer: 'qa_supplement',
+      runner_host: hostname(), actual_runtime: 'generic-cli', actual_model: 'fixture-qa-model', evidence_ref: 'supplement-check.json' }],
+  }));
+  await publishDelivery(repo, { gitlab: config }, plan.plan_key, state);
+  const reply = notes.at(-1).body;
+  assert.match(reply, /^<!-- workflow-dispatcher:reply kind=test_defect -->/);
+  assert.match(reply, /generic-cli \/ fixture-qa-model/);
+  assert.match(reply, /AC-1: failed \(qa_supplement\)/);
+  assert.match(reply, /\[REDACTED\]/);
+  assert.doesNotMatch(reply, new RegExp(secret));
+  assert(reply.length < 4096);
 });
 
 test('GitLab HTTP bounds responses, refuses unsafe URL and redirects, and never surfaces token text', async t => {

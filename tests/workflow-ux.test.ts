@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -30,25 +31,38 @@ async function fixture(t: TestContext, reply = 'fenced') {
   const designPath = join(workflow, 'design.json');
   const recipePath = join(workflow, 'delivery.json');
   const yamlPath = join(workflow, 'delivery-recipe.yaml');
+  const supplementFailure = reply === 'test_defect';
+  const failsCheck = ['product_defect', 'test_defect', 'design_defect', 'failed-pass'].includes(reply);
+  const checkFile = supplementFailure ? 'tests/receipt-check.txt' : 'receipt.txt';
   await mkdir(workflow, { recursive: true });
   await git(repo, ['init', '-q', '--initial-branch=main']);
   const designRef = 'design.md';
   await writeFile(join(repo, designRef), '# Receipt workflow\n');
   await writeFile(join(repo, 'receipt.txt'), 'pending\n');
+  if (supplementFailure) {
+    await mkdir(join(repo, 'tests'));
+    await writeFile(join(repo, checkFile), 'pending\n');
+  }
   await git(repo, ['add', '.']);
   await git(repo, [...gitAuthor, 'commit', '-qm', 'Approve design']);
   const baseSha = await headSha(repo);
   const task = {
-    plan_key: upstream, depth: 'feature', risks: [], depends_on: [], write_paths: ['receipt.txt'],
+    plan_key: upstream, depth: 'feature', risks: [], depends_on: [],
+    write_paths: supplementFailure ? ['receipt.txt', 'tests'] : ['receipt.txt'],
     acceptance: [{ id: 'AC-1', required: true, description: 'Verify the recorded receipt.' }],
   } satisfies TaskSpec;
+  if (reply === 'optional') task.acceptance.push({
+    id: 'AC-2', required: false, description: 'Verify the optional receipt note.',
+  });
   await writeFile(designPath, JSON.stringify({
     approval: { designRef, specRevision: baseSha },
     tasks: [task, { ...task, plan_key: downstream, depends_on: [upstream] }],
   }));
   const recipe = {
     planKey: upstream, baseSha, developProfile: 'dev', testProfile: 'qa',
-    selfCheckCommand: 'self', supplementCommands: [], fixedCheckCommands: ['receipt'],
+    selfCheckCommand: 'self', supplementCommands: supplementFailure ? ['receipt'] : [],
+    fixedCheckCommands: supplementFailure ? [] : ['receipt'],
+    ...(['product_defect', 'test_defect'].includes(reply) ? { fixProfile: 'dev' } : {}),
   } satisfies DeliveryRecipe;
   await writeFile(recipePath, JSON.stringify(recipe));
 
@@ -57,18 +71,28 @@ async function fixture(t: TestContext, reply = 'fenced') {
   await writeFile(runtime, 'const reply = ' + JSON.stringify(reply) + '\nconst capture = ' + JSON.stringify(capture) + '\n' + [
     "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';",
     "const prompt = JSON.parse(readFileSync(0, 'utf8'));",
-    "if (prompt.stage === 'develop') {",
-    "  appendFileSync('receipt.txt', 'recorded\\n');",
+    "const emit = value => console.log(JSON.stringify({type: 'result', is_error: false, result: value}));",
+    "if (prompt.stage === 'develop' || prompt.stage === 'fix') {",
+    "  const path = prompt.stage === 'fix' && reply === 'test_defect' ? 'tests/receipt-check.txt' : 'receipt.txt';",
+    "  appendFileSync(path, prompt.stage === 'develop' ? 'recorded\\n' : 'approved\\n');",
     "  writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], '{\"completed\":true}');",
     "} else {",
     "  if (prompt.stage !== 'test') throw Error('Unexpected fixture stage');",
     "  writeFileSync(capture, JSON.stringify(prompt));",
-    "  const { producer, evidence_ref } = prompt.directives.evidence[0];",
+    "  const proof = prompt.directives.evidence.find(entry => Object.hasOwn(entry, 'exit_code'));",
+    "  if (!proof) { emit(JSON.stringify({supplement_commands: ['receipt']})); process.exit(0); }",
+    "  const { producer, evidence_ref, exit_code } = proof;",
     "  const { actual_runtime, actual_model, actual_host: runner_host } = prompt.identity;",
     "  const result = { request_id: prompt.request_id, tested_commit: prompt.candidate_sha,",
     "    build_id: prompt.directives.build_id, status: 'passed', summary: 'Receipt verified.', acceptance: [{",
     "      acceptance_id: 'AC-1', executed: true, status: 'passed', producer, evidence_ref, runner_host, actual_runtime, actual_model,",
     "    }] };",
+    "  if (exit_code === 1 && reply.endsWith('_defect')) {",
+    "    result.status = result.acceptance[0].status = 'failed'; result.failure_kind = reply;",
+    "    result.summary = 'Independent receipt check failed.';",
+    "  }",
+    "  if (reply === 'optional') result.acceptance.push({ ...result.acceptance[0],",
+    "    acceptance_id: 'AC-2', executed: false, status: 'not_run', evidence_ref: null });",
     "  if (reply === 'extra-key') result.unexpected = true;",
     "  if (reply === 'wrong-build') result.build_id = 'unrelated-build';",
     "  if (reply === 'wrong-producer') result.acceptance[0].producer = 'qa_supplement';",
@@ -78,7 +102,7 @@ async function fixture(t: TestContext, reply = 'fenced') {
     "    : reply === 'multiple' ? fence + '\\n\\n' + fence",
     "    : reply === 'mixed' ? fence + '\\n\\n' + delimiter + 'python\\npass\\n' + delimiter",
     "    : 'Receipt evaluation complete.\\r\\n' + fence;",
-    "  console.log(JSON.stringify({type: 'result', is_error: false, result: resultText}));",
+    "  emit(resultText);",
     "}",
   ].join('\n'));
   const profile = { model: 'offline-fixture', agent_host: 'local', execution_target: 'local', environment_target: 'isolated' };
@@ -91,7 +115,9 @@ async function fixture(t: TestContext, reply = 'fenced') {
     tool_profiles: { write: { allowed_tools: ['workspace-write'] }, read: { allowed_tools: [] } },
     execution_targets: { local: { kind: 'local', commands: {
       self: { binary_path: 'git', args: ['diff', '--check', 'HEAD^', 'HEAD'] },
-      receipt: { binary_path: 'git', args: ['grep', '-q', 'recorded', '--', 'receipt.txt'] },
+      receipt: failsCheck ? { binary_path: process.execPath, args: ['-e',
+        "require('node:assert/strict').match(require('node:fs').readFileSync(process.argv[1], 'utf8'), /approved/)",
+        checkFile] } : { binary_path: 'git', args: ['grep', '-q', 'recorded', '--', 'receipt.txt'] },
     } } },
     environment_targets: { isolated: {
       kind: 'isolated_test', expected_build_id: build, prepare: noop, reset_data: noop, teardown: noop,
@@ -106,7 +132,7 @@ async function fixture(t: TestContext, reply = 'fenced') {
   const run = async (...args: string[]) => {
     try {
       const { stdout, stderr } = await exec(process.execPath, [cli, ...args, '--global', configPath, '--project', repo],
-        { cwd: root, env: { ...process.env, HOME: root } });
+        { cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root } });
       return { code: 0, stdout, stderr };
     } catch (error) {
       const failure = error as { code: number; stdout: string; stderr: string };
@@ -193,6 +219,112 @@ for (const [mode, expected] of [
   });
 }
 
+for (const [kind, producer, repairStage] of [
+  ['product_defect', 'ci_fixed', 'FixingProduct'],
+  ['test_defect', 'qa_supplement', 'FixingTest'],
+] as const) {
+  test(`${producer} assertion failure reaches independent QA and routes to ${repairStage}`, async t => {
+    const f = await fixture(t, kind);
+    await f.approve();
+    const delivery = await f.run('run', 'delivery');
+    assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
+    const state = JSON.parse(delivery.stdout) as DeliveryState;
+    assert.equal(state.stage, 'AwaitingMerge');
+    assert.equal(state.passedQaSha, state.candidateSha);
+    const repair = state.history.indexOf(repairStage);
+    assert(repair > state.history.indexOf('Testing'));
+    assert.equal(state.history[repair + 1], 'StaticGating');
+    assert.equal(state[kind === 'product_defect' ? 'productFixes' : 'testFixes'], 1);
+
+    const directory = await f.store.artifactDirectory(state.runId);
+    const names = (await readdir(directory)).filter(name => /^(fixed|supplement)-.*\.json$/.test(name));
+    const receipts = await Promise.all(names.map(async name => JSON.parse(await readFile(join(directory, name), 'utf8'))));
+    assert.equal(receipts.length, 2);
+    const [failed] = receipts.filter(receipt => receipt.exit_code === 1);
+    assert.equal(failed.producer, producer);
+    assert.equal(failed.candidateSha, (await git(f.repo, ['rev-parse', state.candidateSha + '^'])).trim());
+    assert.match(failed.stderr, /AssertionError/);
+    assert(receipts.some(receipt => receipt.exit_code === 0 && receipt.candidateSha === state.candidateSha));
+  });
+}
+
+test('delivery rejects a passing verdict backed by a failed fixed check', async t => {
+  const f = await fixture(t, 'failed-pass');
+  await f.approve();
+  const delivery = await f.run('run', 'delivery');
+  assert.equal(delivery.code, 1, delivery.stderr || delivery.stdout);
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'Paused');
+  assert.equal(state.qa, 'inconclusive');
+  assert.match(state.reason!, /Failed QA evidence cannot support a passing result/);
+  const prompt = JSON.parse(await readFile(f.capture, 'utf8'));
+  assert.equal(prompt.directives.evidence[0].exit_code, 1);
+  assert.equal(await f.store.readArtifact(state.runId, 'result.json'), undefined);
+});
+
+test('delivery accepts passing required evidence with an unexecuted optional criterion', async t => {
+  const f = await fixture(t, 'optional');
+  await f.approve();
+  const delivery = await f.run('run', 'delivery');
+  assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'AwaitingMerge');
+  const result = JSON.parse((await f.store.readArtifact(state.runId, 'result.json'))!);
+  assert.equal(result.status, 'passed');
+  assert.equal(result.acceptance[0].status, 'passed');
+  assert.deepEqual(result.acceptance[1], { ...result.acceptance[0],
+    acceptance_id: 'AC-2', executed: false, status: 'not_run', evidence_ref: null });
+});
+
+test('CLI resume reuses a durable defect report but rejects passing claims backed by either seal format', async t => {
+  const f = await fixture(t, 'design_defect');
+  await f.approve();
+  const runId = 'qa-checkpoint';
+  const checkpoint = join(f.root, 'qa-checkpoint.mjs');
+  await writeFile(checkpoint, [
+    `import { loadConfig, readData } from ${JSON.stringify(new URL('../dist/config/loader.js', import.meta.url).href)};`,
+    `import { deliveryRecipe } from ${JSON.stringify(new URL('../dist/cli/workflows.js', import.meta.url).href)};`,
+    `import { runDelivery } from ${JSON.stringify(new URL('../dist/engine/runner-delivery.js', import.meta.url).href)};`,
+    "const [repo, globalPath, recipePath, runId] = process.argv.slice(2);",
+    "const recipe = await readData(recipePath);",
+    "const { config, config_hash: configHash } = await loadConfig({ projectRoot: repo, globalPath });",
+    "const { input, actions } = await deliveryRecipe(repo, config, recipe);",
+    "await runDelivery({ ...input, runId, configHash, recipe }, { ...actions, async afterReport() { process.exit(73); } });",
+  ].join('\n'));
+  await assert.rejects(exec(process.execPath, [checkpoint, f.repo, f.configPath, f.recipePath, runId],
+    { cwd: f.root, env: { ...process.env, HOME: f.root, USERPROFILE: f.root } }), { code: 73 });
+  const interrupted = await f.store.readState<DeliveryState>(runId);
+  assert.equal(interrupted?.stage, 'Testing');
+  const report = JSON.parse((await f.store.readArtifact(runId, 'result.json'))!);
+  const seal = JSON.parse((await f.store.readArtifact(runId, 'result-seal.json'))!);
+  const [{ evidence_ref: ref, producer }] = report.acceptance;
+  assert.equal(report.failure_kind, 'design_defect');
+  assert.deepEqual(seal.proofs, { [ref]: { producer, exitCode: 1 } });
+  await rm(f.capture);
+  const defect = await f.run('resume', '--run', runId);
+  assert.equal(defect.code, 1, defect.stderr || defect.stdout);
+  assert.equal(JSON.parse(defect.stdout).stage, 'PausedDesign');
+  await assert.rejects(readFile(f.capture, 'utf8'), { code: 'ENOENT' });
+
+  report.status = report.acceptance[0].status = 'passed';
+  delete report.failure_kind;
+  const body = JSON.stringify(report);
+  const digest = createHash('sha256').update(body).digest('hex');
+  for (const proofs of [seal.proofs, { [ref]: producer }]) {
+    await f.store.writeState(runId, interrupted);
+    await f.store.writeArtifact(runId, 'result.json', body);
+    await f.store.writeArtifact(runId, 'result-seal.json', JSON.stringify({ ...seal, digest, proofs }));
+    const resume = await f.run('resume', '--run', runId);
+    assert.equal(resume.code, 1, resume.stderr || resume.stdout);
+    const state = JSON.parse(resume.stdout) as DeliveryState;
+    assert.equal(state.stage, 'Paused');
+    assert.equal(state.qa, 'inconclusive');
+    assert.match(state.reason!, /Failed QA evidence cannot support a passing result/);
+    assert.equal(state.passedQaSha, undefined);
+    await assert.rejects(readFile(f.capture, 'utf8'), { code: 'ENOENT' });
+  }
+});
+
 test('merge approval sends an altered pinned candidate back to static gates', async t => {
   const f = await fixture(t);
   await f.approve();
@@ -278,4 +410,58 @@ test('missing project request paths explain the file flags, while malformed pref
   const malformed = await f.run('run', 'delivery');
   assert.equal(malformed.code, 1);
   assert.match(malformed.stderr, /JSON/);
+});
+
+test('dispatch resumes an interrupted claim before run state is written and skips subsequent replays', async t => {
+  const f = await fixture(t);
+  await f.approve();
+  await writeFile(join(f.repo, 'receipt.txt'), 'recorded\n');
+  await git(f.repo, ['add', '--', 'receipt.txt']);
+  await git(f.repo, [...gitAuthor, 'commit', '-qm', 'Record the receipt']);
+  const candidateSha = await headSha(f.repo);
+  const developer = { actual_runtime: 'codex', actual_model: 'offline-fixture', actual_host: hostname() };
+  await writeFile(f.recipePath, JSON.stringify({ ...f.recipe, developer }));
+
+  const requestId = 'interrupted-receipt';
+  const noteId = 'receipt-note';
+  const request = { project: f.repo, issue: upstream, request_id: requestId, candidate_sha: candidateSha,
+    spec_revision: f.baseSha, profile: 'qa' };
+  const notes = join(f.root, 'notes.json');
+  await writeFile(notes, JSON.stringify([{ note_id: noteId, actor: userInfo().username, body: '/agent test', request }]));
+  const args = ['dispatch', '--once', '--notes', notes];
+  const crash = join(f.root, 'crash-before-state.mjs');
+  const statePath = join(f.repo, '.agent-runtime', 'runs', requestId, 'state.json');
+  await writeFile(crash, [
+    "import fs from 'node:fs/promises';",
+    "import { syncBuiltinESMExports } from 'node:module';",
+    "const rename = fs.rename;",
+    "fs.rename = async (from, to) => {",
+    "  if (to === " + JSON.stringify(statePath) + ") process.exit(73);",
+    "  return rename(from, to);",
+    "};",
+    "syncBuiltinESMExports();",
+  ].join('\n'));
+  await assert.rejects(exec(process.execPath, ['--import', crash, cli, ...args, '--global', f.configPath, '--project', f.repo], {
+    cwd: f.root, env: { ...process.env, HOME: f.root, USERPROFILE: f.root },
+  }), { code: 73 });
+  assert.equal(await f.store.readState(requestId), undefined);
+  assert.match(await git(f.repo, ['worktree', 'list', '--porcelain']), /\/worktrees\/interrupted-receipt\r?\n/);
+
+  const recovered = await f.run(...args);
+  assert.equal(recovered.code, 0, recovered.stderr);
+  assert.deepEqual(JSON.parse(recovered.stdout), [{ state: 'consumed', requestId, noteId }]);
+  const state = await f.store.readState<DeliveryState>(requestId);
+  assert.equal(state?.stage, 'AwaitingMerge');
+  assert.equal(state?.passedQaSha, candidateSha);
+  assert.doesNotMatch(await git(f.repo, ['worktree', 'list', '--porcelain']), /\/worktrees\//);
+
+  const replay = await f.run(...args);
+  assert.equal(replay.code, 0, replay.stderr);
+  assert.deepEqual(JSON.parse(replay.stdout), [{ state: 'duplicate', requestId, noteId }]);
+  const direct = join(f.root, 'request.json');
+  await writeFile(direct, JSON.stringify(request));
+  const directReplay = await f.run('run', 'test', '--request', direct, '--recipe', f.recipePath);
+  assert.equal(directReplay.code, 0, directReplay.stderr);
+  assert.deepEqual(JSON.parse(directReplay.stdout), { state: 'duplicate', requestId });
+  assert.deepEqual(await f.store.readState(requestId), state);
 });

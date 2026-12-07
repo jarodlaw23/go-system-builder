@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { lifecycle } from '../dist/cli/lifecycle.js';
 import { type DeliveryRecipe } from '../dist/cli/workflows.js';
 import { loadConfig, readData } from '../dist/config/loader.js';
+import { withLease } from '../dist/engine/lease.js';
 import { type DeliveryState } from '../dist/engine/runner-delivery.js';
 import { FileStateStore } from '../dist/engine/store.js';
 import { git } from '../dist/integrations/git.js';
@@ -91,12 +92,11 @@ test('approve --merge unlocks dependent tasks only after confirming the passing 
 
   // If the task store is briefly unavailable, durable Done can safely finish the unlock on retry.
   await seed('blocked-writer', candidate, retryUpstream);
-  const lock = join(repo, '.agent-runtime', 'tasks', 'writing');
-  await mkdir(lock);
-  await assert.rejects(approve('blocked-writer'), { code: 'EEXIST' });
-  assert.equal((await store.readState<DeliveryState>('blocked-writer'))?.stage, 'Done');
-  await assert.rejects(backend.assertReady(retryDownstream), /waiting on retry\.record/);
-  await rm(lock, { recursive: true });
+  await withLease(repo, 'local-tasks', async () => {
+    await assert.rejects(approve('blocked-writer'), /Lease local-tasks is already held/);
+    assert.equal((await store.readState<DeliveryState>('blocked-writer'))?.stage, 'Done');
+    await assert.rejects(backend.assertReady(retryDownstream), /waiting on retry\.record/);
+  });
   assert.equal(await approve('blocked-writer'), 0);
   assert.equal((await backend.assertReady(retryDownstream)).task.plan_key, retryDownstream);
 });

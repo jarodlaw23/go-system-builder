@@ -44,10 +44,11 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     const canonicalIssue = (request: TestRequest) => backend instanceof GitLabTaskBackend
       ? { ...request, issue: approved.id } : request;
     const options = { repo, project: repo, dispatcherHost: config.dispatcher_host,
-      allowedActors: config.allowed_trigger_users, allowedProfiles: [recipe.testProfile] };
+      allowedActors: config.allowed_trigger_users, allowedProfiles: [recipe.testProfile],
+      hasRun: async (id: string) => Boolean(await store.readState(id)) };
     const consume: Consume = async (request, context) => {
       await beginDelivery(repo, config, config_hash, { ...recipe, candidateSha: request.candidate_sha },
-        { requestId: request.request_id, runId: request.request_id, signal: context.signal });
+        { requestId: request.request_id, runId: request.request_id, signal: context.signal, recoverUnstarted: context.recovering });
     };
     if (command === 'test') {
       const request = await readData(values.request!) as TestRequest;
@@ -149,15 +150,24 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
           state.specRevision !== approved.approval.specRevision || !isDeepStrictEqual(JSON.parse(manifest).task, approved.task)) {
         throw new Error('Merge no longer matches the approved task');
       }
+      const delivery = state.stage === 'AwaitingMerge' ? await deliveryRecipe(repo, config, saved.recipe) : undefined;
+      const mr = backend instanceof GitLabTaskBackend ? await backend.getMergeRequestStatus(saved.recipe.mrIid!) : undefined;
       if (state.stage === 'Done') {
         // A durable merge confirmation can outlive a failed task-store update.
+        if (mr && (mr.state !== 'merged' || mr.headSha !== state.passedQaSha)) {
+          throw new Error('The GitLab MR no longer confirms the recorded merge');
+        }
         await lease.fenced(() => backend.markDone(saved.recipe.planKey));
         console.log(JSON.stringify(state));
         return state.exitCode;
       }
-      const { actions } = await deliveryRecipe(repo, config, saved.recipe);
-      const live = await actions.mergeHead(state.candidateSha, runId);
+      const live = mr?.headSha ?? await delivery!.actions.mergeHead(state.candidateSha, runId);
       const stage = mergeHeadGate(live, state.passedQaSha).status === 'passed' ? 'Done' : 'StaticGating';
+      if (stage === 'Done' && mr && mr.state !== 'merged') {
+        console.log(JSON.stringify({ ...state, merge_check: 'ready_to_merge', mr_state: mr.state,
+          message: 'Confirm the run again after the MR is merged in GitLab.' }));
+        return 0;
+      }
       const next = transition(state, stage, { action: stage === 'Done' ? 'merge' : 'stale', mrHeadSha: live });
       next.exitCode = stage === 'Done' ? 0 : 1;
       await lease.fenced(async () => {

@@ -100,7 +100,7 @@ Codex 与 Claude Code 的开发或修复 Profile 可设置 `persist_session: tru
 
 1. 从[项目配置示例](config/project.example.yaml)启用顶层 `gitlab`。`api_base_url` 应指向隔离 GitLab 的 HTTPS `/api/v4` 入口，`project_id` 支持数字 ID 或 `group%2Fproject`。HTTP 仅用于 `127.0.0.1` 或 `localhost` 的本地 Mock。`token_env` 填环境变量**名称**，通过调度账号的受控进程环境提供有必要项目权限的凭据。Node、Runner 候选进程和模型之间按各自职责隔离凭据。
 2. 设置 `dispatcher_host`、`allowed_trigger_users` 和 `auto_fix: false`。用 `approve --request design.json --project DIR` 审批设计并按 `plan_key` 同步 Issue。已有交付请求可沿用，在 GitLab 模式填写 `mrIid` 作为实时合前核对的 MR IID。提测评论单独一行填写 `/agent test` 或 `/agent test profile=qa`，其中 `qa` 对应交付请求的 `testProfile`。Issue 交接头可绑定 `candidate_sha`、`profile` 与 `request_id`，也可由操作员在交付请求配置固定 `candidateSha`。本地领取账本与 GitLab 回写标记共同防止重复执行。QA 失败时 `auto_fix: false` 会暂停并交由人工处理。
-3. 同时配置 `ssh-isolated` 和 `gitlab-ci-isolated` 两个执行目标。在 QA Profile 中将 `execution_target: ssh-isolated` 改为 `execution_target: gitlab-ci-isolated` 即可切换新运行。恢复既有运行时继续使用其原配置。为受保护的 CI 控制 ref 安装[流水线模板](templates/ci/gitlab-ci.yml)，并在业务仓将[共用脚本](templates/ci/remote-verify.sh)接入 `scripts/ci/remote-verify.sh`。受信的 Job 从指定 ref 启动，将已存在于项目 Git 历史中的候选 SHA 检出到隔离目录，再运行控制 ref 提供的共用脚本。模板默认接受命令 ID `verify`。专用 Runner 必须落实操作系统级凭据隔离。产物按允许的路径和 L1–L3 层级逐文件拉取。L1 的 `workflow/receipt.json` 绑定候选 SHA、请求和实际退出码。业务项目按需生成已脱敏的 L2 失败片段与 L3 指定制品。自动拉取限于可检查并脱敏的 UTF-8 文本。截图和压缩 Trace 在 GitLab 中由获准人员查阅。
+3. 同时配置 `ssh-isolated` 和 `gitlab-ci-isolated` 两个执行目标。在 QA Profile 中将 `execution_target: ssh-isolated` 改为 `execution_target: gitlab-ci-isolated` 即可用同一套检查切换新运行。恢复既有运行时继续使用其原配置。为受保护的 CI 控制 ref 安装[流水线模板](templates/ci/gitlab-ci.yml)，并在业务仓将[共用脚本](templates/ci/remote-verify.sh)接入 `scripts/ci/remote-verify.sh`。SSH 与 CI 都传入候选 SHA、请求 ID 和命令 ID。SSH 查询和取消脚本在命令 ID 后接收可选 Job ID。示例白名单为 `verify`、`self-check`、`fixed-e2e`，接入时在共用脚本中配置同名固定命令。回执包含候选 SHA、请求 ID、命令 ID、实际退出码以及可选的非敏感 `WORKFLOW_BUILD_ID`。专用 Runner 必须落实操作系统级凭据隔离。产物按允许的路径和 L1–L3 层级逐文件拉取。业务项目按需生成已脱敏的 L2 失败片段与 L3 指定制品。自动拉取限于可检查并脱敏的 UTF-8 文本。截图和压缩 Trace 在 GitLab 中由获准人员查阅。
 
 ```sh
 agent-workflow dispatch --once --project /path/to/project \
@@ -108,7 +108,7 @@ agent-workflow dispatch --once --project /path/to/project \
 agent-workflow approve --merge --project /path/to/project --run RUN_ID
 ```
 
-每个调度实例轮询一份已批准的交付请求。保留调度工作区中的本地审批记录。更新 Issue 交接头或更换候选后，由白名单账号发布新的 `/agent test` 评论。操作员合并前运行 `approve --merge`，CLI 读取实时 MR HEAD。候选 SHA 发生变化时，旧验收标记为 `stale` 并重新进入静态门禁。
+每个调度实例轮询一份已批准的交付请求。保留调度工作区中的本地审批记录。更新 Issue 交接头或更换候选后，由白名单账号发布新的 `/agent test` 评论。操作员合并前运行 `approve --merge` 核对实时 MR HEAD，得到 `ready_to_merge` 后在 GitLab 完成人工合并。合并后再次执行该命令，确认 MR 状态为 `merged` 才会结束任务并解锁下游。候选 SHA 发生变化时，旧验收标记为 `stale` 并重新进入静态门禁。
 
 ### 操作系统定时调度
 

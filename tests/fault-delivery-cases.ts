@@ -260,9 +260,10 @@ export function registerDeliveryFaultCases() {
       assert.equal(validated.status, 'passed');
       assert.match(validated.acceptance[0].evidence_ref, /^supplement-/);
       assert.match(validated.acceptance[1].evidence_ref, /^fixed-/);
-      const { proofs } = JSON.parse(await readFile(join(dir, 'result-seal.json'), 'utf8'));
+      const seal = JSON.parse(await readFile(join(dir, 'result-seal.json'), 'utf8'));
+      const { proofs } = seal;
       assert.deepEqual(proofs, Object.fromEntries(validated.acceptance.map(
-        (entry: {evidence_ref: string; producer: string}) => [entry.evidence_ref, entry.producer])));
+        (entry: {evidence_ref: string; producer: string}) => [entry.evidence_ref, { producer: entry.producer, exitCode: 0 }])));
       for (const { evidence_ref, producer } of validated.acceptance) {
         const body = await readFile(join(dir, evidence_ref), 'utf8');
         const receipt = JSON.parse(body);
@@ -275,17 +276,27 @@ export function registerDeliveryFaultCases() {
         else assert.equal(receipt.exitCode, 0);
       }
       let mergeChecks = 0;
-      const resumed = await runDelivery({ ...first, candidateSha: undefined, resumeStage: 'Testing' }, commonActions({
+      const resume = () => runDelivery({ ...first, candidateSha: undefined, resumeStage: 'Testing' }, commonActions({
         async check() { assert.fail('the confirmed self-check or supplement must not run again'); },
         async test() { assert.fail('the completed QA report must not be regenerated'); },
         async fix() { assert.fail('the confirmed candidate must not be fixed'); },
         async mergeHead(sha) { mergeChecks++; return sha; },
       }));
+      const resumed = await resume();
       assert.equal(resumed.stage, 'AwaitingMerge', resumed.reason);
       assert.equal(resumed.passedQaSha, candidate);
       assert.equal(resumed.requestId, before?.requestId);
       assert.equal(mergeChecks, 1);
       assert.equal(await readFile(reportPath, 'utf8'), saved);
+      assert.equal((await stat(reportPath, { bigint: true })).mtimeNs, savedTime);
+      await recoveredStore.writeState(first.runId!, before);
+      await recoveredStore.writeArtifact(first.runId!, 'result-seal.json', JSON.stringify({ ...seal,
+        proofs: Object.fromEntries(validated.acceptance.map(({ evidence_ref, producer }) => [evidence_ref, producer])),
+      }));
+      const legacy = await resume();
+      assert.equal(legacy.stage, 'AwaitingMerge', legacy.reason);
+      assert.equal(legacy.passedQaSha, candidate);
+      assert.equal(mergeChecks, 2);
       assert.equal((await stat(reportPath, { bigint: true })).mtimeNs, savedTime);
     });
 

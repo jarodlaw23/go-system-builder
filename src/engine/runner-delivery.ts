@@ -8,7 +8,7 @@ import { assertCleanCandidate, assertDescendant, git, headSha, isSha, pinCandida
 import { LocalTaskBackend, type DesignApproval, type TaskSpec, type TaskBackend } from '../integrations/task-backend.js';
 import { recoverOwnedWorktree, withWorktree } from '../integrations/worktree.js';
 import {
-  acceptanceGate, assertDesignUnchanged, checkStaticDelta, designGate,
+  acceptanceGate, assertDesignUnchanged, checkStaticDelta, designGate, evidenceReceiptGate,
   handoffGate, mergeHeadGate, selfCheckGate,
 } from './gates.js';
 import { FileStateStore } from './store.js';
@@ -26,7 +26,8 @@ export type DeliveryContext = {
   recordSession?(runtime: string, sessionId: string): Promise<void>;
 };
 type EvidenceProducer = 'ci_fixed' | 'qa_supplement';
-type EvidenceReceipt<P extends EvidenceProducer> = { evidence_ref: string; producer: P; exit_code: number | null };
+type IssuedProof = { producer: EvidenceProducer; exitCode: number };
+type EvidenceReceipt<P extends EvidenceProducer> = { evidence_ref: string; producer: P; exit_code: number };
 export type Supplement = EvidenceReceipt<'qa_supplement'>;
 export type QaContext = DeliveryContext & {
   buildId: string; sessionId: string; evidenceRoot: string; handoff: AgentIdentity;
@@ -50,7 +51,7 @@ export interface DeliveryInput {
   selfCheckCommand: string; supplementCommands: readonly string[]; fixedCheckCommands?: readonly string[];
   runId?: string; candidateSha?: string; developer?: AgentIdentity; allowedFiles?: readonly string[];
   signal?: AbortSignal; requestId?: string; configHash?: string; recipe?: object; backend?: TaskBackend;
-  resumeStage?: PauseSource | 'ReadyForDev';
+  resumeStage?: PauseSource | 'ReadyForDev'; recoverUnstarted?: boolean;
 }
 export interface DeliveryState {
   runId: string; candidateSha: string; stage: DeliveryStage; history: DeliveryStage[];
@@ -67,15 +68,18 @@ type QaResult = AgentIdentity & {
   request_id: string; tested_commit: string; build_id?: string;
   status: 'passed' | 'failed' | 'blocked' | 'inconclusive';
   failure_kind?: FixKind | 'design_defect'; summary?: string;
-  acceptance: { producer: string; evidence_ref: string | null }[];
+  acceptance: { executed: boolean; producer: string; evidence_ref: string | null }[];
 };
 
 export async function assertPassingDeliveryEvidence(
-  result: unknown, options: Parameters<typeof acceptanceGate>[1], proofs: ReadonlyMap<string, EvidenceProducer>,
+  result: unknown, options: Parameters<typeof acceptanceGate>[1], proofs: ReadonlyMap<string, IssuedProof>,
 ): Promise<void> {
   await acceptanceGate(result, options);
-  if ((result as QaResult).acceptance.some(ac => !ac.evidence_ref || proofs.get(ac.evidence_ref) !== ac.producer)) {
-    throw new Error('Unissued QA evidence or mismatched producer');
+  for (const ac of (result as QaResult).acceptance) {
+    if (!ac.executed && ac.evidence_ref === null) continue;
+    const proof = ac.evidence_ref && proofs.get(ac.evidence_ref);
+    if (!proof || proof.producer !== ac.producer) throw new Error('Unissued QA evidence or mismatched producer');
+    if (proof.exitCode !== 0) throw new Error('Failed QA evidence cannot support a passing result');
   }
 }
 
@@ -295,6 +299,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
 
   const start = resume === 'ReadyForDev' ? base : input.candidateSha ?? previous?.candidateSha ?? base;
   await assertDescendant(repo, base, start);
+  if (!previous && input.recoverUnstarted) await recoverOwnedWorktree(repo, runId, start);
   await withWorktree(repo, runId, start, async cwd => {
     const editContext = async () => {
       signal?.throwIfAborted();
@@ -404,19 +409,19 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         specRevision: approval.specRevision, planKey: task.plan_key, expectedBuildId });
       await withWorktree(repo, qaId, state.candidateSha, async qaCwd => {
         const ctx = context(qaCwd);
-        const proofs = new Map<string, EvidenceProducer>();
+        const proofs = new Map<string, IssuedProof>();
         const executeProof = async <P extends EvidenceProducer>(command: string, producer: P): Promise<EvidenceReceipt<P>> => {
           const stage = producer === 'ci_fixed' ? 'ReadyForTest' : 'Testing';
           const checkContext: DeliveryContext = { ...ctx, stage };
           await checkDeliveryIdentity(checkContext, expectedBuildId, actions);
           const receiptId = deliveryClientId(ctx.requestId, stage, command);
           const report = await actions.check(checkContext, command, receiptId);
-          selfCheckGate(report, { candidateSha: ctx.candidateSha, clientRequestId: receiptId });
+          const exitCode = evidenceReceiptGate(report, { candidateSha: ctx.candidateSha, clientRequestId: receiptId });
           await checkDeliveryIdentity(checkContext, expectedBuildId, actions);
           const evidence_ref = `${producer === 'ci_fixed' ? 'fixed' : 'supplement'}-${receiptId}.json`;
-          const proof = { evidence_ref, producer, exit_code: report.exitCode };
+          const proof = { evidence_ref, producer, exit_code: exitCode };
           await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...report, ...proof }), null, 2));
-          proofs.set(evidence_ref, producer);
+          proofs.set(evidence_ref, { producer, exitCode });
           return proof;
         };
         const issued = new Map<string, Promise<Supplement>>();
@@ -437,13 +442,24 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
             const saved = continueAt === 'Testing' ? await store.readArtifact(runId, 'result.json') : undefined;
             const seal = saved ? await store.readArtifact(runId, 'result-seal.json') : undefined;
             if (saved && seal) {
-              const proof = JSON.parse(seal) as { digest: string; requestId: string; proofs?: Record<string, unknown>; files?: string[] };
+              const proof = JSON.parse(seal) as { digest: string; requestId: string;
+                proofs?: Record<string, IssuedProof | string | null>; files?: string[] };
               if (proof.requestId === ctx.requestId && proof.digest === digest(saved)) {
                 raw = JSON.parse(saved);
-                // Pre-patch seals could only contain orchestrator-issued QA supplement receipts.
-                for (const [name, producer] of Object.entries(proof.proofs ??
+                // Recover the actual outcome from each receipt, including older seals that only stored provenance.
+                for (const [name, entry] of Object.entries(proof.proofs ??
                     Object.fromEntries((proof.files ?? []).map(name => [name, 'qa_supplement'])))) {
-                  if (producer === 'ci_fixed' || producer === 'qa_supplement') proofs.set(name, producer);
+                  const producer = typeof entry === 'string' ? entry : entry?.producer;
+                  if (producer !== 'ci_fixed' && producer !== 'qa_supplement') continue;
+                  const clientRequestId = /^(?:fixed|supplement)-(client-[a-f0-9]{32})\.json$/.exec(name)?.[1];
+                  if (!clientRequestId) continue;
+                  const receipt = JSON.parse(await store.readArtifact(runId, name) ?? 'null');
+                  if (receipt?.producer !== producer || receipt.evidence_ref !== name) continue;
+                  const archivedCode = receipt.exitCode === undefined ? receipt.exit_code : receipt.exitCode;
+                  const exitCode = evidenceReceiptGate({ ...receipt, exitCode: archivedCode },
+                    { candidateSha: ctx.candidateSha, clientRequestId });
+                  if ((receipt.exit_code === undefined || receipt.exit_code === exitCode) &&
+                      (typeof entry === 'string' || entry?.exitCode === exitCode)) proofs.set(name, { producer, exitCode });
                 }
                 reused = true;
               }

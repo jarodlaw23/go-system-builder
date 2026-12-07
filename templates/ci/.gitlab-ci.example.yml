@@ -10,6 +10,6 @@ candidate_verify:
     - when: never
   script:
     # Supply the client_request_id already recorded by the dispatcher.
-    - bash scripts/ci/remote-verify.sh "$CI_COMMIT_SHA" "${WORKFLOW_CLIENT_REQUEST_ID:-}"
+    - bash scripts/ci/remote-verify.sh "$CI_COMMIT_SHA" "${WORKFLOW_CLIENT_REQUEST_ID:-}" "${VERIFY_COMMAND_ID:-verify}"
   # After registering verification commands, collect only the project-approved,
   # redacted evidence paths. Keep candidate evidence separate from release outputs.

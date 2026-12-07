@@ -6,6 +6,7 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { runProcess } from '../dist/adapters/process-tree.js';
+import { evidenceReceiptGate, selfCheckGate } from '../dist/engine/gates.js';
 import {
   assertPassingDeliveryEvidence, runDelivery, type DeliveryActions, type DeliveryInput, type QaContext, type Supplement,
 } from '../dist/engine/runner-delivery.js';
@@ -19,6 +20,18 @@ const e2e = 'tests/e2e/finance/receipt-register.spec.ts';
 const buildId = 'isolated-receipt-build';
 const developer = { actual_runtime: 'fixture', actual_model: 'developer', actual_host: hostname() };
 const qa = { actual_runtime: 'fixture', actual_model: 'independent-verifier', actual_host: hostname() };
+
+test('QA evidence requires a complete candidate-bound receipt even when verification fails', () => {
+  const identity = { candidateSha: 'a'.repeat(40), clientRequestId: 'qa' };
+  const failed = { ...identity, exitCode: 1, timedOut: false, aborted: false };
+  assert.equal(evidenceReceiptGate(failed, identity), 1);
+  assert.throws(() => selfCheckGate(failed, identity), /successful, complete receipt/);
+  for (const invalid of [
+    { exitCode: null }, { exitCode: 1.5 }, { timedOut: true }, { aborted: true },
+    { transportUncertain: true }, { candidateSha: 'b'.repeat(40) }, { clientRequestId: 'other' },
+  ]) assert.throws(() => evidenceReceiptGate({ ...failed, ...invalid }, identity), /complete receipt/);
+});
+
 // A nested node:test invocation must have its own reporter and exit status.
 const { NODE_TEST_CONTEXT: _testContext, ...checkEnv } = process.env;
 const executor = new LocalExecutor({
@@ -199,7 +212,7 @@ describe('isolated demo receipt delivery', { concurrency: 5 }, () => {
           candidateSha: ctx.candidateSha, expectedBuildId: ctx.buildId, requiredAcceptanceIds: ['AC-1'],
           evidenceRoot: ctx.evidenceRoot, requestId: ctx.requestId,
         };
-        const registry = new Map([[fixed.evidence_ref, fixed.producer]]);
+        const registry = new Map([[fixed.evidence_ref, { producer: fixed.producer, exitCode: fixed.exit_code }]]);
         await access(join(ctx.evidenceRoot, 'handoff.json'));
         await assert.rejects(assertPassingDeliveryEvidence(version('ci_fixed', 'handoff.json'), gate, registry), /Unissued QA evidence/);
         await assert.rejects(assertPassingDeliveryEvidence(version('qa_supplement', fixed.evidence_ref), gate, registry), /mismatched producer/);

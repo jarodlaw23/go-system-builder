@@ -309,11 +309,16 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       body: { body: `<!-- workflow-dispatcher:reply kind=${kind} -->\n${this.redact(text)}` } });
   }
 
-  async getMergeRequestHeadSha(iid: string | number, signal?: AbortSignal): Promise<string> {
-    const mr = await this.request<{ diff_refs?: { head_sha?: string }; sha?: string }>('merge_requests/' + gitlabId(iid), { signal });
+  async getMergeRequestStatus(iid: string | number, signal?: AbortSignal): Promise<{ headSha: string; state: string }> {
+    const mr = await this.request<{ diff_refs?: { head_sha?: string }; sha?: string; state?: string }>(
+      'merge_requests/' + gitlabId(iid), { signal });
     // GitLab can populate diff_refs asynchronously after the current MR SHA changes.
     const head = mr.sha ?? mr.diff_refs?.head_sha;
     if (!exact(sha, head)) throw new Error('Invalid GitLab merge request head SHA');
-    return head;
+    return { headSha: head, state: exact(/^[a-z][a-z0-9_-]{0,31}$/, mr.state) ? mr.state : 'unknown' };
+  }
+
+  async getMergeRequestHeadSha(iid: string | number, signal?: AbortSignal): Promise<string> {
+    return (await this.getMergeRequestStatus(iid, signal)).headSha;
   }
 }

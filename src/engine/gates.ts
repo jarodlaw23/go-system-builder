@@ -324,14 +324,28 @@ export async function checkStaticDelta(repo: string, base: string, head: string,
   return { exitCode: test.exitCode || writes.exitCode, reasons: [...test.reasons, ...writes.reasons] };
 }
 
-export function selfCheckGate(value: unknown, expected: { candidateSha: string; clientRequestId: string }): void {
+type ReceiptIdentity = { candidateSha: string; clientRequestId: string };
+
+function receiptExitCode(value: unknown, expected: ReceiptIdentity): number | undefined {
   const result = value as {
     exitCode?: unknown; candidateSha?: unknown; clientRequestId?: unknown; timedOut?: unknown;
     aborted?: unknown; transportUncertain?: unknown;
   } | null;
-  if (!result || result.exitCode !== 0 || result.timedOut !== false || result.aborted !== false ||
-      result.transportUncertain || result.candidateSha !== expected.candidateSha ||
-      result.clientRequestId !== expected.clientRequestId) {
+  if (typeof result?.exitCode === 'number' && Number.isInteger(result.exitCode) &&
+      result.timedOut === false && result.aborted === false && !result.transportUncertain &&
+      result.candidateSha === expected.candidateSha && result.clientRequestId === expected.clientRequestId) {
+    return result.exitCode;
+  }
+}
+
+export function evidenceReceiptGate(value: unknown, expected: ReceiptIdentity): number {
+  const exitCode = receiptExitCode(value, expected);
+  if (exitCode === undefined) throw new Error('QA evidence needs a complete receipt from the current candidate');
+  return exitCode;
+}
+
+export function selfCheckGate(value: unknown, expected: ReceiptIdentity): void {
+  if (receiptExitCode(value, expected) !== 0) {
     throw new Error('Self-check needs a successful, complete receipt from the current candidate');
   }
 }

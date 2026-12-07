@@ -1,10 +1,11 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { validateContract } from '../contracts/validator.js';
 import { designGate, type DesignApproval, type TestDiffJustification } from '../engine/gates.js';
+import { withLease } from '../engine/lease.js';
 import type { DesignDepth } from '../engine/router.js';
 import type { WorkflowTask } from '../types/index.js';
 
@@ -115,21 +116,20 @@ export class LocalTaskBackend implements TaskBackend {
   }
 
   private async update<T>(change: (entries: LocalTask[]) => { entries: LocalTask[]; result: T }): Promise<T> {
-    const dir = (await this.directory(true))!;
-    const lock = join(dir, 'writing');
-    await mkdir(lock, { mode: 0o700 });
-    const temporary = join(lock, randomUUID());
-    try {
+    return withLease(this.projectRoot, 'local-tasks', lease => lease.fenced(async () => {
+      const dir = (await this.directory(true))!;
       const before = await this.list();
       const { entries, result } = change(structuredClone(before));
       if (!isDeepStrictEqual(entries, before)) {
-        await writeFile(temporary, JSON.stringify(entries, null, 2) + '\n', { mode: 0o600, flag: 'wx', flush: true });
-        await rename(temporary, join(dir, 'tasks.json'));
+        const scratch = await mkdtemp(join(dir, '.writing-'));
+        const temporary = join(scratch, 'tasks.json');
+        try {
+          await writeFile(temporary, JSON.stringify(entries, null, 2) + '\n', { mode: 0o600, flag: 'wx', flush: true });
+          await rename(temporary, join(dir, 'tasks.json'));
+        } finally { await rm(scratch, { recursive: true, force: true }); }
       }
       return result;
-    } finally {
-      await rm(lock, { recursive: true, force: true });
-    }
+    }));
   }
 
   async get(planKey: string): Promise<LocalTask | undefined> {

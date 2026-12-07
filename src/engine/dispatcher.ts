@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { assertDescendant } from '../integrations/git.js';
-import { withWorktree } from '../integrations/worktree.js';
+import { recoverOwnedWorktree, withWorktree } from '../integrations/worktree.js';
 import { withCancellation, withLease, type Lease } from './lease.js';
 import { FileStateStore } from './store.js';
 
@@ -27,6 +27,7 @@ export interface DispatchOptions {
   dispatcherHost: string;
   allowedActors: readonly string[];
   allowedProfiles: readonly string[];
+  hasRun?: (requestId: string) => Promise<boolean>;
 }
 export type DispatchOutcome = {
   state: 'consumed' | 'duplicate' | 'rejected' | 'ignored';
@@ -35,7 +36,7 @@ export type DispatchOutcome = {
 };
 type Fence = Pick<Lease, 'assertCurrent' | 'fenced'>;
 export type Consume = (request: Readonly<TestRequest>, context: Fence & {
-  cwd: string; fencingToken: string; signal: AbortSignal;
+  cwd: string; fencingToken: string; signal: AbortSignal; recovering: boolean;
 }) => Promise<void>;
 
 export function parseTestCommand(body: string): { profile?: string } | undefined {
@@ -85,6 +86,7 @@ function canonical(options: DispatchOptions, value: TestRequest): Readonly<TestR
 interface Claims {
   notes: Record<string, string>;
   requests: Record<string, Readonly<TestRequest>>;
+  statuses?: Record<string, 'claiming' | 'completed'>;
 }
 
 async function claimAndConsume(
@@ -96,46 +98,51 @@ async function claimAndConsume(
   if (!request || !options.allowedActors.includes(actor) || (noteId !== undefined && !matches(id, noteId))) {
     return { state: 'rejected', ...names };
   }
+  const { request_id: requestId } = request;
   const ledgerId = 'test-claims-' + key(options.project);
+  const ledger: Claims = await state.readState<Claims>(ledgerId) ?? { notes: {}, requests: {} };
+  const previous = Object.hasOwn(ledger.requests, requestId) ? ledger.requests[requestId] : undefined;
+  const knownNote = noteId !== undefined && Object.hasOwn(ledger.notes, noteId);
   const result = await lease.fenced(async (): Promise<DispatchOutcome['state']> => {
-    const ledger = await state.readState<Claims>(ledgerId) ?? { notes: {}, requests: {} };
-    if (noteId && Object.hasOwn(ledger.notes, noteId)) {
-      return ledger.notes[noteId] === request.request_id &&
-        JSON.stringify(ledger.requests[request.request_id]) === JSON.stringify(request) ? 'duplicate' : 'rejected';
+    if ((knownNote && (!previous || ledger.notes[noteId] !== requestId)) ||
+        (previous && JSON.stringify(previous) !== JSON.stringify(request))) return 'rejected';
+    if (!previous) {
+      try { await assertDescendant(options.repo, request.spec_revision, request.candidate_sha); }
+      catch { return 'rejected'; }
     }
-    if (Object.hasOwn(ledger.requests, request.request_id)) {
-      if (JSON.stringify(ledger.requests[request.request_id]) !== JSON.stringify(request)) return 'rejected';
-      if (noteId) {
-        ledger.notes[noteId] = request.request_id;
-        await state.writeState(ledgerId, ledger);
-      }
-      return 'duplicate';
+    const status = ledger.statuses?.[requestId];
+    const duplicate = status === 'completed' || (options.hasRun ? await options.hasRun(requestId) :
+      previous !== undefined && status !== 'claiming');
+    if (!duplicate) {
+      ledger.requests[requestId] = request;
+      (ledger.statuses ??= {})[requestId] = 'claiming';
     }
-    try {
-      await assertDescendant(options.repo, request.spec_revision, request.candidate_sha);
-    } catch {
-      return 'rejected';
-    }
-    ledger.requests[request.request_id] = request;
-    if (noteId) ledger.notes[noteId] = request.request_id;
-    await state.writeState(ledgerId, ledger);
-    return 'consumed';
+    const newNote = noteId && !knownNote && (previous || !duplicate) ? noteId : undefined;
+    if (newNote) ledger.notes[newNote] = requestId;
+    if (!duplicate || newNote) await state.writeState(ledgerId, ledger);
+    return duplicate ? 'duplicate' : 'consumed';
   });
   if (result === 'consumed') {
-    await withCancellation(lease, signal => withWorktree(
-      options.repo, 'qa-' + key(options.project, request.request_id), request.candidate_sha, async cwd => {
+    const worktreeId = 'qa-' + key(options.project, requestId);
+    await withCancellation(lease, async signal => {
+      if (previous) await recoverOwnedWorktree(options.repo, worktreeId, request.candidate_sha);
+      await withWorktree(options.repo, worktreeId, request.candidate_sha, async cwd => {
         const assertCurrent = async () => {
           await lease.assertCurrent();
           signal.throwIfAborted();
         };
         await assertCurrent();
         await consume(request, {
-          cwd, signal, fencingToken: lease.fencing_token, assertCurrent,
+          cwd, signal, fencingToken: lease.fencing_token, assertCurrent, recovering: previous !== undefined,
           fenced: write => lease.fenced(async () => { signal.throwIfAborted(); return write(); }),
         });
         await assertCurrent();
-      },
-    ));
+      });
+    });
+    await lease.fenced(async () => {
+      ledger.statuses![requestId] = 'completed';
+      await state.writeState(ledgerId, ledger);
+    });
   }
   return { state: result, ...names };
 }
@@ -183,7 +190,7 @@ export interface RemoteIdentity { candidateSha: string; commandId: string; clien
 type IdentityEcho = Pick<RemoteIdentity, 'candidateSha' | 'clientRequestId'>;
 export type RemoteIntentObservation = IdentityEcho & (
   | { state: 'running'; jobId?: string }
-  | { state: 'completed'; jobId?: string; exitCode: number; evidenceRef?: string }
+  | { state: 'completed'; jobId?: string; exitCode: number; evidenceRef?: string; buildId?: string }
   | { state: 'unknown'; reason?: string }
   | { state: 'not_found' }
 );
@@ -198,6 +205,7 @@ export interface RemoteIntent extends RemoteIdentity {
   remoteJobId: string | null;
   attempts: number;
   exitCode?: number;
+  buildId?: string;
   evidenceRef?: string;
   paused_from_stage?: RemoteIntentRequest['stage'];
   reason?: string;
@@ -288,7 +296,8 @@ async function advanceRemote(
     const remoteJobId = reply.jobId ?? current.remoteJobId;
     if (reply.state === 'running') return write('running', { attempts, remoteJobId });
     if (Number.isInteger(reply.exitCode) && reply.exitCode >= 0 && reply.exitCode <= 255) {
-      return write('completed', { attempts, remoteJobId, exitCode: reply.exitCode, evidenceRef: reply.evidenceRef });
+      return write('completed', { attempts, remoteJobId, exitCode: reply.exitCode, evidenceRef: reply.evidenceRef,
+        ...(reply.buildId === undefined ? {} : { buildId: reply.buildId }) });
     }
   }
   return write('paused', { attempts, paused_from_stage: stage, reason: 'Remote status unknown; manual reconciliation required' });

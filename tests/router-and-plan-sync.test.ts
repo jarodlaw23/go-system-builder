@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { cp, mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { assertCommandAllowed } from '../dist/engine/policy.js';
 import { loadEvidence, routeDesign, routeTest } from '../dist/engine/router.js';
 import { runDesign } from '../dist/engine/runner-design.js';
@@ -117,6 +118,39 @@ test('approval locks a real receipt spec and publishes stable plan_key tasks ato
   git('-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '--quiet', '-m', 'Change unapproved design');
   await assert.rejects(runDesign(repo, { tasks: [dependent], approval }, reopened), /design|stale/i);
   assert.equal((await reopened.get(dependent.plan_key)).approval.specRevision, specRevision);
+});
+
+test('design approval reclaims a task-store lease left by a dead writer', async t => {
+  const repo = await mkdtemp(join(tmpdir(), 'task-store-recovery-'));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: repo, USERPROFILE: repo };
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
+  git('init', '--quiet');
+  const designRef = 'design.md';
+  await writeFile(join(repo, designRef), '# Receipt design\n');
+  git('add', designRef);
+  git('-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Approve the design');
+  const approval = { designRef, specRevision: git('rev-parse', 'HEAD') };
+  const request = join(repo, 'request.json');
+  await writeFile(request, JSON.stringify({ approval, tasks: [task] }));
+
+  const leaseModule = new URL('../dist/engine/lease.js', import.meta.url).href;
+  const dead = spawnSync(process.execPath, ['--input-type=module', '-e',
+    'const { acquireLease } = await import(process.argv[1]); await acquireLease(process.cwd(), "local-tasks"); process.exit(73);',
+    leaseModule], { cwd: repo, env, encoding: 'utf8' });
+  assert.equal(dead.status, 73, dead.stderr);
+  const lease = join(repo, '.agent-runtime', 'leases', 'local-tasks');
+  assert((await stat(lease)).isDirectory());
+  await mkdir(join(repo, '.agent-runtime', 'tasks', 'writing'), { recursive: true });
+
+  const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
+  const approved = spawnSync(process.execPath, [cli, 'approve', '--request', request, '--project', repo],
+    { cwd: repo, env, encoding: 'utf8' });
+  assert.equal(approved.status, 0, approved.stderr);
+  assert.equal((await new LocalTaskBackend(repo).assertReady(task.plan_key)).approval.specRevision, approval.specRevision);
+  await assert.rejects(stat(lease), { code: 'ENOENT' });
+  assert.equal((await stat(join(repo, '.agent-runtime', 'tasks', 'tasks.json'))).mode & 0o777, 0o600);
 });
 
 test('protected policy rejects protected targets, release commands and opaque shells', () => {

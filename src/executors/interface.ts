@@ -1,3 +1,4 @@
+import { environmentSecrets, redactText } from '../adapters/process-tree.js';
 import type { ProcessOptions, ProcessResult } from '../adapters/process-tree.js';
 import type { GitLabConfig } from '../integrations/gitlab.js';
 
@@ -48,12 +49,13 @@ export interface ExecutionResult extends ProcessResult, Identity {
   transportUncertain?: true;
   pipelineId?: string;
   jobId?: string;
+  buildId?: string;
 }
 
 export type RemoteStatus = Identity & (
   | { state: 'not_found' }
   | { state: 'running'; jobId?: string; pipelineId?: string }
-  | { state: 'completed'; jobId?: string; pipelineId?: string; exitCode: number }
+  | { state: 'completed'; jobId?: string; pipelineId?: string; exitCode: number; buildId?: string }
   | { state: 'unknown'; reason: string }
 );
 
@@ -61,6 +63,17 @@ export interface ExecutionAdapter {
   execute(request: ExecutionRequest): Promise<ExecutionResult>;
   query?(request: ExecutionRequest, remoteId?: string): Promise<RemoteStatus>;
   cancel?(request: ExecutionRequest, remoteId?: string): Promise<boolean>;
+}
+
+export function safeExecutionId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.exec(value)?.[0] === value;
+}
+
+export function remoteBuildId(value: unknown): { buildId?: string } {
+  if (value === undefined || value === '') return {};
+  if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > 1024 || /[\x00-\x1f\x7f]/u.test(value) ||
+      redactText(value, environmentSecrets()) !== value) throw new Error('Invalid remote Build ID');
+  return { buildId: value };
 }
 
 export function executionIdentity(request: ExecutionRequest): Identity {

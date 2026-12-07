@@ -46,7 +46,7 @@ export async function remoteCheck(repo: string, runId: string, executor: SSHExec
       const result = await executor.execute(request);
       return { candidateSha: result.candidateSha, clientRequestId: result.clientRequestId,
         ...(result.transportUncertain || result.exitCode === null ? { state: 'unknown' as const }
-          : { state: 'completed' as const, exitCode: result.exitCode }) };
+          : { state: 'completed' as const, exitCode: result.exitCode, buildId: result.buildId }) };
     },
     async query(_, id) {
       const status = await executor.query(request, id);
@@ -61,12 +61,13 @@ export async function remoteCheck(repo: string, runId: string, executor: SSHExec
     if (!signal.aborted) intent = await runRemoteIntent(repo, runId, intentRequest, transport, fence);
   }
   return { candidateSha: intent.candidateSha, clientRequestId: intent.clientRequestId,
-    exitCode: intent.exitCode ?? null, jobId: intent.evidenceRef?.slice(4), signal: null, timedOut: signal.aborted && !input.signal?.aborted,
+    exitCode: intent.exitCode ?? null, jobId: intent.evidenceRef?.slice(4), buildId: intent.buildId,
+    signal: null, timedOut: signal.aborted && !input.signal?.aborted,
     aborted: input.signal?.aborted ?? false, stderr: intent.reason ?? '', stdout: JSON.stringify(intent),
     truncated: false, stdoutTruncated: false, transportUncertain: intent.status === 'completed' ? undefined : true as const };
 }
 
-export async function publishDelivery(repo: string, config: AgentConfig, planKey: string, state: DeliveryState,
+export async function publishDelivery(repo: string, config: Pick<AgentConfig, 'gitlab'>, planKey: string, state: DeliveryState,
   lease?: DeliveryContext['lease']): Promise<void> {
   if (!config.gitlab) return;
   if (!lease) return withLease(repo, state.runId, held => publishDelivery(repo, config, planKey, state, held));
@@ -77,15 +78,21 @@ export async function publishDelivery(repo: string, config: AgentConfig, planKey
   const backend = new GitLabTaskBackend(repo, config.gitlab);
   const item = await backend.get(planKey);
   if (!item || item.stage === 'stage:done') return;
-  const report = JSON.parse(await store.readArtifact(state.runId, 'result.json') ?? 'null');
-  const failed = state.paused_from_stage === 'Testing' && report?.tested_commit === state.candidateSha && report.status === 'failed';
+  const saved = JSON.parse(await store.readArtifact(state.runId, 'result.json') ?? 'null');
+  const report = saved?.tested_commit === state.candidateSha && (!state.requestId || saved.request_id === state.requestId) ? saved : undefined;
+  const failed = state.paused_from_stage === 'Testing' && report?.status === 'failed';
   const kind = (failed ? report.failure_kind : state.qa) ?? 'blocked';
   const stage = state.stage === 'AwaitingMerge' ? 'stage:ready-merge'
     : ['stale', 'product_defect', 'test_defect'].includes(kind) ? 'stage:rework' : 'stage:blocked';
-  const summary = report?.tested_commit === state.candidateSha && typeof report.summary === 'string'
-    ? report.summary : state.reason ?? '';
+  const summary = backend.redact(typeof report?.summary === 'string' ? report.summary : state.reason ?? '').slice(0, 1024);
+  const line = (value: unknown) => typeof value === 'string' ? backend.redact(value).replace(/[\r\n]+/g, ' ').slice(0, 128) : '';
+  const identity = report?.actual_runtime && report?.actual_model
+    ? `QA runtime/model: ${line(report.actual_runtime)} / ${line(report.actual_model)}` : '';
+  const acceptance = Array.isArray(report?.acceptance) ? report.acceptance.slice(0, 64)
+    .map((entry: { acceptance_id?: unknown; status?: unknown; producer?: unknown } | null) =>
+      `${line(entry?.acceptance_id)}: ${line(entry?.status)} (${line(entry?.producer)})`).join('\n').slice(0, 2048) : '';
   const body = state.stage === 'PausedDesign' ? await store.readArtifact(state.runId, 'design-conflict.md')
-    : `QA ${kind} · ${state.candidateSha} · ${state.stage}\n${summary}`;
+    : [`QA ${kind} · ${state.candidateSha} · ${state.stage}`, identity, acceptance, summary].filter(Boolean).join('\n');
   await lease.fenced(async () => {
     await backend.setStage(item.id, stage);
     if (body) await backend.postReply(item.id, kind, body);
@@ -327,7 +334,7 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
 }
 
 export async function beginDelivery(repo: string, config: AgentConfig, configHash: string, recipe: DeliveryRecipe,
-  execution: { runId?: string; requestId?: string; signal?: AbortSignal } = {}) {
+  execution: { runId?: string; requestId?: string; signal?: AbortSignal; recoverUnstarted?: boolean } = {}) {
   const { input, actions } = await deliveryRecipe(repo, config, recipe);
   const runId = execution.runId ?? randomUUID();
   const state = await runDelivery({ ...input, ...execution, runId, configHash, recipe }, actions);

@@ -12,8 +12,9 @@ workflow-verify:
   script:
     - |
       set -eu
+      # Match the project allowlist in the protected shared script.
       case "${VERIFY_COMMAND_ID:-}" in
-        verify) ;;
+        verify|self-check|fixed-e2e) ;;
         *) exit 64 ;;
       esac
       test "${#CANDIDATE_SHA}" -eq 40
@@ -24,6 +25,11 @@ workflow-verify:
         ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_-]*) exit 64 ;;
       esac
       test "${#CLIENT_REQUEST_ID}" -le 128
+      build_id=${WORKFLOW_BUILD_ID:-}
+      test "${#build_id}" -le 1024
+      case "$build_id" in
+        *[[:cntrl:]]*) exit 64 ;;
+      esac
 
       isolated=$(mktemp -d)
       trap 'rm -rf -- "$isolated"' EXIT
@@ -40,13 +46,14 @@ workflow-verify:
       (
         cd -- "$isolated/checkout"
         env -i PATH="$PATH" HOME="$isolated/home" GIT_CONFIG_NOSYSTEM=1 \
-          VERIFY_ARTIFACT_DIR="$isolated/reports" \
-          bash "$isolated/remote-verify.sh" "$CANDIDATE_SHA" "$CLIENT_REQUEST_ID"
+          VERIFY_ARTIFACT_DIR="$isolated/reports" WORKFLOW_BUILD_ID="$build_id" \
+          bash "$isolated/remote-verify.sh" "$CANDIDATE_SHA" "$CLIENT_REQUEST_ID" "$VERIFY_COMMAND_ID"
       ) > /dev/null 2>&1 || status=$?
 
       mkdir -m 700 workflow
-      printf '{"candidate_sha":"%s","client_request_id":"%s","verify_command_id":"%s","exit_code":%s}\n' \
-        "$CANDIDATE_SHA" "$CLIENT_REQUEST_ID" "$VERIFY_COMMAND_ID" "$status" > workflow/receipt.json
+      escaped_build_id=$(printf '%s' "$build_id" | sed 's/[\\"]/\\&/g')
+      printf '{"candidate_sha":"%s","client_request_id":"%s","verify_command_id":"%s","build_id":"%s","exit_code":%s}\n' \
+        "$CANDIDATE_SHA" "$CLIENT_REQUEST_ID" "$VERIFY_COMMAND_ID" "$escaped_build_id" "$status" > workflow/receipt.json
       # Only explicitly produced, already-redacted reports are published.
       for report in failure.txt junit.xml; do
         if [ -f "$isolated/reports/$report" ] && [ ! -L "$isolated/reports/$report" ] &&
