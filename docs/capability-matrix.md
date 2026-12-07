@@ -46,3 +46,14 @@
 | 原生 Claude CLI（智谱 GLM 网关）File-Out | 本机 `~/.claude/settings.json` 配置 `open.bigmodel.cn/api/anthropic` 并将 `sonnet` 映射至 `GLM-5.3-Flash[1M]` | 0 | 保持 `--restricted` 屏蔽不可信项目配置与 hooks，自动透传用户级 `ANTHROPIC_*` / `CLAUDE_CODE_*` 网关环境；真实返回通过 Schema 与身份核对的 File-Out（10.1 秒）。注：`claude` CLI 本地会拦截带 `[1M]` 后缀的未知模型名，改用映射别名 `sonnet` 可正常命中 `GLM-5.3-Flash[1M]`。 |
 | ZCode / GLM 独立客户端 | `command -v zcode` | 1 | 本机 Mac 尚未安装 `zcode`（`ENOENT`）；自定义 Node 启动器夹具已通过单测，原生 `zcode` 留待已安装主机实测。 |
 | 真实公司 GitLab / 215 SSH / OS 定时调度 | — | 未执行 | 8 项本地回环 HTTP 集成测试已全绿；真实隔离测试 GitLab、215 SSH 与定时调度留待 `fw-v0.4a` / `fw-v0.4b` 现场验收。 |
+
+## V0.4-ops 流式采集与运行控制实测记录
+
+2026-12-07（北京时间），分支 `codex/workflow-lightweight`，基线 `74344cb`（含 `redactText` 防破坏 JSON 容器括号修复），Node `v22.22.2`（macOS Intel 原生终端）。
+
+| 验证项 | 命令 / 配置 | 退出码 | 实测结果 |
+| --- | --- | ---: | --- |
+| 全量测试套件（含 `V0.4-ops` + 8 项 GitLab 回环 + 14 项故障注入 + 双原生流式 CLI） | `RUN_REAL_CLI_TESTS=1 REAL_CODEX_MODEL="gpt-6.2-sol" REAL_CLAUDE_MODEL="sonnet" npm test` | 0 | **85 通过、0 失败、0 跳过**（总耗时 60.7 秒）。 |
+| 原生 Codex 流式事件 + 私有 File-Out | `codex exec --json --output-last-message ...`（`gpt-6.2-sol`） | 0 | 真实返回 JSONL 流并通过 `result.schema.json` 与身份核对（28.3 秒）。 |
+| 原生 Claude CLI（智谱 GLM 网关）流式事件 + 增量 File-Out | `claude --print --restricted --output-format stream-json --verbose`（`sonnet` → `GLM-5.3-Flash[1M]`） | 0 | 含嵌套 `usage.output_tokens_details` 的终结 `result` 行经脱敏后完整解析并通过 Schema 核对（15.8 秒）。 |
+| `runs` / `logs -f` / `pause` / `steer` / `persist_session` / `project-ops` | 离线零 Token 集成测试 | 0 | 保留可编辑 worktree 草稿、人工插话不破坏 `config_hash`、续跑仍强制过 `StaticGating` 删测红线与写边界、独立 QA 双层硬禁 `persist_session` 全部通过。 |

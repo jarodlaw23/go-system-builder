@@ -260,7 +260,7 @@ test('Codex and Claude stream readable events, retain editable sessions only, an
       emit({ type: 'system', subtype: 'init', session_id: 'claude-session' });
       emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'Synthetic answer sk-proj-abcdefghijklmnop' }, { type: 'tool_use', name: 'Read' }] } });
       emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'a'.repeat(68000) }] } });
-      emit({ type: 'result', is_error: prompt === 'stream-error', result: JSON.stringify({ from: 'claude', data: 'x'.repeat(69000) }) });
+      emit({ type: 'result', is_error: prompt === 'stream-error', usage: { output_tokens_details: { reasoning_tokens: 0 }, input_tokens: 12 }, result: JSON.stringify({ from: 'claude', data: 'x'.repeat(69000) }) });
     }
     process.stderr.write('right before EOF');
   `);

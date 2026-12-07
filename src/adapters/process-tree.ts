@@ -62,7 +62,7 @@ export function redactText(value: string, secretValues: readonly string[] = []):
     .replace(/\b(Bearer|Basic)\s+[a-zA-Z0-9._~+/=-]+/gi, `$1 ${REDACTED}`)
     .replace(/:\/\/[^\s\/@:]+:[^\s\/@]+@/g, `://${REDACTED}@`)
     .replace(/\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|AKIA[A-Z0-9]{16})\b/g, REDACTED)
-    .replace(/(?<![\w-])(["']?[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;\]}]+)/gi, `$1"${REDACTED}"`);
+    .replace(/(?<![\w-])(["']?[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;[\]{}]+)/gi, `$1"${REDACTED}"`);
 }
 
 class Capture {
