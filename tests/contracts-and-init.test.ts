@@ -487,3 +487,76 @@ test('shorthand config enforces security and schema rejections', async t => {
     await assert.rejects(loadConfig({ projectRoot: root, globalPath }), expected);
   }
 });
+
+test('setup --dev --qa --auto-fix works zero-edit with init --minimal and 1-line overrides', async t => {
+  const home = await fixture(t);
+  const globalPath = join(home, '.config/agent-workflow/config.yaml');
+  const setup = configCli(home, [
+    'setup', '--path', globalPath, '--dev', 'codex:gpt-6.2-sol', '--qa', 'claude:sonnet', '--auto-fix',
+  ]);
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal((await stat(globalPath)).mode & 0o777, 0o600);
+  const data = await readData(globalPath) as Record<string, unknown>;
+  validateContract('agent-config', data);
+  assert.equal(data.default_profile, 'dev');
+  assert.equal(data.auto_fix, true);
+  const profiles = data.profiles as Record<string, Record<string, unknown>>;
+  assert.deepEqual(profiles.dev, {
+    model: 'gpt-6.2-sol', runtime: 'codex', agent_host: 'developer', tool_profile: 'dev-write',
+    execution_target: 'project-local', environment_target: 'isolated-project',
+  });
+  assert.deepEqual(profiles.fix, profiles.dev);
+  assert.deepEqual(profiles.qa, {
+    model: 'sonnet', runtime: 'claude', agent_host: 'developer', tool_profile: 'qa-readonly',
+    execution_target: 'project-local', environment_target: 'isolated-project',
+  });
+
+  // 1) Works zero-edit with fresh init --minimal project
+  const minimalRoot = join(home, 'minimal-app');
+  await mkdir(minimalRoot);
+  await writeFile(join(minimalRoot, 'package.json'), '{}\n');
+  const minimalInit = configCli(home, ['init', minimalRoot, '--minimal']);
+  assert.equal(minimalInit.status, 0, minimalInit.stderr);
+  const loadedMinimal = await loadConfig({ projectRoot: minimalRoot, globalPath });
+  assert.equal(loadedMinimal.config.profiles.dev.runtime, 'codex');
+  assert.equal(loadedMinimal.config.profiles.qa.runtime, 'claude');
+  assert.deepEqual(loadedMinimal.config.execution_targets['project-local'], {
+    kind: 'local', commands: { test: { binary_path: 'npm', args: ['test'] } },
+  });
+
+  // 2) Works with 1-line shorthand override inheriting global runtime/model
+  await writeFile(join(minimalRoot, '.workflow/project.yaml'), [
+    'qa: { where: ssh }',
+    'execution_targets:',
+    '  ssh-isolated:',
+    '    kind: ssh',
+    '    binary_path: ssh',
+    '    destination: tester@215.example.invalid',
+    '    verify_path: /opt/workflow/verify.sh',
+    '    status_path: /opt/workflow/status.sh',
+  ].join('\n'));
+  const loadedOverride = await loadConfig({ projectRoot: minimalRoot, globalPath });
+  assert.equal(loadedOverride.config.profiles.qa.runtime, 'claude');
+  assert.equal(loadedOverride.config.profiles.qa.model, 'sonnet');
+  assert.equal(loadedOverride.config.profiles.qa.execution_target, 'ssh-isolated');
+  assert.equal(loadedOverride.config.profiles.dev.execution_target, 'project-local');
+
+  // 3) Legacy explicit full config still loads cleanly alongside populated global config
+  const legacyRoot = join(home, 'legacy-app');
+  await mkdir(join(legacyRoot, '.workflow'), { recursive: true });
+  await writeFile(join(legacyRoot, '.workflow/project.yaml'), [
+    'profiles:',
+    '  dev: { model: gpt-6.2-sol, runtime: codex, agent_host: developer, tool_profile: dev-write, execution_target: local-demo, environment_target: isolated-project }',
+    '  qa: { model: sonnet, runtime: claude, agent_host: developer, tool_profile: qa-readonly, execution_target: local-demo, environment_target: isolated-project }',
+    'execution_targets:',
+    '  local-demo: { kind: local, commands: { test: { binary_path: npm, args: [test] } } }',
+  ].join('\n'));
+  const loadedLegacy = await loadConfig({ projectRoot: legacyRoot, globalPath });
+  assert.equal(loadedLegacy.config.profiles.dev.execution_target, 'local-demo');
+  assert.equal(loadedLegacy.config.profiles.qa.execution_target, 'local-demo');
+
+  // 4) Rejects malformed --dev spec
+  const bad = configCli(home, ['setup', '--force', '--path', globalPath, '--dev', 'invalid-no-colon']);
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /RUNTIME:MODEL/);
+});

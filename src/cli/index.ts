@@ -23,7 +23,7 @@ import { ops } from './ops.js';
 
 const usage = `agent-workflow doctor [--project DIR] [--global FILE] [--override FILE]
 agent-workflow validate CONTRACT FILE
-agent-workflow setup [--force] [--path FILE]
+agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix]
 agent-workflow init DIR [--dry-run] [--minimal]
 agent-workflow sync DIR [--dry-run]
 agent-workflow approve [--request FILE] | --merge --run ID
@@ -223,8 +223,14 @@ async function main([command, ...argv]: string[]): Promise<number> {
     return 0;
   }
   if (command === 'setup') {
-    const { values } = parseArgs({ args: argv, options: { force: { type: 'boolean' }, path: { type: 'string' } } });
-    console.log(`Created ${await setupGlobal(values.path, values.force)}\nNext: agent-workflow init <dir> --minimal`);
+    const { values } = parseArgs({ args: argv, options: {
+      force: { type: 'boolean' }, path: { type: 'string' },
+      dev: { type: 'string' }, qa: { type: 'string' }, 'auto-fix': { type: 'boolean' },
+    } });
+    const created = await setupGlobal(values.path, values.force, {
+      dev: values.dev, qa: values.qa, autoFix: values['auto-fix'] === true,
+    });
+    console.log(`Created ${created}\nNext: agent-workflow init <dir> --minimal`);
     return 0;
   }
   if (command === 'init' || command === 'sync') {

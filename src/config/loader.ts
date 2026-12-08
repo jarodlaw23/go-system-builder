@@ -144,14 +144,19 @@ function nonEmpty(value: unknown, label: string): string {
   return value;
 }
 
+export function ensureBuiltinRuntime(runtimes: RecordValue, runtime: string): void {
+  if (Object.hasOwn(runtimes, runtime)) return;
+  if (runtime === 'mock') runtimes.mock = { kind: 'mock' };
+  else if (shorthandRuntimes.has(runtime)) {
+    runtimes[runtime] = { kind: runtime, binary_path: process.platform === 'win32' ? `${runtime}.exe` : runtime };
+  }
+}
+
 function expandChecks(checks: unknown, executionTargets: RecordValue): void {
   if (!isRecord(checks)) throw new Error('Invalid checks: expected a mapping of command IDs');
   const commands: RecordValue = {};
   for (const [cmdId, spec] of Object.entries(checks)) {
-    if (Array.isArray(spec)) {
-      if (spec.length < 1 || spec.some(item => typeof item !== 'string')) {
-        throw new Error(`Invalid checks.${cmdId}: expected a non-empty [binary, ...args] array`);
-      }
+    if (Array.isArray(spec) && spec.length >= 1 && spec.every(item => typeof item === 'string')) {
       commands[cmdId] = { binary_path: spec[0], args: spec.slice(1) };
     } else if (isRecord(spec)) {
       commands[cmdId] = { ...spec };
@@ -187,33 +192,27 @@ function expandShorthand(raw: RecordValue): RecordValue {
     if (!isRecord(spec)) throw new Error(`Expected object for shorthand ${role}`);
     for (const k of Object.keys(spec)) if (!shorthandKeys.has(k)) throw new Error(`Unknown shorthand key in ${role}: ${k}`);
     if (role === 'qa' && spec.persist_session === true) throw new Error('Independent QA cannot enable persist_session');
-    const runtime = nonEmpty(spec.runtime, `Shorthand ${role}.runtime`);
-    const model = nonEmpty(spec.model, `Shorthand ${role}.model`);
-    if (!Object.hasOwn(runtimes, runtime)) {
-      if (runtime === 'mock') runtimes.mock = { kind: 'mock' };
-      else if (shorthandRuntimes.has(runtime)) {
-        runtimes[runtime] = { kind: runtime, binary_path: process.platform === 'win32' ? `${runtime}.exe` : runtime };
-      }
-    }
-    const where = typeof (spec.where ?? 'local') === 'string' ? (spec.where ?? 'local') as string
-      : (() => { throw new Error(`Shorthand ${role}.where must be a string`); })();
+    const prev = isRecord(profiles[role]) ? profiles[role] : undefined;
+    const runtime = nonEmpty(spec.runtime ?? prev?.runtime, `Shorthand ${role}.runtime`);
+    const model = nonEmpty(spec.model ?? prev?.model, `Shorthand ${role}.model`);
+    ensureBuiltinRuntime(runtimes, runtime);
+    const where = nonEmpty(spec.where ?? prev?.execution_target ?? 'local', `Shorthand ${role}.where`);
     const targetName = Object.hasOwn(targetAliases, where) ? targetAliases[where]! : where;
     if (targetName === 'project-local' && !Object.hasOwn(executionTargets, 'project-local')) {
       throw new Error(`Shorthand ${role}.where="local" requires checks or execution_targets.project-local`);
     }
-    const hostName = typeof (spec.host ?? 'developer') === 'string' ? (spec.host ?? 'developer') as string
-      : (() => { throw new Error(`Shorthand ${role}.host must be a string`); })();
+    const hostName = nonEmpty(spec.host ?? prev?.agent_host ?? 'developer', `Shorthand ${role}.host`);
     if (hostName === 'developer' && !Object.hasOwn(agentHosts, 'developer')) agentHosts.developer = { kind: 'local' };
     const toolProfile = role === 'qa' ? 'qa-readonly' : 'dev-write';
-    if (!Object.hasOwn(toolProfiles, toolProfile)) {
-      toolProfiles[toolProfile] = { allowed_tools: role === 'qa' ? [] : ['workspace-write'] };
-    }
-    const envName = spec.build_id !== undefined ? `isolated-${role}` : 'isolated-project';
+    if (!Object.hasOwn(toolProfiles, toolProfile)) toolProfiles[toolProfile] = { allowed_tools: role === 'qa' ? [] : ['workspace-write'] };
+    const envName = spec.build_id !== undefined ? `isolated-${role}`
+      : (typeof prev?.environment_target === 'string' ? prev.environment_target : 'isolated-project');
     if (spec.build_id !== undefined) environmentTargets[envName] = localEnvironment(nonEmpty(spec.build_id, `Shorthand ${role}.build_id`));
     else if (!Object.hasOwn(environmentTargets, envName)) environmentTargets[envName] = localEnvironment('local-project');
+    const persist = spec.persist_session ?? prev?.persist_session;
     profiles[role] = {
       model, runtime, agent_host: hostName, tool_profile: toolProfile, execution_target: targetName,
-      environment_target: envName, ...(role !== 'qa' && spec.persist_session !== undefined ? { persist_session: spec.persist_session } : {}),
+      environment_target: envName, ...(role !== 'qa' && persist !== undefined ? { persist_session: persist } : {}),
     };
   }
   if (effective.dev !== undefined && effective.fix === undefined && !Object.hasOwn(profiles, 'fix')) {

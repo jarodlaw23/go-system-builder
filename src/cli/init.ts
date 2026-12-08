@@ -4,7 +4,7 @@ import { hostname, userInfo } from 'node:os';
 import { basename, delimiter, dirname, join, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
-import { defaultGlobalConfig, localEnvironment, type AgentConfig } from '../config/loader.js';
+import { defaultGlobalConfig, ensureBuiltinRuntime, localEnvironment, type AgentConfig } from '../config/loader.js';
 import { validateContract } from '../contracts/validator.js';
 
 const frameworkRoot = fileURLToPath(new URL('../../', import.meta.url));
@@ -224,10 +224,25 @@ export async function initProject(projectDir: string, options: InitOptions): Pro
   return changes.map(({ path, action }) => ({ path, action }));
 }
 
-async function setupConfig(): Promise<AgentConfig> {
+export interface SetupOptions { dev?: string; qa?: string; autoFix?: boolean }
+
+const cliKinds = ['codex', 'claude', 'agy', 'zcode'] as const;
+
+function parseRoleSpec(raw: string, flag: string) {
+  const index = raw.indexOf(':');
+  const runtime = index > 0 ? raw.slice(0, index).trim() : '';
+  const model = index > 0 ? raw.slice(index + 1).trim() : '';
+  if (!runtime || !model) throw new Error(`${flag} must use RUNTIME:MODEL format`);
+  if (runtime !== 'mock' && !cliKinds.includes(runtime as (typeof cliKinds)[number])) {
+    throw new Error(`Unsupported runtime in ${flag}: ${runtime}`);
+  }
+  return { runtime, model };
+}
+
+async function setupConfig(options: SetupOptions = {}): Promise<AgentConfig> {
   const runtimes: AgentConfig['runtimes'] = { mock: { kind: 'mock' } };
   const directories = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
-  for (const kind of ['codex', 'claude', 'agy', 'zcode'] as const) {
+  for (const kind of cliKinds) {
     const executable = process.platform === 'win32' ? `${kind}.exe` : kind;
     for (const directory of directories) {
       const candidate = join(directory, executable);
@@ -238,7 +253,7 @@ async function setupConfig(): Promise<AgentConfig> {
       }
     }
   }
-  return {
+  const config: AgentConfig = {
     default_profile: 'demo', dispatcher_host: hostname(), allowed_trigger_users: [userInfo().username], runtimes,
     profiles: { demo: { model: 'receipt-fixture', runtime: 'mock', agent_host: 'developer', tool_profile: 'no-tools',
       execution_target: 'deterministic-mock', environment_target: 'isolated-demo' } },
@@ -248,9 +263,30 @@ async function setupConfig(): Promise<AgentConfig> {
     execution_targets: { 'deterministic-mock': { kind: 'mock' } },
     environment_targets: { 'isolated-demo': localEnvironment('synthetic-demo') },
   };
+  if (options.dev === undefined && options.qa === undefined && !options.autoFix) return config;
+
+  config.execution_targets['project-local'] = { kind: 'local', commands: {} };
+  config.environment_targets['isolated-project'] = localEnvironment('local-project');
+  for (const role of ['dev', 'qa'] as const) {
+    const raw = options[role];
+    if (raw === undefined) continue;
+    const { runtime, model } = parseRoleSpec(raw, `--${role}`);
+    ensureBuiltinRuntime(config.runtimes, runtime);
+    const profile = {
+      model, runtime, agent_host: 'developer', tool_profile: role === 'qa' ? 'qa-readonly' : 'dev-write',
+      execution_target: 'project-local', environment_target: 'isolated-project',
+    };
+    config.profiles[role] = profile;
+    if (role === 'dev') {
+      config.profiles.fix = { ...profile };
+      config.default_profile = 'dev';
+    }
+  }
+  if (options.autoFix) config.auto_fix = true;
+  return config;
 }
 
-export async function setupGlobal(pathOption?: string, force = false): Promise<string> {
+export async function setupGlobal(pathOption?: string, force = false, options: SetupOptions = {}): Promise<string> {
   const defaults = defaultGlobalConfig();
   const path = pathOption === undefined ? defaults.path : resolve(pathOption);
   // Trust the selected home and platform temp roots; check each managed component beneath them.
@@ -267,7 +303,7 @@ export async function setupGlobal(pathOption?: string, force = false): Promise<s
   const alreadyExists = () => new Error(`Config already exists: ${path}. Use --force to replace it.`);
   if (exists && !force) throw alreadyExists();
   if (exists && !exists.isFile()) throw new Error(`Expected an ordinary file: ${path}`);
-  const config = await setupConfig();
+  const config = await setupConfig(options);
   validateContract('agent-config', config);
   await targetParent(root, managed, true, 0o700);
   const scratch = await mkdtemp(join(parent, '.agent-workflow-setup-'));
