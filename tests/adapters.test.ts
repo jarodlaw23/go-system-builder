@@ -142,6 +142,10 @@ test('Codex and Antigravity use fixed write modes only for opted-in development 
         assert.equal(args[args.indexOf(flag) + 1], writeMode);
         assert.ok(!args.includes('--dangerously-skip-permissions'));
         assert.ok(!args.includes('--dangerously-bypass-approvals-and-sandbox'));
+        if (kind === 'codex') {
+          assert.ok(!args.includes('shell_tool'));
+          assert.ok(!args.includes('unified_exec'));
+        }
       }
       for (const stage of ['design', 'test', 'review'] as const) {
         await assert.rejects(adapter.run({ ...request, stage, toolProfile: writeProfile }), /develop\/fix/);
@@ -149,6 +153,10 @@ test('Codex and Antigravity use fixed write modes only for opted-in development 
         assert.equal(response.exitCode, 0);
         const args = JSON.parse(response.fileOut!) as string[];
         assert.equal(args[args.indexOf(flag) + 1], readMode);
+        if (kind === 'codex') {
+          assert.equal(args[args.indexOf('shell_tool') - 1], '--disable');
+          assert.equal(args[args.indexOf('unified_exec') - 1], '--disable');
+        }
       }
       await assert.rejects(adapter.run({
         ...request, cwd: project, worktreeRoot: project, stage: 'develop', toolProfile: writeProfile,
@@ -157,6 +165,33 @@ test('Codex and Antigravity use fixed write modes only for opted-in development 
         ...request, cwd: project, stage: 'develop', toolProfile: writeProfile,
       }), /cwd/);
     }
+    const claudeAdapter = createAgentAdapter('claude');
+    const claudeReq = {
+      cwd, worktreeRoot: cwd, model: 'sonnet',
+      prompt: 'Test task', outputPath: join(fixture, 'private-output.json'), timeoutMs: 5_000,
+      runtime: { kind: 'claude' as const, node_script_path: script },
+    };
+    for (const stage of ['develop', 'fix'] as const) {
+      const response = await claudeAdapter.run({ ...claudeReq, stage, toolProfile: { allowed_tools: ['workspace-write'] } });
+      assert.equal(response.exitCode, 0);
+      const args = JSON.parse(response.fileOut!) as string[];
+      assert.equal(args[args.indexOf('--tools') + 1], 'Read,Edit,Write,Glob,Grep');
+      assert.equal(args[args.indexOf('--permission-mode') + 1], 'acceptEdits');
+      assert.ok(!args.includes('--dangerously-skip-permissions'));
+    }
+    for (const stage of ['design', 'test', 'review'] as const) {
+      await assert.rejects(claudeAdapter.run({
+        ...claudeReq, stage, toolProfile: { allowed_tools: ['workspace-write'] },
+      }), /develop\/fix/);
+    }
+    await assert.rejects(claudeAdapter.run({
+      ...claudeReq, cwd: project, worktreeRoot: project, stage: 'develop', toolProfile: { allowed_tools: ['workspace-write'] },
+    }), /worktree/i);
+    const claudeQa = await claudeAdapter.run({ ...claudeReq, stage: 'test', toolProfile: { allowed_tools: [] } });
+    assert.equal(claudeQa.exitCode, 0);
+    const qaArgs = JSON.parse(claudeQa.fileOut!) as string[];
+    assert.equal(qaArgs[qaArgs.indexOf('--tools') + 1], '');
+    assert.ok(!qaArgs.includes('--permission-mode'));
     await assert.rejects(createAgentAdapter('agy').run({
       cwd, worktreeRoot: cwd, model: 'fixture model', stage: 'test',
       prompt: 'Test task', outputPath: join(fixture, 'private-output.json'), timeoutMs: 5000,

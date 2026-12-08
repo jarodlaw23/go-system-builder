@@ -14,8 +14,7 @@ export class CodexAdapter implements AgentAdapter {
           '--config', 'sandbox_workspace_write.network_access=false',
           '--config', 'sandbox_workspace_write.exclude_tmpdir_env_var=true',
           '--config', 'sandbox_workspace_write.exclude_slash_tmp=true',
-        ] : []),
-        '--disable', 'shell_tool', '--disable', 'unified_exec',
+        ] : ['--disable', 'shell_tool', '--disable', 'unified_exec']),
         '--color', 'never', '--model', request.model, '--output-last-message', output, '-'
       ],
       stdin: request.prompt, from: 'file'

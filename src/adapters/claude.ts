@@ -3,7 +3,7 @@ import { lstat, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentAdapter, AgentRequest, AgentResult } from './interface.js';
-import { retainSession, runNative } from './native.js';
+import { nativeWriteAllowed, retainSession, runNative } from './native.js';
 
 async function claudeProviderEnv(): Promise<NodeJS.ProcessEnv | undefined> {
   // --restricted ignores ~/.claude/settings.json; forward only provider env keys without enabling hooks.
@@ -29,12 +29,14 @@ export class ClaudeAdapter implements AgentAdapter {
   async run(request: AgentRequest): Promise<AgentResult> {
     const retain = retainSession(request);
     if (request.runtime.args?.length) throw new Error('Claude uses fixed arguments; use GenericCli for a custom launcher');
+    const writable = request.toolProfile.allowed_tools.includes('workspace-write') ? await nativeWriteAllowed(request) : false;
+    const tools = writable ? ['Read', 'Edit', 'Write', 'Glob', 'Grep'] : request.toolProfile.allowed_tools;
     const env = await claudeProviderEnv();
     return runNative(request, () => ({
       args: [
         '--print', '--restricted', '--strict-mcp-config', '--no-chrome', ...(retain ? [] : ['--no-session-persistence']),
-        '--disable-slash-commands', '--tools', request.toolProfile.allowed_tools.join(','),
-        '--model', request.model, '--output-format', 'stream-json', '--verbose'
+        '--disable-slash-commands', ...(writable ? ['--permission-mode', 'acceptEdits'] : []),
+        '--tools', tools.join(','), '--model', request.model, '--output-format', 'stream-json', '--verbose'
       ],
       stdin: request.prompt, env, from: 'stdout'
     }));
