@@ -1,6 +1,13 @@
 # 通用多 Agent 框架架构蓝图
 
-本文收录 v3.0 终审的架构、11 张 Mermaid 图、目标目录与关键契约。目标结构涵盖后续里程碑，实施范围和验收以[现行执行计划](../plans/active-v0-execution-plan.md)为准。定稿取舍见 [ADR-001](../decisions/ADR-001-core-decisions.md)，原始签字版见 [v3.0 终审计划](../plans/2026-12-06-final-execution-plan-v3.md)。
+本文收录 v3.0 终审的架构、11 张 Mermaid 图、目标目录与关键契约。目标结构涵盖后续里程碑，实施范围和验收以[现行执行计划](../plans/active-v0-execution-plan.md)为准。定稿取舍见 [ADR-001](../decisions/ADR-001-core-decisions.md) 与增量演进 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)，原始签字版见 [v3.0 终审计划](../plans/2026-12-06-final-execution-plan-v3.md)。
+
+> **当前架构演进增补（相对下方 v3.0 终审基线，详见 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)）**：
+> 1. **顶层对话总控层**：新增第 7、8 套双宿主 Skill——[project-orchestrator](../../.agents/skills/project-orchestrator/SKILL.md)（结合 [AGENTS.md](../../AGENTS.md) 默认自动路由，分流新功能与 `bug_fix` 快捷流、纯人话汇报）与 [project-ops](../../.agents/skills/project-ops/SKILL.md)。
+> 2. **两层极简配置**：支持 `agent-workflow setup --dev --qa --auto-fix` 全局默认与项目 10 行简写语法糖（`dev`/`qa`/`fix`/`checks`），内存展开后仍 100% 过六维 Schema 与 `qa-readonly` 校验。
+> 3. **运行透明化与可控介入**：增加 `runs` / `logs -f` 脱敏流式日志、`pause` 保留草稿与独立 `steer` 纠偏、`persist_session` 开发可选与 QA 双层硬禁。
+> 4. **内网 GitLab 与两段合前门禁**：支持 RFC1918 私网 HTTP 显式开关 `allow_insecure_http: true`；本地默认核对 `refs/agent-workflow/runs/<runId>`；GitLab `approve --merge` 明确区分 `ready_to_merge` 与 `merged`。
+> 5. **体量护栏调整**：`src/` 非测试 TS 护栏由 `≤ 5,000 行` 调整为 `≤ 6,000 行`（当前 `5,800` 行），运行期依赖维持 `ajv`、`ajv-formats`、`yaml` 三项不变。
 
 ## 一、顶层架构定位与核心设计定稿
 
