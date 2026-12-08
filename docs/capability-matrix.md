@@ -57,3 +57,14 @@
 | 原生 Codex 流式事件 + 私有 File-Out | `codex exec --json --output-last-message ...`（`gpt-6.2-sol`） | 0 | 真实返回 JSONL 流并通过 `result.schema.json` 与身份核对（28.3 秒）。 |
 | 原生 Claude CLI（智谱 GLM 网关）流式事件 + 增量 File-Out | `claude --print --restricted --output-format stream-json --verbose`（`sonnet` → `GLM-5.3-Flash[1M]`） | 0 | 含嵌套 `usage.output_tokens_details` 的终结 `result` 行经脱敏后完整解析并通过 Schema 核对（15.8 秒）。 |
 | `runs` / `logs -f` / `pause` / `steer` / `persist_session` / `project-ops` | 离线零 Token 集成测试 | 0 | 保留可编辑 worktree 草稿、人工插话不破坏 `config_hash`、续跑仍强制过 `StaticGating` 删测红线与写边界、独立 QA 双层硬禁 `persist_session` 全部通过。 |
+
+## V0.4a 内网真实 GitLab 联调实测记录（阶段 1）
+
+2026-12-08（北京时间），隔离测试仓 `http://172.16.88.152:9999/hkbcs/workflow-demo`，框架基线 `fdada3b`（`allow_insecure_http: true`，触发白名单用户 `jarod.luo`）。
+
+| 验证项 | 实测动作 | 结果 |
+| --- | --- | --- |
+| 基线测试与 `plan_key` 幂等建单 | `main` 跑 4 项演示测试后连续执行两次 `agent-workflow approve` | 4 项基线测试全过；GitLab 仅建 2 个 Issue（`#1 FIN-DEMO-01`、`#2 FIN-DEMO-02`），二次审批幂等复用零重复。 |
+| 评论触发、异构 QA 与防重防自激 | 在 `#1` 发 `/agent test profile=qa` 并连跑两次 `dispatch --once` | Claude `sonnet`（GLM-5.3-Flash）在候选 `d7102ed` 上通过 2 项固定 E2E 并自动回写报告与切换标签；二次轮询中触发评论返回 `duplicate`、工作流回写返回 `ignored`，QA 仅执行一次。 |
+| 两段合并门禁与下游解锁 | MR `!1` 合并前后分别执行 `approve --merge` | 合并前返回 `ready_to_merge` 并保持 `AwaitingMerge`；MR 合并（`6282094`）后再确认转 `Done`，`#1` 自动切 `stage:done`，下游 `#2` 通过依赖检查解锁。 |
+| 尚未现场实跑项 | — | MR 补推触发 `stale`、215 SSH 远端测试、GitLab CI Runner 与 `launchd` 定时轮询留待后续按需实测。 |

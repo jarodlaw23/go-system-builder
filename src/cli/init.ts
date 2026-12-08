@@ -4,9 +4,8 @@ import { hostname, userInfo } from 'node:os';
 import { basename, delimiter, dirname, join, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
-import { defaultGlobalConfig, type AgentConfig } from '../config/loader.js';
+import { defaultGlobalConfig, localEnvironment, type AgentConfig } from '../config/loader.js';
 import { validateContract } from '../contracts/validator.js';
-import type { EnvironmentTarget } from '../types/index.js';
 
 const frameworkRoot = fileURLToPath(new URL('../../', import.meta.url));
 const runtimeRule = '/.agent-runtime/';
@@ -122,22 +121,6 @@ function ignoreAddition(content: Buffer): Buffer | undefined {
   if (lastRule && !lastRule.startsWith('!')) return undefined;
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
   return Buffer.from(`${content.length && !text.endsWith('\n') ? eol : ''}${runtimeRule}${eol}`);
-}
-
-function localEnvironment(buildId: string): EnvironmentTarget {
-  const version = () => ({ command: 'node', args: ['--version'] });
-  const script = [
-    'const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));',
-    'Object.assign(env, { GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0",',
-    '  GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" });',
-    'const candidate_sha = require("node:child_process").execFileSync("git",',
-    '  ["rev-parse", "--verify", "HEAD^{commit}"], { encoding: "utf8", env }).trim();',
-    'console.log(JSON.stringify({ candidate_sha, build_id: process.argv[1] }));',
-  ].join('\n');
-  return { kind: 'isolated_test', expected_build_id: buildId,
-    prepare: version(), reset_data: version(), teardown: version(),
-    verify_identity: { command: 'node', args: ['--input-type=commonjs', '-e', script, buildId] },
-  };
 }
 
 async function minimalProject(root: string): Promise<Buffer> {

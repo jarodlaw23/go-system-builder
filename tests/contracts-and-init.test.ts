@@ -34,6 +34,8 @@ const { budgets } = await readData('config/defaults.yaml') as { budgets: Record<
 const config = { ...agentExamples, ...projectExamples };
 const opsPaths = ['.agents/skills/project-ops/SKILL.md', '.agents/skills/project-ops/agents/openai.yaml',
   '.claude/skills/project-ops/SKILL.md'];
+const orchestratorPaths = ['.agents/skills/project-orchestrator/SKILL.md',
+  '.agents/skills/project-orchestrator/agents/openai.yaml', '.claude/skills/project-orchestrator/SKILL.md'];
 
 const cases: [ContractName, unknown, unknown][] = [
   ['task', { ...task, test_diff_justification: { spec_revision: sha, design_ref: 'docs/design.md', reason: 'Approved correction' } },
@@ -152,6 +154,11 @@ test('init dry-run is read-only and init fills missing business and framework fi
   assert.match(metadata, /^  allow_implicit_invocation: false$/m);
   assert.match(claude, /^disable-model-invocation: true$/m);
   assert.match(claude, /\.agents\/skills\/project-ops\/SKILL\.md/);
+  const [orch, orchMeta, orchClaude] = await Promise.all(orchestratorPaths.map(path => readFile(join(root, path), 'utf8')));
+  assert.match(orch, /^name: project-orchestrator$/m);
+  assert.match(orchMeta, /^  allow_implicit_invocation: false$/m);
+  assert.match(orchClaude, /^disable-model-invocation: true$/m);
+  assert.match(orchClaude, /\.agents\/skills\/project-orchestrator\/SKILL\.md/);
   const globalPath = join(root, 'global.json');
   await writeFile(globalPath, '{}');
   assert.equal((await loadConfig({ projectRoot: root, globalPath })).config.default_profile, 'demo');
@@ -173,11 +180,11 @@ test('init and sync preserve existing business configuration while replacing onl
   for (const [path, value] of Object.entries(entries)) await writeFile(join(root, path), value);
   const managed = join(root, '.agents/skills/project-dev/SKILL.md');
   await writeFile(managed, 'drift');
-  await Promise.all(opsPaths.map(path => writeFile(join(root, path), 'ops drift')));
+  await Promise.all([...opsPaths, ...orchestratorPaths].map(path => writeFile(join(root, path), 'ops drift')));
   await initProject(root, { mode: 'sync' });
   for (const [path, value] of Object.entries(entries)) assert.equal(await readFile(join(root, path), 'utf8'), value);
   assert.notEqual(await readFile(managed, 'utf8'), 'drift');
-  for (const path of opsPaths) {
+  for (const path of [...opsPaths, ...orchestratorPaths]) {
     assert.equal(await readFile(join(root, path), 'utf8'), await readFile(path, 'utf8'));
   }
 
@@ -305,7 +312,7 @@ for (const stack of [
     } }).execute({ projectRoot, commandId: 'verify', candidateSha, clientRequestId: 'verify', timeoutMs: 5000 });
     assert.equal(identity.exitCode, 0, identity.stderr);
     assert.deepEqual(JSON.parse(identity.stdout), { candidate_sha: candidateSha, build_id: local.expected_build_id });
-    for (const path of ['AGENTS.md', 'CLAUDE.md', '.agents/skills/project-design/SKILL.md', ...opsPaths,
+    for (const path of ['AGENTS.md', 'CLAUDE.md', '.agents/skills/project-design/SKILL.md', ...opsPaths, ...orchestratorPaths,
       '.agents/references/security-review.md', 'templates/implementation-plan.md']) {
       assert.equal(await readFile(join(projectRoot, path), 'utf8'), await readFile(path, 'utf8'));
     }
@@ -383,4 +390,100 @@ test('prompt builder refuses probable secrets before the runtime sees them', () 
     configHash: 'b'.repeat(64), runtime: 'mock', model: 'fixture', host: 'local',
     allowedTools: [], expectedBuildId: 'synthetic',
   }), /sensitive data/);
+});
+
+test('shorthand config expands a 10-line project file into a validated six-dimensional config', async t => {
+  const root = await fixture(t);
+  await mkdir(join(root, '.workflow'));
+  const globalPath = join(root, 'global.yaml');
+  await writeFile(globalPath, '{}\n');
+  await writeFile(join(root, '.workflow/project.yaml'), [
+    'dev: { runtime: codex, model: gpt-6.2-sol, where: local }',
+    'qa:  { runtime: claude, model: sonnet, where: local }',
+    'auto_fix: true',
+    'checks:',
+    '  self-check: ["npm", "test"]',
+    '  fixed-e2e: ["node", "--test", "tests/e2e.test.ts"]',
+  ].join('\n'));
+  const { config: expanded } = await loadConfig({ projectRoot: root, globalPath });
+  assert.equal(expanded.default_profile, 'dev');
+  assert.equal(expanded.auto_fix, true);
+  assert.equal(expanded.dispatcher_host, hostname());
+  assert.deepEqual(expanded.allowed_trigger_users, [userInfo().username]);
+  assert.deepEqual(expanded.profiles.dev, {
+    model: 'gpt-6.2-sol', runtime: 'codex', agent_host: 'developer', tool_profile: 'dev-write',
+    execution_target: 'project-local', environment_target: 'isolated-project',
+  });
+  assert.deepEqual(expanded.profiles.fix, expanded.profiles.dev);
+  assert.deepEqual(expanded.profiles.qa, {
+    model: 'sonnet', runtime: 'claude', agent_host: 'developer', tool_profile: 'qa-readonly',
+    execution_target: 'project-local', environment_target: 'isolated-project',
+  });
+  assert.deepEqual(expanded.tool_profiles['qa-readonly'], { allowed_tools: [] });
+  assert.deepEqual(expanded.tool_profiles['dev-write'], { allowed_tools: ['workspace-write'] });
+  const localEnv = expanded.environment_targets['isolated-project'];
+  assert.equal(localEnv.kind, 'isolated_test');
+  await git(root, ['init', '--quiet']);
+  await git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgsign=false', 'commit', '--quiet', '--allow-empty', '-m', 'Fixture']);
+  const candidateSha = await headSha(root);
+  const identity = await new LocalExecutor({ kind: 'local', commands: {
+    verify: { binary_path: localEnv.verify_identity.command, args: localEnv.verify_identity.args },
+  } }).execute({ projectRoot: root, commandId: 'verify', candidateSha, clientRequestId: 'verify', timeoutMs: 5000 });
+  assert.equal(identity.exitCode, 0, identity.stderr);
+  assert.deepEqual(JSON.parse(identity.stdout), { candidate_sha: candidateSha, build_id: localEnv.expected_build_id });
+});
+
+test('shorthand config merges global defaults with project overrides and updates config_hash', async t => {
+  const root = await fixture(t);
+  await mkdir(join(root, '.workflow'));
+  const globalPath = join(root, 'global.yaml');
+  await writeFile(globalPath, [
+    'dev: { runtime: codex, model: gpt-6.2-sol, where: local }',
+    'qa:  { runtime: claude, model: sonnet, where: local }',
+    'execution_targets:',
+    '  ssh-isolated:',
+    '    kind: ssh',
+    '    binary_path: ssh',
+    '    destination: tester@215.example.invalid',
+    '    verify_path: /opt/workflow/verify.sh',
+    '    status_path: /opt/workflow/status.sh',
+  ].join('\n'));
+  await writeFile(join(root, '.workflow/project.yaml'), 'checks: { test: ["npm", "test"] }\n');
+  const localLoaded = await loadConfig({ projectRoot: root, globalPath });
+  assert.equal(localLoaded.config.profiles.dev.execution_target, 'project-local');
+  assert.equal(localLoaded.config.profiles.qa.execution_target, 'project-local');
+
+  await writeFile(join(root, '.workflow/project.yaml'), [
+    'qa: { where: ssh }',
+    'checks: { test: ["npm", "test"] }',
+  ].join('\n'));
+  const sshLoaded = await loadConfig({ projectRoot: root, globalPath });
+  assert.equal(sshLoaded.config.profiles.dev.execution_target, 'project-local');
+  assert.equal(sshLoaded.config.profiles.qa.execution_target, 'ssh-isolated');
+  assert.equal(sshLoaded.config.profiles.qa.model, 'sonnet');
+  assert.notEqual(sshLoaded.config_hash, localLoaded.config_hash);
+});
+
+test('shorthand config enforces security and schema rejections', async t => {
+  const root = await fixture(t);
+  await mkdir(join(root, '.workflow'));
+  const globalPath = join(root, 'global.yaml');
+  await writeFile(globalPath, '{}\n');
+  const cases: [string, RegExp][] = [
+    ['qa: { runtime: claude, model: sonnet, persist_session: true }\nchecks: { test: ["npm", "test"] }\n',
+      /Independent QA cannot enable persist_session/],
+    ['dev: { runtime: codex, model: gpt-6.2-sol, modle: typo }\nchecks: { test: ["npm", "test"] }\n',
+      /Unknown shorthand key in dev: modle/],
+    ['dev: { runtime: codex, model: gpt-6.2-sol }\nchecks: { test: [] }\n',
+      /Invalid checks\.test/],
+    ['dev: { runtime: codex, model: gpt-6.2-sol, where: local }\n',
+      /requires checks or execution_targets\.project-local/],
+    ['qa: { runtime: claude, model: sonnet, where: ssh }\nchecks: { test: ["npm", "test"] }\n',
+      /unknown execution_target/],
+  ];
+  for (const [body, expected] of cases) {
+    await writeFile(join(root, '.workflow/project.yaml'), body);
+    await assert.rejects(loadConfig({ projectRoot: root, globalPath }), expected);
+  }
 });

@@ -12,6 +12,7 @@
 !/.agents/skills/project-review/
 !/.agents/skills/project-compound/
 !/.agents/skills/project-ops/
+!/.agents/skills/project-orchestrator/
 /.agents/skills/project-*/*
 !/.agents/skills/project-*/SKILL.md
 !/.agents/skills/project-*/agents/
@@ -28,6 +29,7 @@
 !/.claude/skills/project-review/
 !/.claude/skills/project-compound/
 !/.claude/skills/project-ops/
+!/.claude/skills/project-orchestrator/
 /.claude/skills/project-*/*
 !/.claude/skills/project-*/SKILL.md
 /.codex/

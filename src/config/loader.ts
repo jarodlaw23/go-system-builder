@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { homedir, hostname } from 'node:os';
+import { homedir, hostname, userInfo } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
@@ -117,8 +117,120 @@ export async function loadTaskBackendConfig(options: ConfigOptions): Promise<Pic
   return { gitlab };
 }
 
+export function localEnvironment(buildId: string): EnvironmentTarget {
+  const version = () => ({ command: 'node', args: ['--version'] });
+  const script = [
+    'const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));',
+    'Object.assign(env, { GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0",',
+    '  GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" });',
+    'const candidate_sha = require("node:child_process").execFileSync("git",',
+    '  ["rev-parse", "--verify", "HEAD^{commit}"], { encoding: "utf8", env }).trim();',
+    'console.log(JSON.stringify({ candidate_sha, build_id: process.argv[1] }));',
+  ].join('\n');
+  return { kind: 'isolated_test', expected_build_id: buildId,
+    prepare: version(), reset_data: version(), teardown: version(),
+    verify_identity: { command: 'node', args: ['--input-type=commonjs', '-e', script, buildId] },
+  };
+}
+
+const shorthandRoles = ['dev', 'qa', 'fix'] as const;
+const shorthandKeys = new Set(['runtime', 'model', 'where', 'host', 'persist_session', 'build_id']);
+const shorthandRuntimes = new Set(['codex', 'claude', 'agy', 'zcode']);
+const targetAliases: Record<string, string> = { local: 'project-local', ssh: 'ssh-isolated', 'gitlab-ci': 'gitlab-ci-isolated' };
+const sections = ['profiles', 'runtimes', 'agent_hosts', 'tool_profiles', 'execution_targets', 'environment_targets'] as const;
+
+function nonEmpty(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${label} must be a non-empty string`);
+  return value;
+}
+
+function expandChecks(checks: unknown, executionTargets: RecordValue): void {
+  if (!isRecord(checks)) throw new Error('Invalid checks: expected a mapping of command IDs');
+  const commands: RecordValue = {};
+  for (const [cmdId, spec] of Object.entries(checks)) {
+    if (Array.isArray(spec)) {
+      if (spec.length < 1 || spec.some(item => typeof item !== 'string')) {
+        throw new Error(`Invalid checks.${cmdId}: expected a non-empty [binary, ...args] array`);
+      }
+      commands[cmdId] = { binary_path: spec[0], args: spec.slice(1) };
+    } else if (isRecord(spec)) {
+      commands[cmdId] = { ...spec };
+    } else {
+      throw new Error(`Invalid checks.${cmdId}: expected a non-empty [binary, ...args] array`);
+    }
+  }
+  const existing = executionTargets['project-local'];
+  if (existing !== undefined && (!isRecord(existing) || existing.kind !== 'local')) {
+    throw new Error('checks requires execution_targets.project-local to have kind "local"');
+  }
+  const prev = existing?.commands;
+  if (prev !== undefined && !isRecord(prev)) throw new Error('Expected object for execution_targets.project-local.commands');
+  executionTargets['project-local'] = { kind: 'local', commands: { ...(prev ?? {}), ...commands } };
+}
+
+function expandShorthand(raw: RecordValue): RecordValue {
+  if (!['dev', 'qa', 'fix', 'checks'].some(k => Object.hasOwn(raw, k))) return raw;
+  const effective: RecordValue = { ...raw };
+  const cloned = Object.fromEntries(sections.map(key => {
+    const val = effective[key];
+    if (val !== undefined && !isRecord(val)) throw new Error(`Expected object for ${key}`);
+    return [key, { ...(val ?? {}) }];
+  })) as Record<(typeof sections)[number], RecordValue>;
+  Object.assign(effective, cloned);
+  const { profiles, runtimes, agent_hosts: agentHosts, tool_profiles: toolProfiles,
+    execution_targets: executionTargets, environment_targets: environmentTargets } = cloned;
+
+  if (effective.checks !== undefined) expandChecks(effective.checks, executionTargets);
+  for (const role of shorthandRoles) {
+    const spec = effective[role];
+    if (spec === undefined) continue;
+    if (!isRecord(spec)) throw new Error(`Expected object for shorthand ${role}`);
+    for (const k of Object.keys(spec)) if (!shorthandKeys.has(k)) throw new Error(`Unknown shorthand key in ${role}: ${k}`);
+    if (role === 'qa' && spec.persist_session === true) throw new Error('Independent QA cannot enable persist_session');
+    const runtime = nonEmpty(spec.runtime, `Shorthand ${role}.runtime`);
+    const model = nonEmpty(spec.model, `Shorthand ${role}.model`);
+    if (!Object.hasOwn(runtimes, runtime)) {
+      if (runtime === 'mock') runtimes.mock = { kind: 'mock' };
+      else if (shorthandRuntimes.has(runtime)) {
+        runtimes[runtime] = { kind: runtime, binary_path: process.platform === 'win32' ? `${runtime}.exe` : runtime };
+      }
+    }
+    const where = typeof (spec.where ?? 'local') === 'string' ? (spec.where ?? 'local') as string
+      : (() => { throw new Error(`Shorthand ${role}.where must be a string`); })();
+    const targetName = Object.hasOwn(targetAliases, where) ? targetAliases[where]! : where;
+    if (targetName === 'project-local' && !Object.hasOwn(executionTargets, 'project-local')) {
+      throw new Error(`Shorthand ${role}.where="local" requires checks or execution_targets.project-local`);
+    }
+    const hostName = typeof (spec.host ?? 'developer') === 'string' ? (spec.host ?? 'developer') as string
+      : (() => { throw new Error(`Shorthand ${role}.host must be a string`); })();
+    if (hostName === 'developer' && !Object.hasOwn(agentHosts, 'developer')) agentHosts.developer = { kind: 'local' };
+    const toolProfile = role === 'qa' ? 'qa-readonly' : 'dev-write';
+    if (!Object.hasOwn(toolProfiles, toolProfile)) {
+      toolProfiles[toolProfile] = { allowed_tools: role === 'qa' ? [] : ['workspace-write'] };
+    }
+    const envName = spec.build_id !== undefined ? `isolated-${role}` : 'isolated-project';
+    if (spec.build_id !== undefined) environmentTargets[envName] = localEnvironment(nonEmpty(spec.build_id, `Shorthand ${role}.build_id`));
+    else if (!Object.hasOwn(environmentTargets, envName)) environmentTargets[envName] = localEnvironment('local-project');
+    profiles[role] = {
+      model, runtime, agent_host: hostName, tool_profile: toolProfile, execution_target: targetName,
+      environment_target: envName, ...(role !== 'qa' && spec.persist_session !== undefined ? { persist_session: spec.persist_session } : {}),
+    };
+  }
+  if (effective.dev !== undefined && effective.fix === undefined && !Object.hasOwn(profiles, 'fix')) {
+    profiles.fix = { ...(profiles.dev as RecordValue) };
+  }
+  effective.dispatcher_host ??= hostname();
+  effective.allowed_trigger_users ??= [userInfo().username];
+  if (effective.default_profile === undefined || effective.default_profile === 'demo') {
+    if (Object.hasOwn(profiles, 'dev')) effective.default_profile = 'dev';
+    else if (Object.hasOwn(profiles, 'qa')) effective.default_profile = 'qa';
+  }
+  for (const key of [...shorthandRoles, 'checks']) delete effective[key];
+  return effective;
+}
+
 export async function loadConfig(options: ConfigOptions): Promise<{ config: AgentConfig; config_hash: string }> {
-  const effective = await readEffectiveConfig(options);
+  const effective = expandShorthand(await readEffectiveConfig(options));
   validateContract('agent-config', effective);
   const config = effective as unknown as AgentConfig;
   const tokenNames = Object.values(config.execution_targets).flatMap(target => target.kind === 'gitlab-ci' ? [target.token_env] : []);
