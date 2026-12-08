@@ -9,7 +9,9 @@ import { withLease } from '../engine/lease.js';
 import { FileStateStore } from '../engine/store.js';
 import { checkGraph, ready, validatePlan, type DesignApproval, type LocalTask, type TaskBackend, type TaskSpec } from './task-backend.js';
 
-export interface GitLabConfig { api_base_url: string; project_id: number | string; token_env: string; timeout_ms?: number }
+export interface GitLabConfig {
+  api_base_url: string; project_id: number | string; token_env: string; timeout_ms?: number; allow_insecure_http?: boolean;
+}
 type RequestOptions = { method?: 'GET' | 'POST' | 'PUT'; body?: unknown; signal?: AbortSignal; maxBytes?: number };
 export class GitLabHttpError extends Error {
   constructor(readonly status: number) { super(`GitLab request failed (HTTP ${status})`); }
@@ -29,12 +31,14 @@ export class GitLabClient {
   private readonly url: URL;
   private readonly loopback: boolean;
   private readonly config: GitLabConfig;
-  constructor({ api_base_url, project_id, token_env, timeout_ms }: GitLabConfig) {
-    this.config = { api_base_url, project_id, token_env, ...(timeout_ms !== undefined && { timeout_ms }) };
+  constructor({ api_base_url, project_id, token_env, timeout_ms, allow_insecure_http }: GitLabConfig) {
+    this.config = { api_base_url, project_id, token_env, ...(timeout_ms !== undefined && { timeout_ms }),
+      ...(allow_insecure_http !== undefined && { allow_insecure_http }) };
     try {
       validateGitLabConfig(this.config);
       const base = new URL(api_base_url);
-      this.loopback = base.protocol === 'http:';
+      this.loopback = base.protocol === 'http:' && (base.hostname === '127.0.0.1' || base.hostname === 'localhost');
+      if (base.protocol === 'http:' && !this.loopback && !allow_insecure_http) throw new Error();
       const raw = decodeURIComponent(String(project_id));
       const project = /^\d+$/.test(raw) ? gitlabId(raw) : raw;
       const path = base.pathname.replace(/\/$/, '');
@@ -139,7 +143,7 @@ type Issue = { iid: number; description: string | null; labels: string[]; update
 type Note = { id: number; body: string; author: { username: string }; created_at: string; system?: boolean };
 type Routing = { candidate_sha?: string; request_id?: string; profile?: string };
 type Entry = LocalTask & { routing: Routing; issue: Issue };
-const active = new Set(['stage:ready-dev', 'stage:developing', 'stage:ready-test', 'stage:testing', 'stage:ready-merge', 'stage:rework', 'stage:blocked']);
+const active = new Set(['stage:ready-dev', 'stage:developing', 'stage:in-dev', 'stage:ready-test', 'stage:testing', 'stage:in-test', 'stage:ready-merge', 'stage:rework', 'stage:blocked']);
 const local = ({ id, approval, task, stage }: Entry): LocalTask => ({ id, approval, task, stage });
 const stages = (issue: Issue) => issue.labels.filter(label => label.startsWith('stage:'));
 const issuePath = (iid: string | number) => 'issues/' + gitlabId(iid);

@@ -77,8 +77,14 @@ test('the GitLab CI and backend contracts require safe endpoints, identifiers an
   };
   validateContract('agent-config', effective);
   validateGitLabTarget({ ...gitlabTarget, api_base_url: 'https://gitlab.example.invalid/api/v4', project_id: 21 });
+  validateGitLabTarget({ ...gitlabTarget, api_base_url: 'http://172.16.88.152:9999/api/v4', allow_insecure_http: true });
+  validateContract('agent-config', {
+    ...effective, gitlab: { ...gitlabSettings, api_base_url: 'http://172.16.88.152:9999/api/v4', allow_insecure_http: true },
+  });
   for (const invalid of [
     { kind: 'gitlab-ci' },
+    { ...gitlabTarget, api_base_url: 'http://172.16.88.152:9999/api/v4' },
+    { ...gitlabTarget, api_base_url: 'http://gitlab.example.invalid/api/v4', allow_insecure_http: true },
     { ...gitlabTarget, api_base_url: 'http://localhost.example.invalid/api/v4' },
     { ...gitlabTarget, api_base_url: 'https://user:password@gitlab.example.invalid/api/v4' },
     { ...gitlabTarget, project_id: 'example%2F..%2Fproject' },
