@@ -169,6 +169,18 @@ export async function remoteCheck(repo: string, runId: string, executor: SSHExec
     stderr: intent.reason ?? '', stdout: JSON.stringify(intent), truncated: false, stdoutTruncated: false,
     transportUncertain: intent.status === 'completed' ? undefined : true as const };
 }
+function formatAuditSummary(raw: string, maxChars = 640): string[] {
+  const clean = raw.replace(/\r\n?/g, '\n').trim();
+  if (!clean) return [];
+  let clipped = clean;
+  if (clipped.length > maxChars) {
+    const win = clipped.slice(0, maxChars - 1);
+    const cut = Math.max(win.lastIndexOf('。'), win.lastIndexOf('；'), win.lastIndexOf('\n'), win.lastIndexOf('. '), win.lastIndexOf('; '), win.lastIndexOf(' '));
+    clipped = (cut >= Math.floor(maxChars * 0.5) ? win.slice(0, cut + (win[cut] === '。' || win[cut] === '；' ? 1 : 0)) : win).trimEnd() + '…';
+  }
+  const parts = clipped.replace(/([^\n])\s*(?=[①②③④⑤])/g, '$1\n').split(/\n+|；+/u).map(s => s.replace(/^[-*•]\s*/, '').trim()).filter(Boolean);
+  return (parts.length ? parts : [clipped]).slice(0, 6).map(p => `- ${p}`);
+}
 export async function publishDelivery(
   repo: string, config: Pick<AgentConfig, 'gitlab'> & Partial<AgentConfig>, planKey: string,
   state: DeliveryState, lease?: DeliveryContext['lease'],
@@ -186,15 +198,17 @@ export async function publishDelivery(
   const failed = state.paused_from_stage === 'Testing' && report?.status === 'failed';
   const kind = (failed ? report.failure_kind : state.qa) ?? 'blocked';
   const stage = state.stage === 'AwaitingMerge' ? 'stage:ready-merge' : ['stale', 'product_defect', 'test_defect'].includes(kind) ? 'stage:rework' : 'stage:blocked';
-  const summary = backend.redact(typeof report?.summary === 'string' ? report.summary : state.reason ?? '').slice(0, 768);
+  const summary = backend.redact(typeof report?.summary === 'string' ? report.summary : state.reason ?? '').slice(0, 1200);
   const line = (value: unknown) => typeof value === 'string' ? backend.redact(value).replace(/[\r\n|]+/g, ' ').slice(0, 128) : '';
   const hostTag = defaultHostLabel(config.gitlab.host_label), fixes = (state.productFixes ?? 0) + (state.testFixes ?? 0);
   const round = state.stage === 'FixingProduct' || state.stage === 'FixingTest' ? Math.max(1, fixes) : fixes + 1;
   const conclusion = state.stage === 'AwaitingMerge' ? 'PASS' : state.stage === 'PausedDesign' ? 'DESIGN_CONFLICT'
     : kind === 'product_defect' || kind === 'test_defect' ? `FAIL (${kind})` : String(kind).toUpperCase();
   const topology = config.profiles && config.execution_targets ? `- **测试执行环境**：${formatExecutionTopology(config as AgentConfig, savedRec?.recipe?.testProfile)}` : '';
+  const stagePerf = telemetry?.stages?.length ? telemetry.stages.slice(-2).map(s =>
+    `${s.stage === 'develop' ? '开发' : s.stage === 'fix' ? '返修' : '独立验收'} ${(s.durationMs / 1000).toFixed(1)}s (${s.surface})`).join(' / ') : '';
   const identity = report?.actual_runtime && report?.actual_model
-    ? `- **执行端 / 模型**：\`${hostTag}\` · ${line(report.actual_runtime)} / ${line(report.actual_model)}${state.developer ? `（已核对 ≠ 开发端 ${line(state.developer.actual_runtime)} / ${line(state.developer.actual_model)}）` : ''}` : '';
+    ? `- **执行端 / 模型**：\`${hostTag}\` · ${line(report.actual_runtime)} / ${line(report.actual_model)}${state.developer ? `（已核对 ≠ 开发端 ${line(state.developer.actual_runtime)} / ${line(state.developer.actual_model)}）` : ''}${stagePerf ? ` · 耗时：${stagePerf}` : ''}` : '';
   const checkRows = telemetry?.checks?.length ? [
     '#### 执行命令与回执', '| 检查项 | 执行位置与实际命令 | 退出码 | 耗时 / 统计 | 证据回执 |', '| :--- | :--- | :---: | :--- | :--- |',
     ...telemetry.checks.slice(-8).map(c =>
@@ -205,11 +219,12 @@ export async function publishDelivery(
     ...report.acceptance.slice(0, 32).map((entry: { acceptance_id?: unknown; status?: unknown; producer?: unknown; runner_host?: unknown; actual_runtime?: unknown; actual_model?: unknown; evidence_ref?: unknown } | null) =>
       `| ${line(entry?.acceptance_id)}: ${line(entry?.status)} (${line(entry?.producer)}) | \`${line(entry?.runner_host) || hostTag}\` · ${line(entry?.actual_runtime ?? report?.actual_runtime)} / ${line(entry?.actual_model ?? report?.actual_model)} | ${entry?.evidence_ref ? `\`${line(entry.evidence_ref)}\`` : '-'} |`),
   ].join('\n').slice(0, 1400) : '';
+  const summaryBullets = summary ? ['#### 代码与测试审计结论', ...formatAuditSummary(summary)] : [];
   const body = state.stage === 'PausedDesign' ? await store.readArtifact(state.runId, 'design-conflict.md')
     : [`### [独立测试报告] Round ${round}`, `- **结论**：\`${conclusion}\``, `- **实测完整 SHA**：\`${state.candidateSha}\` · 状态 \`${state.stage}\``,
-      topology, identity, checkRows, acceptance, summary ? `- **代码与测试审计摘要**：${summary}` : '',
+      topology, identity, checkRows, acceptance, ...summaryBullets,
       ...(fixes > 0 && state.stage === 'AwaitingMerge' ? [`- **经验复利提示**：本单历经 ${fixes} 轮自动返修闭环，建议按需调用 \`project-compound\` 沉淀至 \`docs/solutions/\`。`] : [])]
-      .filter(Boolean).join('\n').slice(0, 3800);
+      .filter(Boolean).join('\n').slice(0, 3950);
   const passedAcceptanceIds = state.stage === 'AwaitingMerge' && Array.isArray(report?.acceptance)
     ? report.acceptance.filter((e: { status?: unknown; acceptance_id?: unknown }) => e?.status === 'passed' && typeof e.acceptance_id === 'string').map((e: { acceptance_id: string }) => e.acceptance_id)
     : stage === 'stage:rework' ? [] : undefined;
@@ -417,12 +432,14 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         const lastSelf = [...(telemetry?.checks ?? [])].reverse().find(c => c.commandId === recipe.selfCheckCommand);
         const mrDesc = [
           '## 关联任务', `Refs #${approved.id}`, '', '## 变更摘要',
-          `- **计划键**：\`${ctx.task.plan_key}\``,
-          `- **工作分支 → 目标分支**：\`${branchName}\` → \`${targetBranch}\``,
-          `- **最新完整 SHA**：\`${ctx.candidateSha}\``,
+          `- **计划键**：\`${ctx.task.plan_key}\`（设计基线 \`${ctx.approval.designRef}\` @ \`${ctx.approval.specRevision.slice(0, 8)}\`）`,
+          `- **工作分支 → 目标分支**：\`${branchName}\` → \`${targetBranch}\``, `- **最新完整 SHA**：\`${ctx.candidateSha}\``,
           `- **开发端**：\`${hostTag}\` (${devHost}) / \`${devModelStr}\``,
           ...(changedFiles.length ? ['- **变更文件**：', ...changedFiles.slice(0, 20).map(file => `  - \`${file}\``)] : []),
           '', '## 自测与检查', `- 自测命令 \`${recipe.selfCheckCommand}\` (\`${selfCmdLine}\`) → \`PASS\``,
+          '', '## 合前检查（维护人确认）',
+          '- [ ] MR 最新提交 SHA 与独立测试报告 `PASS` 的 `candidate_sha` 完全一致',
+          '- [ ] 合并时保持勾选 **Delete source branch**；合入后由工作流统一核验关单',
         ].join('\n');
         const mr = await backend.ensureMergeRequest({
           issueIid: approved.id, sourceBranch: branchName, targetBranch,
@@ -455,26 +472,17 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
           '- **下一步**：已自动推分支建 MR 并切 `stage:ready-test`（已释放认领锁），进入独立 QA 验收。',
         ].join('\n'), ctx.signal);
       }
-      await store.appendTranscript(ctx.runId, {
-        type: 'workflow', text: `[stage:ReadyForTest] ${recipe.planKey} · ${shortSha} -> QA ${qaLabel}`,
-      });
-      await getOrca(ctx.runId).onHandoffReady({
-        workBranch: activeWorkBranch, shortSha, qaLabel, issueRef, mrRef: activeMrIid ? String(activeMrIid) : undefined,
-      });
+      await store.appendTranscript(ctx.runId, { type: 'workflow', text: `[stage:ReadyForTest] ${recipe.planKey} · ${shortSha} -> QA ${qaLabel}` });
+      await getOrca(ctx.runId).onHandoffReady({ workBranch: activeWorkBranch, shortSha, qaLabel, issueRef, mrRef: activeMrIid ? String(activeMrIid) : undefined });
     },
     async check(ctx, command, clientId) {
-      const started = Date.now();
-      const request = connection(ctx, command, clientId);
-      const res = executor instanceof LocalExecutor
-        ? await executor.execute(request)
-        : await (() => {
-            const stage = ctx.stage === 'ReadyForTest' ? 'Testing' : ctx.stage;
-            if (stage !== 'SelfChecking' && stage !== 'Testing') throw new Error('Unexpected remote stage');
-            return remoteCheck(repo, ctx.runId, executor, request, {
-              candidateSha: ctx.candidateSha, commandId: ctx.stage === 'ReadyForTest' ? clientId : command,
-              clientRequestId: clientId, stage, resumePaused: true,
-            }, ctx.lease);
-          })();
+      const started = Date.now(), request = connection(ctx, command, clientId);
+      const res = executor instanceof LocalExecutor ? await executor.execute(request) : await (() => {
+        const stage = ctx.stage === 'ReadyForTest' ? 'Testing' : ctx.stage;
+        if (stage !== 'SelfChecking' && stage !== 'Testing') throw new Error('Unexpected remote stage');
+        return remoteCheck(repo, ctx.runId, executor, request, { candidateSha: ctx.candidateSha,
+          commandId: ctx.stage === 'ReadyForTest' ? clientId : command, clientRequestId: clientId, stage, resumePaused: true }, ctx.lease);
+      })();
       await recordTelemetry(store, ctx.runId, data => {
         data.checks.push({ commandId: command, commandLine: formatCommandSpec(target, command), stage: ctx.stage,
           exitCode: res.exitCode, durationMs: Date.now() - started, tapSummary: parseTapSummary(res.stdout),
@@ -507,9 +515,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       }
     },
     async teardownEnvironment(ctx) {
-      if ((await lifecycle.execute(connection({ ...ctx, signal: undefined }, 'teardown', ctx.requestId))).exitCode !== 0) {
-        throw new Error('Environment teardown failed');
-      }
+      if ((await lifecycle.execute(connection({ ...ctx, signal: undefined }, 'teardown', ctx.requestId))).exitCode !== 0) throw new Error('Environment teardown failed');
     },
     async inspectEnvironment(ctx) {
       const receipt = await lifecycle.execute(connection(ctx, 'verify_identity', ctx.requestId));
@@ -518,9 +524,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       return { candidateSha: candidate_sha, buildId: build_id };
     },
     async test(ctx) {
-      if (config.gitlab?.require_different_host && ctx.handoff.actual_host === hostname()) {
-        throw new Error('Independent QA requires a different host from last_dev_host');
-      }
+      if (config.gitlab?.require_different_host && ctx.handoff.actual_host === hostname()) throw new Error('Independent QA requires a different host from last_dev_host');
       await store.appendTranscript(ctx.runId, { type: 'workflow', text: `[stage:Testing] ${recipe.planKey} · ${qaLabel}`,
         runtime: config.runtimes[qaProfile.runtime]?.kind, model: qaProfile.model });
       const bridge = getOrca(ctx.runId);
@@ -560,6 +564,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
             '(1) Verify the sealed execution receipts in directives.evidence ran on candidate_sha with exitCode 0 and cover every required AC; ' +
             '(2) Audit context_pack.candidate_audit (and inspect read-only workspace files with Read/Glob/Grep if available) against context_pack.design_excerpt to confirm write boundaries, forbidden_paths, and behavioral correctness; ' +
             '(3) Verify added/changed tests contain genuine behavioral assertions rather than tautological or empty checks (report status="failed", failure_kind="test_defect" if tests are fake/insufficient, or "product_defect" if implementation is wrong). ' +
+            'Write summary in concise structured Chinese (<= 220 Chinese characters, 3 clauses separated by "；": ① 回执核对：...；② 边界与逻辑审计：...；③ 测试断言质量：...; do not write a long English essay or repeat long receipt filenames already listed in acceptance). ' +
             'Reply with a single raw JSON object matching result.schema.json. Replace placeholders with real values. ' +
             'For each passing AC copy producer and evidence_ref verbatim from its receipt. Omit failure_kind on a pass. ' +
             'Use JSON booleans for executed. For an unexecuted AC use skipped or not_run and a null evidence_ref.' +
@@ -571,7 +576,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
             failure_kind: '<failed: product_defect | test_defect | design_defect; ' +
               'blocked: blocked | environment | permissions | quota | version_mismatch; ' +
               'inconclusive: inconclusive | insufficient_evidence; omit when passed>',
-            summary: '<brief evidence-based summary>',
+            summary: '<简明中文三段式审计结论（≤220字，用“；”分三点：①回执核对；②代码与边界审计；③测试断言质量）>',
             actual_runtime: '<identity.actual_runtime>', actual_model: '<identity.actual_model>', actual_host: '<identity.actual_host>',
             acceptance: [{
               acceptance_id: '<task acceptance ID>', executed: '<boolean>', status: '<passed | failed | skipped | not_run>',

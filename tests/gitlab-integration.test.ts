@@ -247,7 +247,7 @@ const prompt = JSON.parse(readFileSync(0, 'utf8'));
 if (prompt.stage !== 'test') throw new Error('Unexpected workflow stage');
 const evidence = prompt.directives.evidence[0];
 console.log(JSON.stringify({request_id: prompt.request_id, tested_commit: prompt.candidate_sha,
-  build_id: prompt.directives.build_id, status: 'passed', summary: 'Balance verified', acceptance: [{
+  build_id: prompt.directives.build_id, status: 'passed', summary: '① 回执核对：固定测试通过；② 边界审计：未触碰禁改区；③ 断言质量：Balance verified', acceptance: [{
     acceptance_id: 'AC-1', executed: true, status: 'passed', producer: evidence.producer,
     evidence_ref: evidence.evidence_ref, runner_host: prompt.identity.actual_host,
     actual_runtime: prompt.identity.actual_runtime, actual_model: prompt.identity.actual_model,
@@ -302,7 +302,7 @@ console.log(JSON.stringify({request_id: prompt.request_id, tested_commit: prompt
   assert.match(reply, /^<!-- workflow-dispatcher:reply kind=passed -->/);
   assert.match(reply, /generic-cli \/ fixture-qa-model/);
   assert.match(reply, /AC-1: passed \(ci_fixed\)/);
-  assert.match(reply, /Balance verified/);
+  assert.match(reply, /#### 代码与测试审计结论[\s\S]*- ① 回执核对：固定测试通过[\s\S]*- ③ 断言质量：Balance verified/);
 });
 
 test('GitLab delivery comments bound and redact failed QA details and show a missing report reason', async t => {
@@ -321,7 +321,8 @@ test('GitLab delivery comments bound and redact failed QA details and show a mis
   const secret = 'fictional-private-credential';
   await store.writeArtifact(state.runId, 'result.json', JSON.stringify({ request_id: state.requestId,
     tested_commit: candidate, status: 'failed', failure_kind: 'test_defect', actual_runtime: 'generic-cli',
-    actual_host: hostname(), actual_model: 'fixture-qa-model', summary: 'Authorization: Bearer ' + secret + '\n' + 'x'.repeat(4000),
+    actual_host: hostname(), actual_model: 'fixture-qa-model',
+    summary: '① 回执核对：Authorization: Bearer ' + secret + '；② 边界审计：无越界；③ 断言质量：' + 'word '.repeat(260),
     acceptance: [{ acceptance_id: 'AC-1', executed: true, status: 'failed', producer: 'qa_supplement',
       runner_host: hostname(), actual_runtime: 'generic-cli', actual_model: 'fixture-qa-model', evidence_ref: 'supplement-check.json' }],
   }));
@@ -330,7 +331,9 @@ test('GitLab delivery comments bound and redact failed QA details and show a mis
   assert.match(reply, /^<!-- workflow-dispatcher:reply kind=test_defect -->/);
   assert.match(reply, /generic-cli \/ fixture-qa-model/);
   assert.match(reply, /AC-1: failed \(qa_supplement\)/);
-  assert.match(reply, /\[REDACTED\]/);
+  assert.match(reply, /#### 代码与测试审计结论/);
+  assert.match(reply, /- ① 回执核对：.*\[REDACTED\]/);
+  assert.match(reply, /word…$/);
   assert.doesNotMatch(reply, new RegExp(secret));
   assert(reply.length < 4096);
 });
