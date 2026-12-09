@@ -42,6 +42,8 @@ export interface DeliveryActions {
   teardownEnvironment?(context: DeliveryContext): Promise<void>;
   inspectEnvironment(context: DeliveryContext): Promise<{ candidateSha: string; buildId: string }>;
   test(context: QaContext): Promise<unknown>;
+  afterSelfCheck?(context: DeliveryContext & { developer?: AgentIdentity; round: number }): Promise<void>;
+  onRework?(context: DeliveryContext, state: Readonly<DeliveryState>): Promise<void>;
   afterReport?(state: Readonly<DeliveryState>): Promise<void>;
   cancelRemote?(state: Readonly<DeliveryState>): Promise<void>;
   mergeHead(candidateSha: string, runId: string): Promise<string>;
@@ -354,7 +356,8 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           const justification = task.test_diff_justification ?
             { ...task.test_diff_justification, approved: approval } : undefined;
           const delta = await checkStaticDelta(repo, gateBase, state.candidateSha, {
-            kind, write_paths: task.write_paths, allowed_files: kind === 'test_defect' ? undefined : input.allowedFiles,
+            kind, write_paths: task.write_paths, forbidden_paths: task.forbidden_paths,
+            allowed_files: kind === 'test_defect' ? undefined : input.allowedFiles,
           }, justification);
           if (delta.exitCode === 2) {
             state.exitCode = 2;
@@ -399,6 +402,9 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         handoffGate(handoff, { requestId: state.requestId, candidateSha: state.candidateSha,
           specRevision: approval.specRevision, planKey: task.plan_key, expectedBuildId });
         await artifact('handoff.json', JSON.stringify(handoff, null, 2));
+        try {
+          await actions.afterSelfCheck?.({ ...context(cwd), developer, round: state.productFixes + state.testFixes + 1 });
+        } catch (error) { await pause(error); break; }
         await mark('ReadyForTest');
         if (!input.fixedCheckCommands?.length) await mark('Testing');
       }
@@ -535,6 +541,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         await pause('Repair budget exhausted or no authorized fix'); break;
       }
       await mark(failure === 'product_defect' ? 'FixingProduct' : 'FixingTest');
+      await actions.onRework?.(context(cwd), state);
       try { await fix(failure); } catch (error) { await pause(error); break; }
     }
   }, { reuseExisting: reuseDraft, preserveOnExit: () => {

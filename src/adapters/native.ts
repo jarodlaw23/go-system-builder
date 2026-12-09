@@ -42,9 +42,9 @@ export function validateRequest(request: AgentRequest): void {
 /** Map the adapter's single recognized capability without accepting CLI flags from a model. */
 export async function nativeWriteAllowed(request: AgentRequest): Promise<boolean> {
   const { allowed_tools: tools } = request.toolProfile;
-  if (tools.length === 0) return false;
+  if (tools.length === 0 || tools.every(tool => ['Read', 'Glob', 'Grep'].includes(tool))) return false;
   if (tools.length !== 1 || tools[0] !== 'workspace-write') {
-    throw new Error('This native launcher supports an empty tool profile or the workspace-write capability');
+    throw new Error('This native launcher supports an empty tool profile, read-only tools, or the workspace-write capability');
   }
   if ((request.stage !== 'develop' && request.stage !== 'fix') || !request.worktreeRoot) {
     throw new Error('Workspace writes require a develop/fix stage in an approved isolated worktree');

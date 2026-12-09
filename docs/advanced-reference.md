@@ -81,13 +81,14 @@ agent-workflow cancel --run RUN_ID
 
 ### 内网与 HTTPS GitLab 配置
 
-1. 在 `gitlab` 配置 `api_base_url`、`project_id`（数字或 `group/project`）与 `token_env`（环境变量名）；仅当指向公司内网 RFC1918 私网 IP（`10.*`、`172.16-31.*`、`192.168.*`）的明文 HTTP 时需显式设置 `allow_insecure_http: true`，公网明文 HTTP 仍被禁止。
-2. 设置 `dispatcher_host`、`allowed_trigger_users`；在交付配置提供 `mrIid`。
-3. 授权用户在 GitLab Issue 单独一行评论 `/agent test` 或 `/agent test profile=qa` 后运行：
+1. 在 `gitlab` 配置 `api_base_url`、`project_id`（数字或 `group/project`）与 `token_env`（环境变量名）；仅当指向公司内网 RFC1918 私网 IP（`10.*`、`172.16-31.*`、`192.168.*`）的明文 HTTP 时需显式设置 `allow_insecure_http: true`，公网明文 `http://` 仍被禁止。支持可选 `remote`、`base_branch`、`target_branch`、`auto_mr`、`remove_source_branch`、`post_merge_stage`、`close_issue_on_done`、`require_different_host`、`host_label`。
+2. 首次接入运行 `agent-workflow gitlab bootstrap --project /path/to/project` 幂等补齐 `stage:*` / `prio:*` / `type:*` / `claimed:*` 彩色标签与看板列；`run delivery` 省略 `mrIid` 时自动推送规范短分支（`feature/<iid>-<slug>` / `bugfix/<iid>-<slug>`）并创建/更新 `Refs #<iid>` MR。
+3. 设置 `dispatcher_host`、`allowed_trigger_users`；授权用户在 GitLab Issue 单独一行评论 `/agent test` 或 `/agent test profile=qa` 后运行：
    ```bash
    agent-workflow dispatch --once --project /path/to/project [--recipe FILE]
    ```
-4. 引擎自带 `workflow-dispatcher:reply` 防自激标记、本地 `claimed` 领取账本和防重复触发；合并前执行 `approve --merge --run RUN_ID`：MR 未合并时返回 `ready_to_merge` 并保持下游锁定，GitLab 页面合并后再次执行同一命令才转 `Done`、更新 Issue 为 `stage:done` 并解锁下游依赖。若期间 MR 推了新 commit，旧 QA 结论自动判 `stale` 退回 `StaticGating`。
+4. 引擎自带 `workflow-dispatcher:reply` 防自激标记、本地 `claimed` 领取账本和防重复触发；合并前执行 `approve --merge --run RUN_ID`：MR 未合并时返回 `ready_to_merge` 并保持下游锁定，GitLab 页面合并后再次执行同一命令才转 `Done`（若配置 `post_merge_stage` 则先切入该列，待验证后用 `gitlab close --plan-key KEY` 关单）并解锁下游依赖。若期间 MR 推了新 commit，旧 QA 结论自动判 `stale` 退回 `StaticGating`；可用 `agent-workflow gitlab branches` 只读盘点可清理短分支（`--delete-merged --confirm` 才真删）。
+5. **Orca 原生界面联动**：检测到在 Orca 会话中运行时（且非 `AGENT_WORKFLOW_ORCA=0`），自动展示外部工作区、为当前 Worktree 挂上 `--gitlab-issue` / `--gitlab-mr` 徽标与实时阶段备注、弹出流式 `logs -f` 面板，并在 `AwaitingMerge` 建只读审阅子 Worktree 打开变更文件；`approve --merge` 或 `cancel` 时自动清理。在 T3 Code 或无头环境中自动静默跳过。
 
 ### SSH 与 GitLab CI 同源验证协议
 

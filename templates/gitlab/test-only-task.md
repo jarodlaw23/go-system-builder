@@ -1,27 +1,39 @@
 ---
-plan_key: "<稳定设计任务键>"
-spec_revision: "<批准设计提交的 40 位 Git SHA>"
-candidate_sha: "<候选提交的 40 位 Git SHA>"
-request_id: "<唯一 TestRequest ID>"
-profile: "<批准的 QA Profile>"
+plan_key: "<稳定任务键，如 QA-01>"
+task_mode: test_only
+depth: quick_change
+priority: p2
+design_ref: "<设计文档路径#章节>"
+spec_revision: "<40 位设计锁定 SHA>"
+base_branch: main
+target_branch: main
+depends_on: []
 write_paths: []
+forbidden_paths: []
+risks: []
+work_branch: "<待测分支名>"
+candidate_sha: "<待测完整 40 位 SHA>"
+mr_iid: null
+last_dev_host: "<如来自开发机，填写以触发异构回避>"
+last_dev_model: ""
+last_test_host: ""
+last_test_model: ""
+retry_count: 0
 ---
 
-# 独立测试任务
+## 验证目标
+<!-- 说明要独立验证的提交、功能范围、回归套件或排查结论 -->
 
-- 关联项目、Issue、设计路径及章节：`<标识与相对路径>`。
-- 核验启动身份、白名单和未领取状态。使用独立新会话与指向候选 SHA 的隔离环境。
-- 按批准的必测 AC 核对覆盖。证据从脱敏摘要逐级加载，漏测时申请同 SHA 的白名单补测。
-- 测试评判期间保持候选和断言完整。若须修复测试，另走 `test_defect` 有界流程，只准修改授权的 `tests/` 路径，新提交须重过静态门禁。
+## 范围与约束
+- **允许写入路径**：`无（纯只读独立验收单）`
+- **核对前提**：`git rev-parse HEAD` 与 `candidate_sha` 完全一致，执行端与开发端满足异构要求
 
-| AC 编号 | executed | status | producer | runner_host | actual_runtime / actual_model | evidence_ref |
-| --- | --- | --- | --- | --- | --- | --- |
-| AC-01 | <true 或 false> | <通过、失败、跳过或未执行> | <dev_self_check / ci_fixed / qa_supplement> | <实际环境> | <实际工具与模型；无推理时注明> | <可访问的脱敏证据> |
+## 执行与测试环境
+- **测试执行拓扑**：`local`（本机隔离副本）/ `ssh`（远端测试主机）/ `gitlab-ci`（远端 CI）
+- **执行命令与前提**：`<如 npm test / go -C server test ./... / Playwright>`
 
-## 结论回写
+## 验收条件（Given / When / Then / Evidence）
+- [ ] **AC-1**（必选）：核对 `HEAD == candidate_sha` 且所有指定回归用例全部通过；证据：……
+- [ ] **AC-2**（必选）：提交包含执行位置、实际命令与分项表格的独立测试报告
 
-- 记录实际 QA `runtime / model / host`、被测 SHA、环境 Build ID、命令与实际结果。
-- `passed` 要求必测 AC 执行并全部通过，有独立、可取得且与候选版本一致的证据。
-- `product_defect` 记录最小复现与业务写边界；`test_defect` 定位测试缺陷；`design_defect` 用批准的四行格式暂停并回流设计。
-- `blocked` 记录环境、权限或版本阻塞；`inconclusive` 记录证据缺口或待确认事项。
-- 自动回写保留机器标记，由 `note_id` 和 `request_id` 去重。
+/label ~"stage:ready-test" ~"prio:p2" ~"type:test-only"

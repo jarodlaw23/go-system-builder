@@ -144,5 +144,11 @@ describe('receipt Git worktree and candidate gates', { concurrency: 3 }, () => {
 
     assert.deepEqual(mergeHeadGate(testing, testing), { status: 'passed', nextStage: 'AwaitingMerge' });
     assert.deepEqual(mergeHeadGate(outside, testing), { status: 'stale', nextStage: 'StaticGating' });
+
+    const forbiddenGate = await checkWriteScopeGate(repo, base, product, {
+      kind: 'development', write_paths: ['src/'], forbidden_paths: [source],
+    });
+    assert.equal(forbiddenGate.exitCode, 2);
+    assert.match(forbiddenGate.reasons[0]!, /Touched forbidden path/);
   });
 });

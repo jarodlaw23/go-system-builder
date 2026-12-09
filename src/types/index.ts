@@ -44,7 +44,7 @@ export interface ProjectCommand {
 
 export interface WorkflowTask {
   plan_key: string;
-  acceptance?: { id: string; description: string; required: boolean }[];
+  acceptance?: { id: string; description: string; required: boolean; command?: string; evidence?: string }[];
 }
 
 export interface FileOutResult {

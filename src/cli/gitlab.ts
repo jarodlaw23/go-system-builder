@@ -1,0 +1,92 @@
+import { realpath } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { loadConfig, loadTaskBackendConfig, loadTriggerActors } from '../config/loader.js';
+import { auditRemoteBranches } from '../integrations/git.js';
+import { GitLabTaskBackend } from '../integrations/gitlab.js';
+import { beginDelivery, deriveDeliveryRecipe } from './workflows.js';
+
+export async function gitlabCli(argv: string[]): Promise<number> {
+  const [subcommand, ...rest] = argv;
+  if (!subcommand || subcommand === '--help') {
+    console.log([
+      'agent-workflow gitlab bootstrap [--project DIR] [--board NAME] [--global FILE] [--override FILE]',
+      'agent-workflow gitlab next [--role all|dev|qa] [--run] [--project DIR] [--global FILE] [--override FILE]',
+      'agent-workflow gitlab branches [--project DIR] [--remote NAME] [--targets CSV] [--protect CSV] [--stale-days N] [--fetch] [--delete-merged] [--confirm] [--json]',
+      'agent-workflow gitlab close --plan-key KEY [--project DIR] [--global FILE] [--override FILE]',
+    ].join('\n'));
+    return 0;
+  }
+  const { values } = parseArgs({ args: rest, options: {
+    project: { type: 'string' }, global: { type: 'string' }, override: { type: 'string' },
+    board: { type: 'string' }, role: { type: 'string' }, run: { type: 'boolean' },
+    remote: { type: 'string' }, targets: { type: 'string' }, protect: { type: 'string' },
+    'stale-days': { type: 'string' }, fetch: { type: 'boolean' },
+    'delete-merged': { type: 'boolean' }, confirm: { type: 'boolean' }, json: { type: 'boolean' },
+    'plan-key': { type: 'string' },
+  } });
+  const repo = await realpath(resolve(values.project ?? '.'));
+  const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override };
+  const { gitlab } = await loadTaskBackendConfig(opts);
+  const actors = gitlab ? await loadTriggerActors(opts) : undefined;
+
+  if (subcommand === 'bootstrap') {
+    if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml');
+    const result = await new GitLabTaskBackend(repo, gitlab, actors).bootstrapBoard({ boardName: values.board });
+    console.log(JSON.stringify(result, null, 2));
+    return 0;
+  }
+  if (subcommand === 'next') {
+    if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml');
+    const role = (values.role ?? 'all') as 'all' | 'dev' | 'qa';
+    if (!['all', 'dev', 'qa'].includes(role)) throw new Error('gitlab next --role must be all, dev, or qa');
+    const next = await new GitLabTaskBackend(repo, gitlab, actors).nextBoardTask({ role });
+    if (!next) {
+      console.log('null');
+      return 0;
+    }
+    if (!values.run) {
+      console.log(JSON.stringify(next, null, 2));
+      return 0;
+    }
+    const { config, config_hash } = await loadConfig(opts);
+    const recipe = deriveDeliveryRecipe(config, next.task.plan_key, next);
+    const state = await beginDelivery(repo, config, config_hash, recipe);
+    console.log(JSON.stringify(state, null, 2));
+    return state.exitCode;
+  }
+  if (subcommand === 'close') {
+    if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml');
+    const planKey = values['plan-key'];
+    if (!planKey) throw new Error('gitlab close requires --plan-key KEY');
+    await new GitLabTaskBackend(repo, gitlab, actors).markDone(planKey, { close: true });
+    console.log(JSON.stringify({ planKey, stage: 'stage:done', closed: true }, null, 2));
+    return 0;
+  }
+  if (subcommand === 'branches') {
+    const staleDays = values['stale-days'] !== undefined ? Number(values['stale-days']) : 30;
+    const defaultTargets = [gitlab?.target_branch, gitlab?.base_branch, 'feature/test6', 'feature/test5', 'feature/test3', 'prod3', 'main', 'master']
+      .filter((item): item is string => Boolean(item));
+    const targets = values.targets ? values.targets.split(',').map(s => s.trim()).filter(Boolean) : [...new Set(defaultTargets)];
+    const extraProtected = values.protect ? values.protect.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+    const deleteMerged = values['delete-merged'] === true;
+    const confirm = values.confirm === true;
+    const report = await auditRemoteBranches(repo, {
+      remote: values.remote ?? gitlab?.remote ?? 'origin',
+      targets, extraProtected, staleDays, fetch: values.fetch === true,
+      deleteMerged, confirm,
+    });
+    if (values.json) {
+      console.log(JSON.stringify({ ...report, ...(deleteMerged && !confirm ? { dryRun: true } : {}) }, null, 2));
+    } else {
+      console.log(`Remote: ${report.remote} (targets: ${report.targets.join(', ') || 'none'})`);
+      console.log(`Protected (${report.protected.length}): ${report.protected.map(b => b.branch).join(', ') || 'none'}`);
+      console.log(`Merged (${report.merged.length}): ${report.merged.map(b => `${b.branch} -> ${b.mergedInto.join('+')}`).join(', ') || 'none'}`);
+      console.log(`Unmerged (${report.unmerged.length}): ${report.unmerged.map(b => `${b.branch} (${b.ageDays}d${b.stale ? ', stale' : ''})`).join(', ') || 'none'}`);
+      if (deleteMerged && !confirm) console.log('Dry-run only: pass --delete-merged --confirm to delete merged short branches.');
+      else if (report.deleted.length) console.log(`Deleted (${report.deleted.length}): ${report.deleted.join(', ')}`);
+    }
+    return 0;
+  }
+  throw new Error(`Unknown gitlab subcommand: ${subcommand}`);
+}

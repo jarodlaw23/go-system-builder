@@ -4,7 +4,8 @@ import { LocalTaskBackend, type DesignApproval, type TaskBackend, type TaskSpec 
 import { routeDesign } from './router.js';
 
 export async function runDesign(
-  repo: string, request: { tasks: TaskSpec[]; approval?: DesignApproval }, backend: TaskBackend = new LocalTaskBackend(repo),
+  repo: string, request: { tasks: TaskSpec[]; approval?: DesignApproval },
+  backend: TaskBackend = new LocalTaskBackend(repo), options?: { environmentSummary?: string },
 ) {
   const routes = request.tasks.map(task => {
     validateContract('task', task);
@@ -15,6 +16,6 @@ export async function runDesign(
     [path, await readFile(new URL('../../' + path, import.meta.url), 'utf8')] as const,
   )));
   // The backend owns approval validation and atomic publication.
-  const published = request.approval ? await backend.syncPlanByKey(request.approval, request.tasks) : [];
+  const published = request.approval ? await backend.syncPlanByKey(request.approval, request.tasks, options) : [];
   return { routes, referenceContent, published };
 }

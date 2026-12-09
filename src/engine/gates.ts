@@ -22,6 +22,7 @@ export interface TestDiffJustification {
 export interface WriteScope {
   kind: 'development' | 'product_defect' | 'test_defect' | 'manual';
   write_paths: readonly string[];
+  forbidden_paths?: readonly string[];
   allowed_files?: readonly string[];
 }
 
@@ -302,16 +303,23 @@ function writeScope(entries: readonly GitDiffEntry[], scope: WriteScope): GateRe
     throw new Error('Unknown write scope');
   }
   const writePaths = scope.write_paths.map(path => relativePath(path, true));
+  const forbiddenPaths = (scope.forbidden_paths ?? []).map(path => relativePath(path, true));
   const allowedFiles = scope.allowed_files && new Set(scope.allowed_files.map(path => relativePath(path)));
-  const reasons = [];
+  const forbiddenReasons: string[] = [];
+  const reasons: string[] = [];
   for (const entry of entries) {
     const path = relativePath(entry.path);
+    if (forbiddenPaths.some(forbidden => path === forbidden || path.startsWith(`${forbidden}/`) || forbidden.startsWith(`${path}/`))) {
+      forbiddenReasons.push(`Touched forbidden path: ${path}`);
+      continue;
+    }
     const inScope = writePaths.some(allowed => path === allowed || path.startsWith(`${allowed}/`));
     if (!inScope || (allowedFiles && !allowedFiles.has(path)) ||
         (scope.kind === 'test_defect' && !path.startsWith('tests/'))) {
       reasons.push(`Write outside ${scope.kind} scope: ${path}`);
     }
   }
+  if (forbiddenReasons.length > 0) return { exitCode: 2, reasons: [...forbiddenReasons, ...reasons] };
   return { exitCode: reasons.length ? 1 : 0, reasons };
 }
 

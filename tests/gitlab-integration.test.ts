@@ -15,7 +15,7 @@ import { dispatchOnce } from '../dist/engine/dispatcher.js';
 import { mergeHeadGate } from '../dist/engine/gates.js';
 import { designConflict, type DeliveryState } from '../dist/engine/runner-delivery.js';
 import { FileStateStore } from '../dist/engine/store.js';
-import { GitLabClient, GitLabTaskBackend } from '../dist/integrations/gitlab.js';
+import { GitLabClient, GitLabTaskBackend, parseIssueHandoffHeader } from '../dist/integrations/gitlab.js';
 import { fixtureHead } from './fixture-head.ts';
 
 const issueTime = '2026-01-01T00:00:00.000Z';
@@ -104,8 +104,14 @@ test('GitLab publishes approved plan_key once, validates the graph, and preserve
   issues[0].description = issues[0].description.replace('src/', 'config/');
   await assert.rejects(backend.assertReady(a.plan_key), /locally approved publication/);
   issues[0].description = publishedDescription;
-  const payload = yaml.parse(/^<!-- workflow-handoff:start -->\n([\s\S]+?)<!-- workflow-handoff:end -->/.exec(issues[1].description)?.[1]);
-  assert.deepEqual(payload, { ...b, spec_revision: approval.specRevision, design_ref: approval.designRef });
+  const payload = parseIssueHandoffHeader(issues[1].description);
+  assert.equal(payload?.plan_key, b.plan_key);
+  assert.equal(payload?.spec_revision, approval.specRevision);
+  assert.equal(payload?.design_ref, approval.designRef);
+  assert.deepEqual(payload?.depends_on, b.depends_on);
+  assert.deepEqual(payload?.write_paths, b.write_paths);
+  assert.match(issues[1].description, /^---\n[\s\S]+\n---\n/);
+  assert.match(issues[1].description, /## 任务目标[\s\S]*## 范围与约束[\s\S]*## 执行与测试环境[\s\S]*## 验收条件/);
   await assert.rejects(backend.assertReady(b.plan_key), /waiting on/);
   issues[0].labels.push('feature', 'stage:backlog');
   assert.deepEqual(await backend.syncPlanByKey(approval, [a]), [published[0]]);
@@ -123,8 +129,8 @@ test('GitLab publishes approved plan_key once, validates the graph, and preserve
 test('GitLab notes feed the fenced dispatcher and redacted design replies cannot self-trigger', async t => {
   const { backend, task, approval, repo, issues, notes, git } = await fixture(t);
   await backend.syncPlanByKey(approval, [task('receipt.verify')]);
-  issues[0].description = issues[0].description.replace('<!-- workflow-handoff:end -->',
-    `candidate_sha: ${approval.specRevision}\nrequest_id: req-approved\nprofile: verify\n<!-- workflow-handoff:end -->`);
+  issues[0].description = issues[0].description.replace('candidate_sha: ""',
+    `candidate_sha: ${approval.specRevision}\nrequest_id: req-approved\nprofile: verify`);
   notes.push(
     { id: 1, author: { username: 'allowed' }, created_at: noteTime, body: '/agent test profile=verify' },
     { id: 2, author: { username: 'denied' }, created_at: noteTime, body: '/agent test' },
@@ -163,6 +169,15 @@ test('GitLab notes feed the fenced dispatcher and redacted design replies cannot
     { id: 5, author: { username: 'allowed' }, created_at: '2026-01-01T00:04:00.000Z', body: '/agent test' });
   assert.deepEqual((await poll()).map(item => item.state), ['ignored', 'ignored', 'ignored', 'ignored', 'ignored', 'consumed']);
   assert.equal(runs, 2);
+
+  // Backward compatibility: legacy <!-- workflow-handoff:start --> issues continue to parse cleanly.
+  const legacyTask = task('receipt.verify');
+  issues[0].description = `<!-- workflow-handoff:start -->\n${yaml.stringify({
+    ...legacyTask, spec_revision: approval.specRevision, design_ref: approval.designRef,
+    candidate_sha: git('rev-parse', 'HEAD'), request_id: 'req-legacy', profile: 'verify',
+  })}<!-- workflow-handoff:end -->\n\nLegacy note`;
+  issues[0].updated_at = '2026-01-01T00:05:00.000Z';
+  assert.equal((await backend.get('receipt.verify'))?.task.plan_key, 'receipt.verify');
 });
 
 test('GitLab MR HEAD passes only on the QA SHA and returns new pushes to StaticGating', async t => {

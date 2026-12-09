@@ -2,7 +2,7 @@ import type { RuntimeSpec, ToolProfile } from '../types/index.js';
 import type { ProcessResult } from './process-tree.js';
 
 export interface TranscriptEntry {
-  type: 'session' | 'assistant' | 'tool' | 'result' | 'stderr' | 'stdout' | 'truncated';
+  type: 'session' | 'assistant' | 'tool' | 'result' | 'stderr' | 'stdout' | 'workflow' | 'truncated';
   text?: string;
   sessionId?: string;
   runtime?: string;

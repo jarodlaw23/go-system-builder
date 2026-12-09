@@ -7,16 +7,22 @@ import { parseTestCommand, type TestNote } from '../engine/dispatcher.js';
 import { designGate } from '../engine/gates.js';
 import { withLease } from '../engine/lease.js';
 import { FileStateStore } from '../engine/store.js';
+import { assertSafeBranchName } from './git.js';
 import { checkGraph, ready, validatePlan, type DesignApproval, type LocalTask, type TaskBackend, type TaskSpec } from './task-backend.js';
 
 export interface GitLabConfig {
   api_base_url: string; project_id: number | string; token_env: string; timeout_ms?: number; allow_insecure_http?: boolean;
+  remote?: string; base_branch?: string; target_branch?: string; auto_mr?: boolean; remove_source_branch?: boolean;
+  post_merge_stage?: `stage:${string}`; close_issue_on_done?: boolean; require_different_host?: boolean; host_label?: string;
+  trust_issue_authors?: boolean; auto_classify_labels?: boolean;
 }
 type RequestOptions = { method?: 'GET' | 'POST' | 'PUT'; body?: unknown; signal?: AbortSignal; maxBytes?: number };
 export class GitLabHttpError extends Error {
   constructor(readonly status: number) { super(`GitLab request failed (HTTP ${status})`); }
 }
 const id = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const safeMeta = (value: unknown) => value === undefined ||
+  (typeof value === 'string' && value.length <= 128 && !/[\x00-\x1f\x7f]/.test(value));
 const sha = /^[a-f0-9]{40}$/;
 const maxResponseBytes = 1_048_576;
 const exact = (pattern: RegExp, value: unknown): value is string =>
@@ -26,14 +32,25 @@ export function gitlabId(value: string | number): string {
   if (!exact(/^[1-9][0-9]*$/, result) || !Number.isSafeInteger(Number(result))) throw new Error('Invalid GitLab ID');
   return result;
 }
+export function defaultHostLabel(configured?: string): string {
+  if (configured) return configured;
+  return process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux';
+}
+
+const gitlabConfigKeys = [
+  'api_base_url', 'project_id', 'token_env', 'timeout_ms', 'allow_insecure_http', 'remote', 'base_branch',
+  'target_branch', 'auto_mr', 'remove_source_branch', 'post_merge_stage', 'close_issue_on_done',
+  'require_different_host', 'host_label', 'trust_issue_authors', 'auto_classify_labels',
+] as const;
 
 export class GitLabClient {
   private readonly url: URL;
   private readonly loopback: boolean;
-  private readonly config: GitLabConfig;
-  constructor({ api_base_url, project_id, token_env, timeout_ms, allow_insecure_http }: GitLabConfig) {
-    this.config = { api_base_url, project_id, token_env, ...(timeout_ms !== undefined && { timeout_ms }),
-      ...(allow_insecure_http !== undefined && { allow_insecure_http }) };
+  protected readonly config: GitLabConfig;
+  constructor(config: GitLabConfig) {
+    this.config = Object.fromEntries(gitlabConfigKeys.flatMap(k =>
+      config[k] !== undefined ? [[k, config[k]]] : [])) as unknown as GitLabConfig;
+    const { api_base_url, project_id, token_env, allow_insecure_http } = this.config;
     try {
       validateGitLabConfig(this.config);
       const base = new URL(api_base_url);
@@ -139,41 +156,263 @@ export class GitLabClient {
 }
 
 const start = '<!-- workflow-handoff:start -->', end = '<!-- workflow-handoff:end -->';
-type Issue = { iid: number; description: string | null; labels: string[]; updated_at: string };
+const specPrefix = '<!-- workflow-handoff-spec:', specSuffix = '-->';
+type Issue = {
+  iid: number; title?: string; description: string | null; labels: string[]; updated_at: string;
+  state?: string; web_url?: string; author?: { username?: string };
+};
 type Note = { id: number; body: string; author: { username: string }; created_at: string; system?: boolean };
-type Routing = { candidate_sha?: string; request_id?: string; profile?: string };
-type Entry = LocalTask & { routing: Routing; issue: Issue };
-const active = new Set(['stage:ready-dev', 'stage:developing', 'stage:in-dev', 'stage:ready-test', 'stage:testing', 'stage:in-test', 'stage:ready-merge', 'stage:rework', 'stage:blocked']);
+type Label = { id: number; name: string; color?: string; description?: string | null };
+type Board = { id: number; name: string; lists?: { id: number; label?: Label; position?: number }[] };
+export type GitLabRouting = {
+  candidate_sha?: string; request_id?: string; profile?: string;
+  base_branch?: string; target_branch?: string; work_branch?: string; mr_iid?: number | null;
+  last_dev_host?: string; last_dev_model?: string; last_test_host?: string; last_test_model?: string; retry_count?: number;
+};
+type IssueFormat = 'frontmatter' | 'web' | 'legacy';
+type Entry = LocalTask & { routing: GitLabRouting; issue: Issue; format: IssueFormat };
+const active = new Set([
+  'stage:ready-dev', 'stage:developing', 'stage:in-dev', 'stage:ready-test', 'stage:testing',
+  'stage:in-test', 'stage:ready-merge', 'stage:verify-105', 'stage:rework', 'stage:blocked',
+]);
 const local = ({ id, approval, task, stage }: Entry): LocalTask => ({ id, approval, task, stage });
 const stages = (issue: Issue) => issue.labels.filter(label => label.startsWith('stage:'));
 const issuePath = (iid: string | number) => 'issues/' + gitlabId(iid);
 
-function handoff(issue: Issue): Entry | undefined {
-  const content = issue.description ?? '';
-  const before = content.indexOf(start), after = content.indexOf(end);
-  if (before < 0 && after < 0) return;
-  try {
-    if (before !== 0 || after <= start.length || content.indexOf(start, start.length) >= 0 ||
-        content.indexOf(end, after + end.length) >= 0) throw new Error();
-    const { design_ref, candidate_sha, request_id, profile, ...task } = yaml.parse(content.slice(start.length, after),
-      { schema: 'core', maxAliasCount: 0 }) as TaskSpec & Routing & { design_ref: string };
-    if (!exact(sha, task.spec_revision) || typeof design_ref !== 'string' || !design_ref ||
-        (candidate_sha !== undefined && !exact(sha, candidate_sha)) || (request_id !== undefined && !exact(id, request_id)) ||
-        (profile !== undefined && !exact(id, profile))) throw new Error();
-    const approval = { designRef: design_ref, specRevision: task.spec_revision };
-    validatePlan(approval, [task]);
-    const labels = stages(issue);
-    const stage = labels.length === 1 ? labels[0] as LocalTask['stage'] : 'stage:backlog';
-    return { id: gitlabId(issue.iid), approval, task, stage, routing: { candidate_sha, request_id, profile }, issue };
-  } catch {
-    throw new Error('Invalid GitLab issue handoff');
+const stageLabelSpecs: readonly { name: string; color: string; description: string }[] = [
+  { name: 'stage:backlog', color: '#94A3B8', description: '已登记到任务清单，暂不开工（支持批量录入）' },
+  { name: 'stage:ready-dev', color: '#3B82F6', description: '已明确目标与验收条件，可安排开发' },
+  { name: 'stage:in-dev', color: '#6366F1', description: '正在隔离工作区开发中（配合 claimed:*）' },
+  { name: 'stage:ready-test', color: '#F59E0B', description: '开发已推送候选分支与 40 位 SHA，等待独立测试' },
+  { name: 'stage:in-test', color: '#D97706', description: '正在独立只读测试验收中（配合 claimed:*）' },
+  { name: 'stage:rework', color: '#EF4444', description: '独立测试打回待返修（优先级高于普通新单）' },
+  { name: 'stage:ready-merge', color: '#10B981', description: '独立测试通过，等待维护人复核并合并' },
+  { name: 'stage:done', color: '#059669', description: '已完成合并与验收收尾' },
+  { name: 'stage:blocked', color: '#64748B', description: '设计冲突、环境阻塞或返修超限，暂停待人工处理' },
+];
+const extraLabelSpecs: readonly { name: string; color: string; description: string }[] = [
+  { name: 'prio:p0', color: '#DC2626', description: '紧急阻塞（阻断测试环境、核心主流程或交付）' },
+  { name: 'prio:p1', color: '#EA580C', description: '高优先级（当前批次必须完成）' },
+  { name: 'prio:p2', color: '#2563EB', description: '常规排期（默认）' },
+  { name: 'prio:p3', color: '#6B7280', description: '低优先级 / 顺手优化' },
+  { name: 'type:feat', color: '#7C3AED', description: '新功能需求（完整设计→开发→独立验收闭环）' },
+  { name: 'type:fix', color: '#E11D48', description: '缺陷修复（Bug 快捷流→独立复验）' },
+  { name: 'type:test-only', color: '#0D9488', description: '纯验证/排查路径' },
+  { name: 'type:chore', color: '#475569', description: '配置/文档/重构任务' },
+  { name: 'claimed:mac', color: '#14B8A6', description: '当前由 Mac 认领锁定（交接或阻塞时移除）' },
+  { name: 'claimed:win', color: '#0891B2', description: '当前由 Windows 认领锁定（交接或阻塞时移除）' },
+  { name: 'claimed:linux', color: '#0E7490', description: '当前由 Linux 认领锁定（交接或阻塞时移除）' },
+];
+
+function validOptionalBranch(value: unknown): value is string | undefined {
+  if (value === undefined) return true;
+  if (typeof value !== 'string') return false;
+  if (value === '') return true;
+  assertSafeBranchName(value);
+  return true;
+}
+
+const optStr = (value: unknown): unknown => value === '' ? undefined : value;
+
+export function parseIssueHandoffHeader(description: string): Record<string, unknown> | undefined {
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(description);
+  if (fm?.[1]) return yaml.parse(fm[1], { schema: 'core', maxAliasCount: 0 }) as Record<string, unknown>;
+  if (description.startsWith(start)) {
+    const after = description.indexOf(end);
+    if (after > start.length) {
+      return yaml.parse(description.slice(start.length, after), { schema: 'core', maxAliasCount: 0 }) as Record<string, unknown>;
+    }
   }
+  return undefined;
+}
+
+const routingStrKeys = ['candidate_sha', 'request_id', 'profile', 'base_branch', 'target_branch', 'work_branch',
+  'last_dev_host', 'last_dev_model', 'last_test_host', 'last_test_model'] as const;
+
+function validateAndPickRouting(raw: Record<string, unknown>): GitLabRouting {
+  const picked: Record<string, unknown> = {};
+  for (const key of routingStrKeys) {
+    if (raw[key] !== undefined && raw[key] !== '') picked[key] = raw[key];
+  }
+  if (raw.mr_iid !== undefined) picked.mr_iid = raw.mr_iid;
+  if (raw.retry_count !== undefined) picked.retry_count = raw.retry_count;
+  const r = picked as GitLabRouting;
+  if ((r.candidate_sha !== undefined && !exact(sha, r.candidate_sha)) ||
+      (r.request_id !== undefined && !exact(id, r.request_id)) ||
+      (r.profile !== undefined && !exact(id, r.profile)) ||
+      !validOptionalBranch(r.base_branch) || !validOptionalBranch(r.target_branch) || !validOptionalBranch(r.work_branch) ||
+      (r.mr_iid !== undefined && r.mr_iid !== null && (!Number.isSafeInteger(r.mr_iid) || r.mr_iid < 1)) ||
+      [r.last_dev_host, r.last_dev_model, r.last_test_host, r.last_test_model].some(v => !safeMeta(v)) ||
+      (r.retry_count !== undefined && (!Number.isSafeInteger(r.retry_count) || r.retry_count < 0 || r.retry_count > 100))) {
+    throw new Error();
+  }
+  return r;
+}
+
+function extractSection(body: string, headingPrefix: string): string {
+  const lines = body.split(/\r?\n/);
+  const startIdx = lines.findIndex(line => line.trim().startsWith(headingPrefix));
+  if (startIdx < 0) return '';
+  const out: string[] = [];
+  for (let i = startIdx + 1; i < lines.length && !/^##\s/.test(lines[i]!); i++) out.push(lines[i]!);
+  return out.join('\n').trim();
+}
+
+function parseWebAcceptance(body: string): NonNullable<TaskSpec['acceptance']> {
+  const section = extractSection(body, '## 验收条件') || body;
+  const items: NonNullable<TaskSpec['acceptance']> = [];
+  for (const raw of section.split(/\r?\n/)) {
+    const m = /^\s*[-*]\s+\[(?: |x|X)\]\s+(?:\*\*([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\*\*|([A-Za-z0-9][A-Za-z0-9_.-]{0,127}))(?:\s*[（(](必选|可选)[)）])?(?:[:：]\s*|\s+)(.+)$/.exec(raw);
+    if (m) { items.push({ id: m[1] ?? m[2]!, description: m[4]!.trim(), required: m[3] !== '可选' }); continue; }
+    const plain = /^\s*[-*]\s+\[(?: |x|X)\]\s+(.+)$/.exec(raw);
+    if (plain?.[1]) {
+      const desc = plain[1].trim();
+      items.push({ id: `AC-${items.length + 1}`, description: desc, required: !/[（(]可选[)）]/i.test(desc) });
+    }
+  }
+  return items;
+}
+
+function buildTaskFromFrontmatter(fm: Record<string, unknown>, extra: Partial<TaskSpec>): TaskSpec {
+  return {
+    plan_key: fm.plan_key as string,
+    depth: (typeof fm.depth === 'string' ? fm.depth : 'feature') as TaskSpec['depth'],
+    ...(extra.title !== undefined ? { title: extra.title } : typeof fm.title === 'string' ? { title: fm.title } : {}),
+    ...(extra.description !== undefined ? { description: extra.description } : typeof fm.description === 'string' ? { description: fm.description } : {}),
+    risks: Array.isArray(fm.risks) ? fm.risks as string[] : [],
+    depends_on: Array.isArray(fm.depends_on) ? fm.depends_on.map(String) : [],
+    write_paths: Array.isArray(fm.write_paths) ? fm.write_paths as string[] : [],
+    ...(Array.isArray(fm.forbidden_paths) && fm.forbidden_paths.length ? { forbidden_paths: fm.forbidden_paths as string[] } : {}),
+    ...(typeof fm.priority === 'string' ? { priority: fm.priority as TaskSpec['priority'] } : {}),
+    ...(typeof fm.task_mode === 'string' ? { task_mode: fm.task_mode as TaskSpec['task_mode'] } : {}),
+    ...(extra.environment_note !== undefined ? { environment_note: extra.environment_note } : typeof fm.environment_note === 'string' ? { environment_note: fm.environment_note } : {}),
+    ...(extra.test_diff_justification ? { test_diff_justification: extra.test_diff_justification } : {}),
+    spec_revision: fm.spec_revision as string,
+    ...(extra.acceptance?.length ? { acceptance: extra.acceptance } : {}),
+  };
+}
+function handoff(issue: Issue): Entry | undefined {
+  const content = issue.description ?? '', labels = stages(issue);
+  const stage = labels.length === 1 ? labels[0] as LocalTask['stage'] : 'stage:backlog';
+  if (content.startsWith(start) || content.includes(end)) {
+    const before = content.indexOf(start), after = content.indexOf(end);
+    if (before < 0 && after < 0) return;
+    try {
+      if (before !== 0 || after <= start.length || content.indexOf(start, start.length) >= 0 ||
+          content.indexOf(end, after + end.length) >= 0) throw new Error();
+      const parsed = yaml.parse(content.slice(start.length, after), { schema: 'core', maxAliasCount: 0 }) as Record<string, unknown>;
+      const routing = validateAndPickRouting(parsed), rawTask = { ...parsed };
+      delete rawTask.design_ref;
+      for (const key of [...routingStrKeys, 'mr_iid', 'retry_count']) delete rawTask[key];
+      const task = rawTask as unknown as TaskSpec;
+      if (!exact(sha, task.spec_revision) || typeof parsed.design_ref !== 'string' || !parsed.design_ref) throw new Error();
+      const approval = { designRef: parsed.design_ref, specRevision: task.spec_revision };
+      validatePlan(approval, [task]);
+      return { id: gitlabId(issue.iid), approval, task, stage, routing, issue, format: 'legacy' };
+    } catch { throw new Error('Invalid GitLab issue handoff'); }
+  }
+  const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+  if (!fmMatch) return;
+  try {
+    const fm = yaml.parse(fmMatch[1]!, { schema: 'core', maxAliasCount: 0 }) as Record<string, unknown>;
+    if (!fm || typeof fm !== 'object' || Array.isArray(fm)) return;
+    const afterFm = content.slice(fmMatch[0].length);
+    if (afterFm.includes(start) || afterFm.includes(end)) throw new Error();
+    const specMatch = /^<!--\s*workflow-handoff-spec:\s*([A-Za-z0-9_-]+)\s*-->/m.exec(afterFm);
+    const routing = validateAndPickRouting(fm);
+    if (!exact(sha, fm.spec_revision) || typeof fm.design_ref !== 'string' || !fm.design_ref || typeof fm.plan_key !== 'string') {
+      if (specMatch) throw new Error();
+      return;
+    }
+    let extra: Partial<TaskSpec>;
+    if (specMatch) {
+      if (afterFm.indexOf(specPrefix, specMatch.index + specPrefix.length) >= 0) throw new Error();
+      extra = JSON.parse(Buffer.from(specMatch[1]!, 'base64url').toString('utf8')) as Partial<TaskSpec>;
+    } else {
+      const goalText = extractSection(afterFm, '## 任务目标') || extractSection(afterFm, '## 验证目标');
+      extra = { ...(issue.title ? { title: issue.title } : {}), ...(goalText ? { description: goalText } : {}),
+        acceptance: Array.isArray(fm.acceptance) && fm.acceptance.length ? fm.acceptance as TaskSpec['acceptance'] : parseWebAcceptance(afterFm) };
+    }
+    const task = buildTaskFromFrontmatter(fm, extra), approval = { designRef: fm.design_ref, specRevision: task.spec_revision! };
+    validatePlan(approval, [task]);
+    return { id: gitlabId(issue.iid), approval, task, stage, routing, issue, format: specMatch ? 'frontmatter' : 'web' };
+  } catch { throw new Error('Invalid GitLab issue handoff'); }
+}
+
+function buildFrontmatterObject(
+  task: TaskSpec, approval: DesignApproval, routing: GitLabRouting, config: Pick<GitLabConfig, 'base_branch' | 'target_branch'>,
+): Record<string, unknown> {
+  return {
+    plan_key: task.plan_key,
+    ...(task.task_mode !== undefined ? { task_mode: task.task_mode } : {}),
+    depth: task.depth,
+    ...(task.priority !== undefined ? { priority: task.priority } : {}),
+    design_ref: approval.designRef,
+    spec_revision: approval.specRevision,
+    base_branch: routing.base_branch ?? config.base_branch ?? 'main',
+    target_branch: routing.target_branch ?? config.target_branch ?? 'main',
+    depends_on: task.depends_on,
+    write_paths: task.write_paths,
+    ...(task.forbidden_paths?.length ? { forbidden_paths: task.forbidden_paths } : {}),
+    risks: task.risks,
+    work_branch: routing.work_branch ?? '', candidate_sha: routing.candidate_sha ?? '', mr_iid: routing.mr_iid ?? null,
+    last_dev_host: routing.last_dev_host ?? '', last_dev_model: routing.last_dev_model ?? '',
+    last_test_host: routing.last_test_host ?? '', last_test_model: routing.last_test_model ?? '',
+    retry_count: routing.retry_count ?? 0,
+    ...(routing.request_id ? { request_id: routing.request_id } : {}),
+    ...(routing.profile ? { profile: routing.profile } : {}),
+  };
+}
+
+function formatIssueDescription(
+  task: TaskSpec, approval: DesignApproval, routing: GitLabRouting, config: Pick<GitLabConfig, 'base_branch' | 'target_branch' | 'post_merge_stage'>,
+  options?: { environmentSummary?: string; passedAcceptanceIds?: readonly string[] },
+): string {
+  const fm = buildFrontmatterObject(task, approval, routing, config);
+  const specObj = Object.fromEntries(Object.entries({
+    title: task.title, description: task.description, acceptance: task.acceptance,
+    environment_note: task.environment_note, test_diff_justification: task.test_diff_justification,
+  }).filter(([, v]) => v !== undefined));
+  const specB64 = Buffer.from(JSON.stringify(specObj), 'utf8').toString('base64url');
+  const checked = new Set(options?.passedAcceptanceIds ?? []);
+  const acLines = (task.acceptance ?? []).map(ac =>
+    `- [${checked.has(ac.id) ? 'x' : ' '}] **${ac.id}**（${ac.required ? '必选' : '可选'}）：${ac.description}` +
+    (ac.command ? `（检查 \`${ac.command}\`）` : '') + (ac.evidence ? `；证据：${ac.evidence}` : ''),
+  );
+  const body = [
+    `${specPrefix} ${specB64} ${specSuffix}`, '',
+    '## 任务目标', task.description ?? task.title ?? task.plan_key,
+    `- **设计基线**：\`${approval.designRef}\` @ \`${approval.specRevision.slice(0, 8)}\``, '',
+    '## 范围与约束',
+    `- **允许写入路径**：${task.write_paths.length ? task.write_paths.map(p => `\`${p}\``).join('、') : '无（纯验证单）'}`,
+    ...(task.forbidden_paths?.length ? [`- **禁止修改路径（物理红线）**：${task.forbidden_paths.map(p => `\`${p}\``).join('、')}`] : []),
+    `- **风险标签**：${task.risks.length ? task.risks.map(r => `\`${r}\``).join('、') : '常规'}`,
+    `- **前置依赖**：${task.depends_on.length ? task.depends_on.map(d => `\`${d}\``).join('、') : '无'}`, '',
+    '## 执行与测试环境',
+    `- **基线 → 目标分支**：\`${fm.base_branch}\` → \`${fm.target_branch}\``,
+    `- **测试执行拓扑**：${options?.environmentSummary ?? '`local`（本机隔离工作区）'}${task.environment_note ? `（${task.environment_note}）` : ''}`,
+    ...(config.post_merge_stage ? [`- **合入后验收阶段**：\`${config.post_merge_stage}\`（合入目标分支后需完成环境闭环再关单）`] : []), '',
+    '## 验收条件（Given / When / Then / Evidence）',
+    ...(acLines.length ? acLines : ['- [ ] 按任务目标完成开发与独立验收']),
+  ].join('\n');
+  return `---\n${yaml.stringify(fm)}---\n${body}`;
+}
+
+function updateAcceptanceCheckboxes(body: string, passedIds: readonly string[]): string {
+  const passed = new Set(passedIds);
+  return body.replace(
+    /^(\s*[-*]\s+)\[(?: |x|X)\](\s+(?:\*\*([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\*\*|([A-Za-z0-9][A-Za-z0-9_.-]{0,127}))(?:\s*[（(](?:必选|可选)[)）])?(?:[:：]|\s))/gmu,
+    (_full, prefix: string, rest: string, boldId?: string, plainId?: string) => {
+      const idVal = boldId ?? plainId ?? '';
+      return `${prefix}[${passed.has(idVal) ? 'x' : ' '}]${rest}`;
+    },
+  );
 }
 
 export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   private readonly store: FileStateStore;
   private readonly scope: string;
-  constructor(private readonly repo: string, config: GitLabConfig) {
+  constructor(private readonly repo: string, config: GitLabConfig, private readonly allowedActors?: readonly string[]) {
     super(config);
     this.store = new FileStateStore(repo);
     this.scope = JSON.stringify([config.api_base_url, config.project_id]);
@@ -183,13 +422,23 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     return `gitlab-${kind}-` + createHash('sha256').update(JSON.stringify([this.scope, issue])).digest('hex');
   }
 
-  private async assertPublished(item: LocalTask): Promise<void> {
+  private async assertPublished(item: LocalTask, issue?: Issue): Promise<void> {
     const approved = await this.store.readState(this.key('approval', item.id));
-    if (!isDeepStrictEqual(approved, { task: item.task, approval: item.approval })) {
+    if (approved !== undefined) {
+      if (!isDeepStrictEqual(approved, { task: item.task, approval: item.approval })) {
+        throw new Error('GitLab handoff does not match a locally approved publication');
+      }
+      return;
+    }
+    if (this.config.trust_issue_authors === false || !issue?.author?.username ||
+        !this.allowedActors?.includes(issue.author.username)) {
       throw new Error('GitLab handoff does not match a locally approved publication');
     }
+    await designGate(this.repo, 'HEAD', item.approval).catch(() => {
+      throw new Error('GitLab handoff does not match a locally approved publication');
+    });
+    await this.store.writeState(this.key('approval', item.id), { task: item.task, approval: item.approval });
   }
-
   private async index(): Promise<Map<string, Entry>> {
     const index = new Map<string, Entry>();
     for (const issue of await this.pages<Issue>('issues?scope=all&state=all')) {
@@ -200,32 +449,70 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     }
     return index;
   }
-
-  async get(planKey: string) {
+  async getEntry(planKey: string): Promise<Entry | undefined> {
     const item = (await this.index()).get(planKey);
     if (!item) return;
-    await this.assertPublished(item);
-    return local(item);
-  }
-  async assertReady(planKey: string) {
-    const tasks = [...(await this.index()).values()].map(local);
-    const item = ready(tasks, planKey, stage => active.has(stage));
-    await this.assertPublished(item);
-    for (const dependency of item.task.depends_on) await this.assertPublished(tasks.find(entry => entry.task.plan_key === dependency)!);
+    await this.assertPublished(item, item.issue);
     return item;
   }
-  async markDone(planKey: string): Promise<void> {
+  async get(planKey: string) { const item = await this.getEntry(planKey); return item ? local(item) : undefined; }
+  async assertReady(planKey: string) {
+    const items = [...(await this.index()).values()];
+    const tasks = items.map(local);
+    const allowed = (stage: string) => active.has(stage) || (Boolean(this.config.post_merge_stage) && stage === this.config.post_merge_stage);
+    const item = ready(tasks, planKey, allowed);
+    const matched = items.find(entry => entry.task.plan_key === planKey)!;
+    await this.assertPublished(item, matched.issue);
+    for (const dependency of item.task.depends_on) {
+      const depEntry = items.find(entry => entry.task.plan_key === dependency)!;
+      await this.assertPublished(local(depEntry), depEntry.issue);
+    }
+    return item;
+  }
+  async markDone(planKey: string, options?: { close?: boolean }): Promise<void> {
     const items = [...(await this.index()).values()];
     const done = items.find(item => item.task.plan_key === planKey && item.stage === 'stage:done');
-    if (done) return this.assertPublished(done);
-    await this.setStage((await this.assertReady(planKey)).id, 'stage:done');
+    if (done) {
+      await this.assertPublished(done, done.issue);
+      if (options?.close || this.config.close_issue_on_done) {
+        await this.setStage(done.id, 'stage:done', { claimHost: null, close: true });
+      }
+      return;
+    }
+    const current = await this.assertReady(planKey);
+    if (!options?.close && this.config.post_merge_stage) {
+      await this.setStage(current.id, this.config.post_merge_stage, { claimHost: null });
+      return;
+    }
+    await this.setStage(current.id, 'stage:done', { claimHost: null, close: Boolean(options?.close ?? this.config.close_issue_on_done) });
   }
 
-  async syncPlanByKey(approval: DesignApproval, tasks: readonly TaskSpec[]): Promise<LocalTask[]> {
+  async nextBoardTask(options?: { role?: 'all' | 'dev' | 'qa'; host?: string; signal?: AbortSignal }): Promise<{
+    id: string; stage: LocalTask['stage']; priority: string; task: TaskSpec; approval: DesignApproval;
+    routing: GitLabRouting; webUrl?: string;
+  } | undefined> {
+    const all = [...(await this.index()).values()], byKey = new Map(all.map(entry => [entry.task.plan_key, entry]));
+    const stageRank: Record<string, number> = { 'stage:rework': 0, 'stage:ready-test': 1, 'stage:ready-dev': 2 };
+    const prioRank: Record<string, number> = { p0: 0, p1: 1, p2: 2, p3: 3 };
+    const role = options?.role ?? 'all', hostTag = options?.host ?? defaultHostLabel(this.config.host_label);
+    const getPriority = (entry: Entry) => entry.issue.labels.find(l => /^prio:p[0-3]$/.test(l))?.slice(5) ?? entry.task.priority ?? 'p2';
+    const candidates = all.filter(entry => {
+      if (entry.issue.state === 'closed' || entry.issue.labels.some(l => l.startsWith('claimed:')) || !(entry.stage in stageRank)) return false;
+      if ((role === 'qa' && entry.stage !== 'stage:ready-test') || (role === 'dev' && entry.stage !== 'stage:rework' && entry.stage !== 'stage:ready-dev')) return false;
+      if (this.config.require_different_host && entry.stage === 'stage:ready-test' && entry.routing.last_dev_host === hostTag) return false;
+      return entry.task.depends_on.every(dep => byKey.get(dep)?.stage === 'stage:done');
+    }).sort((a, b) => (stageRank[a.stage]! - stageRank[b.stage]!) || ((prioRank[getPriority(a)] ?? 2) - (prioRank[getPriority(b)] ?? 2)) || (Number(a.id) - Number(b.id)));
+    const winner = candidates[0];
+    if (!winner) return undefined;
+    await this.assertPublished(local(winner), winner.issue);
+    return { id: winner.id, stage: winner.stage, priority: getPriority(winner), task: winner.task, approval: winner.approval, routing: winner.routing, webUrl: winner.issue.web_url };
+  }
+
+  async syncPlanByKey(approval: DesignApproval, tasks: readonly TaskSpec[], options?: { environmentSummary?: string }): Promise<LocalTask[]> {
     if (this.redact(approval.designRef) !== approval.designRef || this.redact(approval.specRevision) !== approval.specRevision ||
         tasks.some(task => {
           const json = JSON.stringify(task);
-          return this.redact(json) !== json || json.includes(start) || json.includes(end);
+          return this.redact(json) !== json || json.includes(start) || json.includes(end) || json.includes(specPrefix);
         })) throw new Error('Sensitive issue handoff');
     await designGate(this.repo, 'HEAD', approval);
     validatePlan(approval, tasks);
@@ -234,44 +521,190 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       const graph = new Map<string, LocalTask>(index);
       const inputs = tasks.map(input => {
         const task = { ...input, spec_revision: approval.specRevision };
-        graph.set(task.plan_key, { id: '', approval, task, stage: 'stage:ready-dev' });
+        const initStage = task.task_mode === 'test_only' ? 'stage:ready-test' : 'stage:ready-dev';
+        graph.set(task.plan_key, { id: '', approval, task, stage: initStage });
         return task;
       });
       checkGraph(graph);
       const result: LocalTask[] = [];
       for (const task of inputs) {
+        const initStage: LocalTask['stage'] = task.task_mode === 'test_only' ? 'stage:ready-test' : 'stage:ready-dev';
         const previous = index.get(task.plan_key);
         if (previous && isDeepStrictEqual(previous.task, task) && isDeepStrictEqual(previous.approval, approval)) {
           if (previous.stage === 'stage:backlog') {
-            await this.setStage(previous.id, 'stage:ready-dev');
-            previous.stage = 'stage:ready-dev';
+            await this.setStage(previous.id, initStage);
+            previous.stage = initStage;
           }
           result.push(local(previous));
           continue;
         }
-        const payload = JSON.parse(JSON.stringify({ ...task, design_ref: approval.designRef }));
-        const description = `${start}\n${yaml.stringify(payload)}${end}\n\n${task.description ?? ''}`;
-        // Preserve unrelated labels. Clear old workflow stages when a task revision changes.
-        const labels = previous ? stages(previous.issue).filter(label => label !== 'stage:ready-dev').join(',') : '';
-        const body = { title: task.title ?? task.plan_key, description, add_labels: 'stage:ready-dev', remove_labels: labels };
+        const description = formatIssueDescription(task, approval, previous?.routing ?? {}, this.config, options);
+        const classify = this.config.auto_classify_labels === true || task.priority !== undefined || task.task_mode !== undefined;
+        const typeLabel = task.task_mode === 'test_only' ? 'type:test-only' : task.depth === 'bug_fix' ? 'type:fix' : 'type:feat';
+        const existingPrio = previous?.issue.labels.find(l => l.startsWith('prio:'));
+        const prioLabel = task.priority ? `prio:${task.priority}` : existingPrio ?? 'prio:p2';
+        const addList = [initStage, ...(classify ? [typeLabel, ...(existingPrio && !task.priority ? [] : [prioLabel])] : [])];
+        const removeList = previous ? [
+          ...stages(previous.issue).filter(label => label !== initStage),
+          ...(classify ? previous.issue.labels.filter(l => l.startsWith('type:') && l !== typeLabel) : []),
+          ...(classify && task.priority ? previous.issue.labels.filter(l => l.startsWith('prio:') && l !== prioLabel) : []),
+        ] : [];
+        const title = task.title ?? task.plan_key;
+        const body = { title, description, add_labels: addList.join(','), remove_labels: removeList.join(',') };
         const saved = await this.request<Issue>(previous ? issuePath(previous.id) : 'issues', previous
-          ? { method: 'PUT', body } : { method: 'POST', body: { title: body.title, description, labels: 'stage:ready-dev' } });
-        result.push({ id: gitlabId(saved.iid), approval, task, stage: 'stage:ready-dev' });
+          ? { method: 'PUT', body } : { method: 'POST', body: { title, description, labels: addList.join(',') } });
+        result.push({ id: gitlabId(saved.iid), approval, task, stage: initStage });
       }
       for (const item of result) await this.store.writeState(this.key('approval', item.id), { task: item.task, approval });
       return result;
     });
   }
 
-  async setStage(iid: string | number, stage: LocalTask['stage'], signal?: AbortSignal): Promise<void> {
-    if (!exact(/^stage:[a-z]+(?:-[a-z]+)*$/, stage)) throw new Error('Invalid GitLab stage label');
+  async setStage(
+    iid: string | number, stage: LocalTask['stage'],
+    options?: AbortSignal | { claimHost?: string | null; close?: boolean; reopen?: boolean; signal?: AbortSignal },
+  ): Promise<void> {
+    if (!exact(/^stage:[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/, stage)) throw new Error('Invalid GitLab stage label');
+    const resolved = options instanceof AbortSignal ? { signal: options } : (options ?? {});
     const path = issuePath(iid);
     await withLease(this.repo, this.key('stage', gitlabId(iid)), async () => {
-      const labels = stages(await this.request<Issue>(path, { signal }));
-      if ((labels.length === 1 && labels[0] === stage) || (stage !== 'stage:done' && labels.includes('stage:done'))) return;
-      await this.request(path, { method: 'PUT', signal, body: { add_labels: stage,
-        remove_labels: labels.filter(label => label !== stage).join(',') } });
+      const current = await this.request<Issue>(path, { signal: resolved.signal });
+      const labels = stages(current);
+      if (stage !== 'stage:done' && labels.includes('stage:done') && !resolved.reopen) return;
+      const claims = current.labels.filter(label => label.startsWith('claimed:'));
+      const desiredClaim = resolved.claimHost ? `claimed:${resolved.claimHost}` : undefined;
+      const addLabels = [...(labels.includes(stage) ? [] : [stage]), ...(desiredClaim && !claims.includes(desiredClaim) ? [desiredClaim] : [])];
+      const removeLabels = [...labels.filter(label => label !== stage),
+        ...(resolved.claimHost === null ? claims : desiredClaim ? claims.filter(label => label !== desiredClaim) : [])];
+      const stateEvent = resolved.close && current.state !== 'closed' ? 'close'
+        : resolved.reopen && current.state === 'closed' ? 'reopen' : undefined;
+      if (!addLabels.length && !removeLabels.length && !stateEvent) return;
+      const body: Record<string, string> = {};
+      if (addLabels.length) body.add_labels = addLabels.join(',');
+      if (removeLabels.length) body.remove_labels = removeLabels.join(',');
+      if (stateEvent) body.state_event = stateEvent;
+      await this.request(path, { method: 'PUT', signal: resolved.signal, body });
     });
+  }
+  async updateHandoffRouting(
+    iid: string | number, patch: Partial<GitLabRouting>,
+    signalOrOptions?: AbortSignal | { passedAcceptanceIds?: readonly string[]; signal?: AbortSignal },
+  ): Promise<void> {
+    const resolved = signalOrOptions instanceof AbortSignal ? { signal: signalOrOptions } : (signalOrOptions ?? {});
+    const issueKey = gitlabId(iid), path = issuePath(issueKey);
+    await withLease(this.repo, this.key('issue', issueKey), async () => {
+      const current = await this.request<Issue>(path, { signal: resolved.signal });
+      const item = handoff(current);
+      if (!item) throw new Error('GitLab issue handoff required');
+      await this.assertPublished(item, current);
+      const merged: GitLabRouting = { ...item.routing, ...patch };
+      const cleanedRouting = Object.fromEntries(Object.entries(merged).filter(([, value]) => value !== undefined));
+      let description: string;
+      if (item.format === 'legacy') {
+        const header = yaml.stringify(JSON.parse(JSON.stringify({ ...item.task, design_ref: item.approval.designRef, ...cleanedRouting })));
+        if (this.redact(header) !== header || header.includes(start) || header.includes(end)) throw new Error('Sensitive issue handoff');
+        description = `${start}\n${header}${end}${current.description!.slice(current.description!.indexOf(end) + end.length)}`;
+      } else {
+        const fmMatch = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(current.description!);
+        const header = yaml.stringify(buildFrontmatterObject(item.task, item.approval, merged, this.config));
+        if (this.redact(header) !== header || header.includes(start) || header.includes(end)) throw new Error('Sensitive issue handoff');
+        let tail = current.description!.slice(fmMatch ? fmMatch[0].length : 0);
+        if (resolved.passedAcceptanceIds !== undefined) tail = updateAcceptanceCheckboxes(tail, resolved.passedAcceptanceIds);
+        description = `---\n${header}---\n${tail}`;
+      }
+      await this.request(path, { method: 'PUT', signal: resolved.signal, body: { description } });
+    });
+  }
+  canonicalWorkBranch(issueIid: string | number, task: Pick<TaskSpec, 'plan_key' | 'depth'>): string {
+    const prefix = task.depth === 'bug_fix' ? 'bugfix' : 'feature';
+    return `${prefix}/${gitlabId(issueIid)}-${task.plan_key.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'task'}`;
+  }
+  webBaseUrl(): string | undefined {
+    const project = decodeURIComponent(String(this.config.project_id));
+    return /^\d+$/.test(project) ? undefined : `${new URL(this.config.api_base_url).origin}/${project}`;
+  }
+
+  async ensureMergeRequest(options: {
+    issueIid: string | number; sourceBranch: string; targetBranch: string;
+    title: string; description: string; removeSourceBranch?: boolean; signal?: AbortSignal;
+  }): Promise<{ iid: number; webUrl?: string }> {
+    assertSafeBranchName(options.sourceBranch);
+    assertSafeBranchName(options.targetBranch);
+    gitlabId(options.issueIid);
+    if (/\bCloses\s+#/i.test(options.description)) throw new Error('MR description must use Refs #<id>, never Closes #<id>');
+    const removeSource = options.removeSourceBranch ?? this.config.remove_source_branch ?? true;
+    const title = this.redact(options.title).slice(0, 255);
+    const description = this.redact(options.description).slice(0, 32_768);
+    const query = `merge_requests?state=opened&source_branch=${encodeURIComponent(options.sourceBranch)}&target_branch=${encodeURIComponent(options.targetBranch)}`;
+    const existing = (await this.pages<{ iid: number; web_url?: string }>(query, options.signal))[0];
+    const saved = existing
+      ? await this.request<{ iid: number; web_url?: string }>(`merge_requests/${gitlabId(existing.iid)}`, {
+          method: 'PUT', signal: options.signal, body: { title, description, remove_source_branch: removeSource },
+        })
+      : await this.request<{ iid: number; web_url?: string }>('merge_requests', {
+          method: 'POST', signal: options.signal,
+          body: { source_branch: options.sourceBranch, target_branch: options.targetBranch, title, description, remove_source_branch: removeSource },
+        });
+    if (!Number.isSafeInteger(saved?.iid) || saved.iid < 1) throw new Error('Invalid GitLab merge request response');
+    return { iid: saved.iid, webUrl: typeof saved.web_url === 'string' ? saved.web_url : undefined };
+  }
+
+  async bootstrapBoard(options?: { boardName?: string; signal?: AbortSignal }): Promise<{
+    boardId: number; boardName: string; createdLabels: string[]; updatedLabels: string[]; addedLists: string[];
+  }> {
+    const postStage = this.config.post_merge_stage;
+    const stagesOrder = [...stageLabelSpecs];
+    if (postStage && !stagesOrder.some(spec => spec.name === postStage)) {
+      const doneIdx = stagesOrder.findIndex(spec => spec.name === 'stage:done');
+      stagesOrder.splice(doneIdx >= 0 ? doneIdx : stagesOrder.length, 0, {
+        name: postStage, color: '#06B6D4', description: '已合入集成分支触发 CI/CD，待部署与验收',
+      });
+    }
+    const hostTag = defaultHostLabel(this.config.host_label);
+    const desiredLabels = [
+      ...stagesOrder,
+      ...extraLabelSpecs,
+      ...(extraLabelSpecs.some(spec => spec.name === `claimed:${hostTag}`) ? [] : [{
+        name: `claimed:${hostTag}`, color: '#0891B2', description: `当前由 ${hostTag} 认领锁定（交接或阻塞时移除）`,
+      }]),
+    ];
+    const existing = await this.pages<Label>('labels', options?.signal);
+    const byName = new Map(existing.map(label => [label.name, label]));
+    const createdLabels: string[] = [];
+    const updatedLabels: string[] = [];
+    for (const spec of desiredLabels) {
+      const prior = byName.get(spec.name);
+      if (!prior) {
+        const created = await this.request<Label>('labels', { method: 'POST', signal: options?.signal, body: spec });
+        byName.set(spec.name, created);
+        createdLabels.push(spec.name);
+      } else if ((prior.color ?? '').toLowerCase() === '#6699cc' || !prior.description?.trim()) {
+        const updated = await this.request<Label>(`labels/${gitlabId(prior.id)}`, {
+          method: 'PUT', signal: options?.signal, body: { color: spec.color, description: spec.description },
+        });
+        byName.set(spec.name, updated);
+        updatedLabels.push(spec.name);
+      }
+    }
+    const boards = await this.pages<Board>('boards', options?.signal);
+    let board = (options?.boardName ? boards.find(entry => entry.name === options.boardName) : undefined) ?? boards[0];
+    if (!board) {
+      board = await this.request<Board>('boards', { method: 'POST', signal: options?.signal, body: { name: options?.boardName ?? '研发看板' } });
+    } else if (options?.boardName && board.name !== options.boardName) {
+      try {
+        const renamed = await this.request<Board>(`boards/${gitlabId(board.id)}`, { method: 'PUT', signal: options?.signal, body: { name: options.boardName } });
+        if (renamed?.name) board.name = renamed.name;
+      } catch { /* Older GitLab CE builds may disallow board rename via REST */ }
+    }
+    const listed = new Set((board.lists ?? []).map(list => list.label?.name).filter((name): name is string => Boolean(name)));
+    const addedLists: string[] = [];
+    for (const spec of stagesOrder) {
+      const label = byName.get(spec.name);
+      if (listed.has(spec.name) || !label) continue;
+      await this.request(`boards/${gitlabId(board.id)}/lists`, { method: 'POST', signal: options?.signal, body: { label_id: label.id } });
+      listed.add(spec.name); addedLists.push(spec.name);
+    }
+    return { boardId: board.id, boardName: board.name, createdLabels, updatedLabels, addedLists };
   }
 
   async fetchTestNotes(iid: string | number, options: {
@@ -280,7 +713,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     const path = issuePath(iid), issue = gitlabId(iid);
     const item = handoff(await this.request<Issue>(path, { signal: options.signal }));
     if (!item || item.id !== issue) throw new Error('GitLab issue handoff required for dispatch');
-    await this.assertPublished(item);
+    await this.assertPublished(item, item.issue);
     const candidate_sha = item.routing.candidate_sha ?? options.candidateSha;
     if (!exact(sha, candidate_sha)) throw new Error('GitLab dispatch requires a fixed candidate SHA');
     const binding = JSON.stringify([candidate_sha, item.approval.specRevision, item.routing.profile ?? options.profile,

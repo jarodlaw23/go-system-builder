@@ -18,6 +18,7 @@ import { SSHExecutor } from '../executors/ssh.js';
 import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js';
 import { initProject, setupGlobal } from './init.js';
 import { remoteCheck, runWorkflowCommand } from './workflows.js';
+import { gitlabCli } from './gitlab.js';
 import { lifecycle } from './lifecycle.js';
 import { ops } from './ops.js';
 
@@ -26,15 +27,16 @@ agent-workflow validate CONTRACT FILE
 agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix]
 agent-workflow init DIR [--dry-run] [--minimal]
 agent-workflow sync DIR [--dry-run]
-agent-workflow approve [--request FILE] | --merge --run ID
+agent-workflow gitlab bootstrap|next|branches|close [--project DIR]
+agent-workflow approve [--request FILE] | --merge --run ID [--close]
 agent-workflow submit --run ID --commit SHA
-agent-workflow dispatch --once [--recipe FILE] [--notes FILE] [--project DIR]
-agent-workflow run test --request FILE --recipe FILE
+agent-workflow dispatch --once [--plan-key KEY | --recipe FILE] [--notes FILE] [--project DIR]
+agent-workflow run test --request FILE [--plan-key KEY | --recipe FILE]
 agent-workflow status|resume|pause|cancel --run ID
 agent-workflow runs [--project DIR] [--limit N] [--json]
 agent-workflow logs --run ID [-f|--follow] [--raw]
 agent-workflow steer --run ID (--message TEXT | --file PATH)
-agent-workflow run design|delivery [--request FILE] [--project DIR]
+agent-workflow run design|delivery [--request FILE | --plan-key KEY] [--project DIR]
 agent-workflow run --task FILE [--project DIR] [--global FILE] [--override FILE] [--profile NAME]
                    [--commit SHA] [--request-id ID] [--timeout-ms N] [--fixture FILE | --check ID]`;
 
@@ -207,6 +209,7 @@ async function main([command, ...argv]: string[]): Promise<number> {
     return 0;
   }
   if (['runs', 'logs', 'steer'].includes(command)) return ops(command, argv);
+  if (command === 'gitlab') return gitlabCli(argv);
   if (['approve', 'submit', 'dispatch', 'status', 'resume', 'pause', 'cancel'].includes(command)) {
     return lifecycle(command, argv);
   }

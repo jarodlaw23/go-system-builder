@@ -155,6 +155,10 @@
       "type": "string", "maxLength": 128, "pattern": "^[A-Za-z_][A-Za-z0-9_]*$(?![\\s\\S])"
     },
     "gitlabTimeout": { "type": "integer", "minimum": 1, "maximum": 120000 },
+    "gitRefName": {
+      "type": "string", "maxLength": 256,
+      "pattern": "^(?!.*\\.\\.)(?!.*\\.lock(?:/|$))(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*(?<!\\.)$(?![\\s\\S])"
+    },
     "gitlab": {
       "type": "object",
       "additionalProperties": false,
@@ -164,7 +168,18 @@
         "project_id": { "$ref": "#/definitions/gitlabProject" },
         "token_env": { "$ref": "#/definitions/gitlabTokenEnv" },
         "timeout_ms": { "$ref": "#/definitions/gitlabTimeout" },
-        "allow_insecure_http": { "type": "boolean" }
+        "allow_insecure_http": { "type": "boolean" },
+        "remote": { "type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$(?![\\s\\S])" },
+        "base_branch": { "$ref": "#/definitions/gitRefName" },
+        "target_branch": { "$ref": "#/definitions/gitRefName" },
+        "auto_mr": { "type": "boolean" },
+        "remove_source_branch": { "type": "boolean" },
+        "post_merge_stage": { "type": "string", "maxLength": 64, "pattern": "^stage:[a-z][a-z0-9]*(?:-[a-z0-9]+)*$(?![\\s\\S])" },
+        "close_issue_on_done": { "type": "boolean" },
+        "require_different_host": { "type": "boolean" },
+        "host_label": { "type": "string", "maxLength": 32, "pattern": "^[a-z0-9][a-z0-9_-]*$(?![\\s\\S])" },
+        "trust_issue_authors": { "type": "boolean" },
+        "auto_classify_labels": { "type": "boolean" }
       },
       "if": {
         "properties": { "api_base_url": { "type": "string", "pattern": "^http://(?!(?:127\\.0\\.0\\.1|localhost)(?:[:/]|$))" } }
@@ -185,10 +200,7 @@
         "token_env": { "$ref": "#/definitions/gitlabTokenEnv" },
         "timeout_ms": { "$ref": "#/definitions/gitlabTimeout" },
         "allow_insecure_http": { "type": "boolean" },
-        "ref": {
-          "type": "string", "maxLength": 256,
-          "pattern": "^(?!.*\\.\\.)(?!.*\\.lock(?:/|$))(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*(?<!\\.)$(?![\\s\\S])"
-        },
+        "ref": { "$ref": "#/definitions/gitRefName" },
         "job_name": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$(?![\\s\\S])" },
         "artifact_paths": {
           "type": "array", "maxItems": 32, "uniqueItems": true,

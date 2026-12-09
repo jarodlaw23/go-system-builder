@@ -117,6 +117,12 @@ export async function loadTaskBackendConfig(options: ConfigOptions): Promise<Pic
   return { gitlab };
 }
 
+export async function loadTriggerActors(options: ConfigOptions): Promise<string[] | undefined> {
+  const { allowed_trigger_users } = await readEffectiveConfig(options);
+  return Array.isArray(allowed_trigger_users)
+    ? allowed_trigger_users.filter((entry): entry is string => typeof entry === 'string') : undefined;
+}
+
 export function localEnvironment(buildId: string): EnvironmentTarget {
   const version = () => ({ command: 'node', args: ['--version'] });
   const script = [
@@ -204,7 +210,7 @@ function expandShorthand(raw: RecordValue): RecordValue {
     const hostName = nonEmpty(spec.host ?? prev?.agent_host ?? 'developer', `Shorthand ${role}.host`);
     if (hostName === 'developer' && !Object.hasOwn(agentHosts, 'developer')) agentHosts.developer = { kind: 'local' };
     const toolProfile = role === 'qa' ? 'qa-readonly' : 'dev-write';
-    if (!Object.hasOwn(toolProfiles, toolProfile)) toolProfiles[toolProfile] = { allowed_tools: role === 'qa' ? [] : ['workspace-write'] };
+    if (!Object.hasOwn(toolProfiles, toolProfile)) toolProfiles[toolProfile] = { allowed_tools: role === 'qa' ? ['Read', 'Glob', 'Grep'] : ['workspace-write'] };
     const envName = spec.build_id !== undefined ? `isolated-${role}`
       : (typeof prev?.environment_target === 'string' ? prev.environment_target : 'isolated-project');
     if (spec.build_id !== undefined) environmentTargets[envName] = localEnvironment(nonEmpty(spec.build_id, `Shorthand ${role}.build_id`));

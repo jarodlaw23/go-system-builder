@@ -9,7 +9,7 @@
   "files": ["dist", "contracts", "config", "templates", ".agents", ".claude", "AGENTS.md", "CLAUDE.md"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.ts examples/demo-receipt-app/tests/*.test.ts examples/demo-receipt-app/tests/e2e/finance/*.spec.ts"
+    "test": "AGENT_WORKFLOW_ORCA=0 node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.ts examples/demo-receipt-app/tests/*.test.ts examples/demo-receipt-app/tests/e2e/finance/*.spec.ts"
   },
   "dependencies": {
     "ajv": "8.20.0",

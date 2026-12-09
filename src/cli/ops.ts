@@ -36,10 +36,17 @@ export async function ops(command: string, argv: string[]): Promise<number> {
         const state = await store.readState<{ stage?: string; status?: string }>(runId);
         if (!state) throw new Error('Run not found');
         const next = await store.readTranscriptChunk(runId, offset);
-        for (const entry of next.entries) console.log(values.raw ? JSON.stringify(entry) :
-          [entry.time, entry.type, entry.text ?? entry.sessionId].filter(Boolean).join('  ').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, ''));
+        for (const entry of next.entries) {
+          if (values.raw) { console.log(JSON.stringify(entry)); continue; }
+          const text = (entry.text ?? entry.sessionId ?? '').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
+          const tag = entry.runtime ? `[${entry.runtime}${entry.model ? `:${entry.model}` : ''}]` : '';
+          const line = entry.type === 'workflow'
+            ? `${entry.time ?? ''}  ── ${text} ──`.trim()
+            : [entry.time, entry.type, tag, text].filter(Boolean).join('  ');
+          console.log(line);
+        }
         offset = next.offset;
-        if (!values.follow || stopped || /^(?:Done|Cancelled|Paused|PausedRedline|PausedDesign|completed|failed)$/.test(state.stage ?? state.status ?? '')) break;
+        if (!values.follow || stopped || /^(?:AwaitingMerge|Done|Cancelled|Paused|PausedRedline|PausedDesign|completed|failed)$/.test(state.stage ?? state.status ?? '')) break;
         await delay(100);
       }
     } finally { process.off('SIGINT', stop); }

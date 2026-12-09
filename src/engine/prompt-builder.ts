@@ -1,8 +1,17 @@
-import { basename, isAbsolute } from 'node:path';
+import { lstat, readdir, readFile } from 'node:fs/promises';
+import { basename, isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
+import { git, gitDiffEntries, isSha, readBlob } from '../integrations/git.js';
+import type { TaskSpec } from '../integrations/task-backend.js';
 import type { WorkflowTask } from '../types/index.js';
+import type { DesignApproval } from './gates.js';
+import { routeDesign } from './router.js';
+import type { FileStateStore } from './store.js';
 
 const MAX_CONTEXT_BYTES = 64 * 1024;
+const MAX_STAGE_PACK_BYTES = 44 * 1024;
+const frameworkRoot = fileURLToPath(new URL('../../', import.meta.url));
 
 export interface PromptContext {
   task: WorkflowTask;
@@ -59,4 +68,224 @@ export function buildPrompt(context: PromptContext): string {
     `Required JSON: ${shape}`,
     `Context envelope: ${envelope}`,
   ].join('\n');
+}
+
+export interface StageContextOptions {
+  repo: string;
+  cwd: string;
+  stage: 'develop' | 'fix' | 'test';
+  task: TaskSpec;
+  approval: DesignApproval;
+  baseSha: string;
+  candidateSha: string;
+  runId: string;
+  store: FileStateStore;
+}
+
+export interface StageContextPack {
+  skill_guide?: string;
+  matched_references?: { path: string; content: string }[];
+  compound_solutions?: { path: string; content: string }[];
+  design_excerpt?: string;
+  failure_dossier?: {
+    previous_result?: { status?: string; failure_kind?: string; summary?: string; failed_acceptance?: unknown[] };
+    failed_checks?: { evidence_ref: string; command_id?: string; exit_code: number; stderr_tail?: string; stdout_tail?: string }[];
+  };
+  candidate_audit?: {
+    changed_files: { path: string; status: string }[];
+    write_paths: string[];
+    forbidden_paths: string[];
+    diff: string;
+  };
+}
+
+function clipUtf8(value: string, limit: number): string {
+  if (limit <= 0) return '';
+  if (Buffer.byteLength(value) <= limit) return value;
+  let size = 0, out = '';
+  for (const ch of value) {
+    const b = Buffer.byteLength(ch);
+    if (size + b > limit) break;
+    size += b; out += ch;
+  }
+  return out;
+}
+
+function safePromptText(value: string, secrets: readonly string[], limit?: number): string {
+  const redacted = redactText(value, secrets).replace(
+    /(?<![\w-])["']?[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*"\[REDACTED\]"/gi,
+    '[REDACTED]',
+  );
+  return limit === undefined ? redacted : clipUtf8(redacted, limit);
+}
+
+async function readLocalMarkdown(path: string): Promise<string | undefined> {
+  try {
+    const info = await lstat(path);
+    return info.isFile() && info.size <= 128 * 1024 ? await readFile(path, 'utf8') : undefined;
+  } catch { return undefined; }
+}
+
+const readDoc = async (repo: string, rel: string) =>
+  (await readLocalMarkdown(join(repo, rel))) ?? (await readLocalMarkdown(join(frameworkRoot, rel)));
+
+async function loadCompoundSolutions(repo: string, task: TaskSpec, secrets: readonly string[]): Promise<{ path: string; content: string }[]> {
+  const dir = join(repo, 'docs', 'solutions');
+  try {
+    const entries = await readdir(dir, { withFileTypes: true });
+    const keywords = [
+      ...task.risks,
+      ...(task.title ?? '').split(/[\s,.;:/\\()\[\]{}<>]+/),
+    ].map(w => w.trim().toLowerCase()).filter(w => w.length >= 2);
+    const hits: { path: string; content: string; score: number }[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
+      const body = await readLocalMarkdown(join(dir, entry.name));
+      if (!body) continue;
+      const hay = `${entry.name}\n${body}`.toLowerCase();
+      const score = keywords.length
+        ? keywords.reduce((n, kw) => n + (hay.includes(kw) ? 1 : 0), 0)
+        : 1;
+      if (score > 0 || entries.length <= 2) {
+        hits.push({ path: `docs/solutions/${entry.name}`, content: safePromptText(body, secrets), score });
+      }
+    }
+    hits.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+    const selected: { path: string; content: string }[] = [];
+    let budget = 3_500;
+    for (const hit of hits.slice(0, 2)) {
+      const piece = clipUtf8(hit.content, budget);
+      if (!piece) break;
+      selected.push({ path: hit.path, content: piece });
+      budget -= Buffer.byteLength(piece);
+    }
+    return selected;
+  } catch {
+    return [];
+  }
+}
+
+async function buildFailureDossier(
+  repo: string, runId: string, store: FileStateStore, secrets: readonly string[],
+): Promise<StageContextPack['failure_dossier']> {
+  const dossier: NonNullable<StageContextPack['failure_dossier']> = {};
+  try {
+    const rawResult = await store.readArtifact(runId, 'result.json');
+    if (rawResult) {
+      const parsed = JSON.parse(rawResult) as {
+        status?: string; failure_kind?: string; summary?: string;
+        acceptance?: { acceptance_id?: string; status?: string; evidence_ref?: string | null }[];
+      };
+      const failedAcc = Array.isArray(parsed.acceptance)
+        ? parsed.acceptance.filter(a => a?.status && a.status !== 'passed').slice(0, 12) : [];
+      dossier.previous_result = {
+        status: parsed.status,
+        failure_kind: parsed.failure_kind,
+        summary: parsed.summary ? safePromptText(parsed.summary, secrets, 1_500) : undefined,
+        ...(failedAcc.length ? { failed_acceptance: failedAcc } : {}),
+      };
+    }
+  } catch { /* ignore unreadable prior result */ }
+  try {
+    const dir = join(repo, '.agent-runtime', 'runs', runId);
+    const files = (await readdir(dir)).filter(name => /^(?:fixed|supplement)-.*\.json$/i.test(name)).sort();
+    const failedChecks: NonNullable<StageContextPack['failure_dossier']>['failed_checks'] = [];
+    let budget = 6_000;
+    for (const file of files) {
+      if (budget <= 0) break;
+      const body = await store.readArtifact(runId, file);
+      if (!body) continue;
+      const parsed = JSON.parse(body) as {
+        commandId?: string; exitCode?: unknown; exit_code?: unknown; stderr?: unknown; stdout?: unknown;
+      };
+      const code = typeof parsed.exitCode === 'number' ? parsed.exitCode
+        : typeof parsed.exit_code === 'number' ? parsed.exit_code : 0;
+      if (code === 0) continue;
+      const stderrText = typeof parsed.stderr === 'string' && parsed.stderr.trim()
+        ? safePromptText(parsed.stderr.slice(-1500), secrets, Math.min(2_000, budget)) : undefined;
+      const stdoutText = typeof parsed.stdout === 'string' && parsed.stdout.trim()
+        ? safePromptText(parsed.stdout.slice(-1500), secrets, Math.min(2_000, budget)) : undefined;
+      const entry = {
+        evidence_ref: file,
+        ...(parsed.commandId ? { command_id: parsed.commandId } : {}),
+        exit_code: code,
+        ...(stderrText ? { stderr_tail: stderrText } : {}),
+        ...(stdoutText ? { stdout_tail: stdoutText } : {}),
+      };
+      budget -= Buffer.byteLength(JSON.stringify(entry));
+      failedChecks.push(entry);
+    }
+    if (failedChecks.length) dossier.failed_checks = failedChecks;
+  } catch { /* ignore unreadable check receipts */ }
+  return dossier.previous_result || dossier.failed_checks?.length ? dossier : undefined;
+}
+
+function fitBudget(pack: StageContextPack, maxBytes: number): StageContextPack {
+  const bytes = () => Buffer.byteLength(JSON.stringify(pack));
+  if (bytes() <= maxBytes) return pack;
+  if (pack.candidate_audit?.diff) {
+    const excess = bytes() - maxBytes;
+    const target = Math.max(0, Buffer.byteLength(pack.candidate_audit.diff) - excess - 64);
+    pack.candidate_audit.diff = clipUtf8(pack.candidate_audit.diff, target);
+  }
+  if (bytes() > maxBytes && pack.matched_references?.length) {
+    pack.matched_references = pack.matched_references.slice(0, 1).map(ref => ({ ...ref, content: clipUtf8(ref.content, 1_500) }));
+  }
+  if (bytes() > maxBytes && pack.design_excerpt) pack.design_excerpt = clipUtf8(pack.design_excerpt, 1_500);
+  if (bytes() > maxBytes && pack.skill_guide) pack.skill_guide = clipUtf8(pack.skill_guide, 1_500);
+  if (bytes() > maxBytes) delete pack.matched_references;
+  if (bytes() > maxBytes) delete pack.compound_solutions;
+  if (bytes() > maxBytes) delete pack.design_excerpt;
+  if (bytes() > maxBytes) delete pack.skill_guide;
+  return pack;
+}
+
+export async function assembleStageContext(options: StageContextOptions): Promise<StageContextPack> {
+  const secrets = environmentSecrets();
+  const pack: StageContextPack = {};
+  const skillNames = options.stage === 'develop'
+    ? (options.task.depth === 'bug_fix' ? ['project-dev', 'project-fix'] : ['project-dev'])
+    : [options.stage === 'fix' ? 'project-fix' : 'project-test'];
+  const skillBody = (await Promise.all(skillNames.map(n => readDoc(options.repo, `.agents/skills/${n}/SKILL.md`)))).filter(Boolean).join('\n\n');
+  if (skillBody) pack.skill_guide = safePromptText(skillBody, secrets, 5_000);
+
+  const refSet = new Set<string>(routeDesign(options.task).references);
+  if (options.stage !== 'fix') refSet.add('.agents/references/blackbox-test-governance.md');
+  const refs: { path: string; content: string }[] = [];
+  for (let budget = 6_000, i = 0, list = [...refSet].slice(0, 3); i < list.length && budget > 0; i++) {
+    const raw = await readDoc(options.repo, list[i]!);
+    const snippet = raw ? safePromptText(raw, secrets, Math.min(2_500, budget)) : '';
+    if (snippet) { refs.push({ path: list[i]!, content: snippet }); budget -= Buffer.byteLength(snippet); }
+  }
+  if (refs.length) pack.matched_references = refs;
+
+  const solutions = await loadCompoundSolutions(options.repo, options.task, secrets);
+  if (solutions.length) pack.compound_solutions = solutions;
+
+  const designFile = options.approval.designRef.split('#')[0] ?? '';
+  if (designFile && isSha(options.approval.specRevision)) {
+    try {
+      const design = await readBlob(options.repo, options.approval.specRevision, designFile);
+      if (design) pack.design_excerpt = safePromptText(design, secrets, 5_000);
+    } catch { /* ignore if missing in synthetic repo */ }
+  }
+
+  if (options.stage === 'fix') {
+    const dossier = await buildFailureDossier(options.repo, options.runId, options.store, secrets);
+    if (dossier) pack.failure_dossier = dossier;
+  } else if (options.stage === 'test') {
+    let changedFiles: { path: string; status: string }[] = [], diffText = '';
+    if (isSha(options.baseSha) && isSha(options.candidateSha) && options.baseSha !== options.candidateSha) {
+      changedFiles = (await gitDiffEntries(options.repo, options.baseSha, options.candidateSha).catch(() => [])).slice(0, 64);
+      diffText = safePromptText(
+        await git(options.repo, ['diff', '--no-ext-diff', '--no-textconv', `${options.baseSha}..${options.candidateSha}`]).catch(() => ''),
+        secrets, 14_000,
+      );
+    }
+    pack.candidate_audit = {
+      changed_files: changedFiles, write_paths: [...options.task.write_paths],
+      forbidden_paths: [...(options.task.forbidden_paths ?? [])], diff: diffText,
+    };
+  }
+  return fitBudget(pack, MAX_STAGE_PACK_BYTES);
 }

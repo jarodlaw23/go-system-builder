@@ -89,6 +89,9 @@ checks:
 #   project_id: group/project
 #   token_env: WORKFLOW_GITLAB_TOKEN
 #   allow_insecure_http: true   # 仅允许内网 RFC1918 私网 HTTP，禁止公网明文 HTTP
+#   base_branch: main           # 可选：功能短分支基线与目标分支（如 feature/test6）
+#   target_branch: main         # 可选：MR 目标分支；未写 mrIid 时自动推分支并建 MR
+#   post_merge_stage: stage:verify-105  # 可选：MR 合入后先停在部署验证列，验收后 gitlab close
 ```
 
 > 全局配置过 `dev`/`qa` 时，项目里只覆盖单一字段（例如只写 `qa: { where: ssh }`）也会自动继承全局的 `runtime` 与 `model`。
@@ -120,6 +123,8 @@ checks:
 | 目的 | 命令 |
 | --- | --- |
 | 查看最近运行列表与状态 | `agent-workflow runs --limit 10` / `agent-workflow status --run RUN_ID` |
+| 初始化 GitLab 看板与盘点分支 | `agent-workflow gitlab bootstrap` / `agent-workflow gitlab branches` |
+| 按优先级自动领单 / 免胶水交付 | `agent-workflow gitlab next [--run]` / `agent-workflow run delivery --plan-key KEY` |
 | 实时查看脱敏运行日志 | `agent-workflow logs --run RUN_ID -f` |
 | 暂停 / 插话纠偏 / 续跑 | `agent-workflow pause --run RUN_ID` → `steer --run RUN_ID --message TEXT` → `resume --run RUN_ID` |
 | 取消运行或合前确认 | `agent-workflow cancel --run RUN_ID` / `agent-workflow approve --merge --run RUN_ID` |

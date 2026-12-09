@@ -4,12 +4,14 @@
 
 ## 任务、权限与单轨交接
 
-- 草案保持 `stage:backlog`。人工批准锁定 `spec_revision` 后，按稳定 `plan_key` 幂等发布任务并进入 `stage:ready-dev`。
-- `stage:*` 标签互斥。Issue 保留 AC 和交接头，MR 与报告引用该 Issue，大件证据用有保留期限的 Artifacts。
+- 初次接入 GitLab 项目可运行 `agent-workflow gitlab bootstrap --project . [--board 看板名]`，幂等创建全套彩色 `stage:*` / `prio:*` / `type:*` / `claimed:*` 标签并补齐看板阶段列；`agent-workflow gitlab next [--role all|dev|qa] [--run]` 按 `stage:rework > stage:ready-test > stage:ready-dev` 与 `prio:p0..p3` 自动排期领单。
+- 工单正文统一采用 `hkbcs-admin-go` 标准顶部 `--- ... ---` YAML Frontmatter + 四段式中文结构（`任务目标`、`范围与约束`含 `forbidden_paths`、`执行与测试环境`明确标出 `local` / `ssh` / `gitlab-ci`、`验收条件`复选框，独立 QA 通过后自动勾选 `- [x]`）；支持基于信任作者白名单与仓库内 `spec_revision` 的真正跨机接力（SSOT）与网页建单。
+- 草案保持 `stage:backlog`。人工批准锁定 `spec_revision` 后，按稳定 `plan_key` 幂等发布任务并进入 `stage:ready-dev`（纯验证单 `task_mode: test_only` 进入 `stage:ready-test`）。
+- `stage:*` 与 `claimed:*` 标签互斥：开发认领置 `stage:in-dev` + `claimed:<host>` 并发 `认领｜开发｜...`；自测通过自动推送短分支（`feature/<iid>-<slug>` / `bugfix/<iid>-<slug>`）并创建/更新 `Refs #<iid>` MR（默认 `remove_source_branch: true`，禁写 `Closes`），交接置 `stage:ready-test` 并释放 `claimed:*`；独立测试认领置 `stage:in-test` + `claimed:<host>`，报告附完整命令表、AC 证据矩阵表与环境拓扑。
 - 人工 `/agent test` 与 CLI `submit` 共用不可变 TestRequest，记录项目、Issue、40 位 `candidate_sha`、`spec_revision`、白名单 Profile 和 `request_id`。
 - 领取前核验触发者及 Profile 白名单，忽略代码块内示例、机器回写标记与已处理的 `note_id`。
-- 自动轮询仅由配置指定的唯一 `dispatcher_host` 执行。本地直跑先标记 `claimed`，轮询方跳过同一请求。
-- 候选代码在隔离检出目录执行。Runner 凭据与候选代码隔离，仅向模型提供授权且脱敏的日志与图像。
+- 自动轮询仅由配置指定的唯一 `dispatcher_host` 执行。本地直跑先标记 `claimed`，轮询方跳过同一请求；启用 `require_different_host: true` 时强制校验 QA 宿主机不同于开发宿主机。
+- 候选代码在隔离检出目录执行。Runner 凭据与候选代码隔离，向阶段上下文装配 Skill、匹配参考、`docs/solutions/` 经验、失败诊断包与候选代码审计 Diff（均经脱敏与 44 KiB 预算裁剪）。
 
 ## 独立会话证据与远程执行
 

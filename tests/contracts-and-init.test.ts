@@ -419,7 +419,7 @@ test('shorthand config expands a 10-line project file into a validated six-dimen
     model: 'sonnet', runtime: 'claude', agent_host: 'developer', tool_profile: 'qa-readonly',
     execution_target: 'project-local', environment_target: 'isolated-project',
   });
-  assert.deepEqual(expanded.tool_profiles['qa-readonly'], { allowed_tools: [] });
+  assert.deepEqual(expanded.tool_profiles['qa-readonly'], { allowed_tools: ['Read', 'Glob', 'Grep'] });
   assert.deepEqual(expanded.tool_profiles['dev-write'], { allowed_tools: ['workspace-write'] });
   const localEnv = expanded.environment_targets['isolated-project'];
   assert.equal(localEnv.kind, 'isolated_test');

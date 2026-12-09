@@ -72,7 +72,7 @@ function clipUtf8(value: string, limit: number): string {
 }
 
 export async function loadEvidence(
-  root: string, refs: readonly EvidenceRef[], maxLevel: EvidenceLevel,
+  root: string, refs: readonly EvidenceRef[], maxLevel: EvidenceLevel, maxBytes = 4096,
 ): Promise<LoadedEvidence[]> {
   if (![1, 2, 3, 4].includes(maxLevel)) throw new Error('Evidence level must be L1–L4');
   const selected = refs.filter(ref => ref.level <= maxLevel).sort((a, b) => a.level - b.level);
@@ -81,7 +81,7 @@ export async function loadEvidence(
   const base = await realpath(root);
   const secrets = environmentSecrets();
   const evidence: LoadedEvidence[] = [];
-  let remainder = 4096;
+  let remainder = maxBytes;
   for (const ref of selected) {
     if (![1, 2, 3, 4].includes(ref.level) || ref.path.length > 512 ||
         /[:\\\u0000-\u001f]/u.test(ref.path) || ref.path.split('/').some(p => !p || p === '.' || p === '..')) {

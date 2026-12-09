@@ -17,6 +17,10 @@ export interface TaskSpec extends WorkflowTask {
   risks: string[];
   depends_on: string[];
   write_paths: string[];
+  forbidden_paths?: string[];
+  priority?: 'p0' | 'p1' | 'p2' | 'p3';
+  task_mode?: 'dev_and_test' | 'test_only';
+  environment_note?: string;
   spec_revision?: string;
   test_diff_justification?: Omit<TestDiffJustification, 'approved'>;
 }
@@ -27,7 +31,7 @@ export interface LocalTask {
   stage: `stage:${string}`;
 }
 export interface TaskBackend {
-  syncPlanByKey(approval: DesignApproval, tasks: readonly TaskSpec[]): Promise<LocalTask[]>;
+  syncPlanByKey(approval: DesignApproval, tasks: readonly TaskSpec[], options?: { environmentSummary?: string }): Promise<LocalTask[]>;
   get(planKey: string): Promise<LocalTask | undefined>;
   assertReady(planKey: string): Promise<LocalTask>;
   markDone(planKey: string): Promise<void>;
@@ -72,6 +76,17 @@ export function validatePlan(approval: DesignApproval, tasks: readonly TaskSpec[
     }
     if (task.spec_revision && task.spec_revision !== approval.specRevision) {
       throw new Error(`Task ${task.plan_key} has a different design revision`);
+    }
+    if (task.forbidden_paths?.length) {
+      const clean = (p: string) => p.replace(/\/$/, '');
+      const overlaps = task.write_paths.some(rawW => {
+        const w = clean(rawW);
+        return task.forbidden_paths!.some(rawF => {
+          const f = clean(rawF);
+          return w === f || w.startsWith(`${f}/`) || f.startsWith(`${w}/`);
+        });
+      });
+      if (overlaps) throw new Error(`Task ${task.plan_key} has overlapping write_paths and forbidden_paths`);
     }
   }
 }

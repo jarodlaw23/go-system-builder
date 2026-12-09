@@ -7,7 +7,7 @@ const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
 export const isSha = (value: string): boolean => /^[a-f0-9]{40}$/.test(value) && value.length === 40;
 
-function safeGitEnv(): NodeJS.ProcessEnv {
+function safeGitEnv(allowProtocol = ''): NodeJS.ProcessEnv {
   // Git control variables must not redirect the index, repository, or object reads.
   return {
     ...Object.fromEntries(Object.entries(processEnvironment()).filter(([key]) => !/^GIT_/i.test(key))),
@@ -15,7 +15,7 @@ function safeGitEnv(): NodeJS.ProcessEnv {
     GIT_CONFIG_GLOBAL: nullDevice,
     GIT_NO_REPLACE_OBJECTS: '1',
     GIT_NO_LAZY_FETCH: '1',
-    GIT_ALLOW_PROTOCOL: '',
+    GIT_ALLOW_PROTOCOL: allowProtocol,
     GIT_TERMINAL_PROMPT: '0',
     GIT_LFS_SKIP_SMUDGE: '1',
     GIT_OPTIONAL_LOCKS: '0',
@@ -23,7 +23,9 @@ function safeGitEnv(): NodeJS.ProcessEnv {
   };
 }
 
-export async function git(repo: string, args: readonly string[], options?: { signal?: AbortSignal }): Promise<string> {
+async function execGit(
+  repo: string, args: readonly string[], options?: { signal?: AbortSignal; allowProtocol?: string; timeoutMs?: number },
+): Promise<string> {
   const prefix = [
     '--no-pager', '-c', `core.hooksPath=${nullDevice}`, '-c', 'core.fsmonitor=false',
     '-c', 'core.quotePath=false',
@@ -31,8 +33,8 @@ export async function git(repo: string, args: readonly string[], options?: { sig
   let stdout: Buffer;
   try {
     ({ stdout } = await exec('git', [...prefix, ...args], {
-      cwd: repo, shell: false, env: safeGitEnv(), encoding: 'buffer',
-      windowsHide: true, timeout: 30_000, maxBuffer: 16 * 1024 * 1024, signal: options?.signal,
+      cwd: repo, shell: false, env: safeGitEnv(options?.allowProtocol ?? ''), encoding: 'buffer',
+      windowsHide: true, timeout: options?.timeoutMs ?? 30_000, maxBuffer: 16 * 1024 * 1024, signal: options?.signal,
     }));
   } catch (error) {
     const failure = error as { stderr?: Buffer; code?: number | string; signal?: string };
@@ -44,6 +46,125 @@ export async function git(repo: string, args: readonly string[], options?: { sig
   } catch {
     throw new Error(`Git ${args[0] ?? 'operation'} returned invalid UTF-8`);
   }
+}
+
+export function git(repo: string, args: readonly string[], options?: { signal?: AbortSignal }): Promise<string> {
+  return execGit(repo, args, options);
+}
+
+export function gitNetwork(
+  repo: string, args: readonly string[], options?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<string> {
+  return execGit(repo, args, { allowProtocol: 'ssh:https:http:file', timeoutMs: options?.timeoutMs ?? 60_000, signal: options?.signal });
+}
+
+const protectedExact = new Set(['HEAD', 'main', 'master', 'develop', 'pro', 'prod']);
+const protectedPatterns = [/^prod\d+$/, /^pre-develop(?:[-/].*)?$/, /^release\/.+$/, /^feature\/test\d*$/];
+const validRemote = (remote: string) => /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(remote);
+
+export function isProtectedBranch(branch: string, extraProtected?: Iterable<string>): boolean {
+  if (protectedExact.has(branch) || protectedPatterns.some(pattern => pattern.test(branch))) return true;
+  if (extraProtected) for (const item of extraProtected) if (item === branch) return true;
+  return false;
+}
+
+export function assertSafeBranchName(branch: string): void {
+  if (!branch || branch.length > 256 || branch.startsWith('-') || branch.startsWith('/') ||
+      branch.endsWith('/') || branch.endsWith('.') || branch.includes('..') || branch.includes('//') ||
+      branch.includes('@{') || /\.lock(?:\/|$)/.test(branch) || /[\x00-\x1f\x7f\s~^:?*\[\\]/.test(branch)) {
+    throw new Error(`Unsafe Git branch name: ${branch}`);
+  }
+}
+
+export async function currentBranch(repo: string, options?: { signal?: AbortSignal }): Promise<string | undefined> {
+  try {
+    const name = (await git(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD'], options)).trim();
+    return name || undefined;
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Git symbolic-ref failed (1)') return undefined;
+    throw error;
+  }
+}
+
+export async function pushCandidateBranch(repo: string, options: {
+  remote?: string; candidateSha: string; branch: string; extraProtected?: Iterable<string>; signal?: AbortSignal;
+}): Promise<void> {
+  const remote = options.remote ?? 'origin';
+  if (!validRemote(remote)) throw new Error(`Invalid Git remote name: ${remote}`);
+  if (!isSha(options.candidateSha)) throw new Error('Push requires a full 40-character candidate SHA');
+  assertSafeBranchName(options.branch);
+  if (isProtectedBranch(options.branch, options.extraProtected)) {
+    throw new Error(`Refusing to push candidate onto protected branch: ${options.branch}`);
+  }
+  const refspec = `${options.candidateSha}:refs/heads/${options.branch}`;
+  try {
+    await gitNetwork(repo, ['push', '--porcelain', '--', remote, refspec], { signal: options.signal });
+  } catch (error) {
+    if (!(error instanceof Error) || !/non-fast-forward|fetch first|\[rejected\]/i.test(error.message)) throw error;
+    await gitNetwork(repo, ['push', '--porcelain', '--', remote, `+${refspec}`], { signal: options.signal });
+  }
+}
+
+export interface RemoteBranchAudit {
+  remote: string;
+  targets: string[];
+  protected: { branch: string; sha: string }[];
+  merged: { branch: string; sha: string; mergedInto: string[] }[];
+  unmerged: { branch: string; sha: string; ageDays: number; stale: boolean }[];
+  deleted: string[];
+}
+
+export async function auditRemoteBranches(repo: string, options?: {
+  remote?: string; targets?: readonly string[]; extraProtected?: readonly string[];
+  staleDays?: number; fetch?: boolean; deleteMerged?: boolean; confirm?: boolean; signal?: AbortSignal;
+}): Promise<RemoteBranchAudit> {
+  const remote = options?.remote ?? 'origin';
+  if (!validRemote(remote)) throw new Error(`Invalid Git remote name: ${remote}`);
+  const staleDays = options?.staleDays ?? 30;
+  if (!Number.isSafeInteger(staleDays) || staleDays < 0) throw new Error(`Invalid staleDays: ${staleDays}`);
+  if (options?.fetch) await gitNetwork(repo, ['fetch', '--prune', '--', remote], { signal: options.signal });
+  const targetNames = options?.targets?.length ? [...options.targets] : ['feature/test6', 'feature/test5', 'feature/test3', 'prod3', 'main', 'master'];
+  const targets: { name: string; sha: string }[] = [];
+  for (const name of targetNames) {
+    assertSafeBranchName(name);
+    const sha = await resolveCommit(repo, `refs/remotes/${remote}/${name}`).catch(() => resolveCommit(repo, `refs/heads/${name}`).catch(() => undefined));
+    if (sha) targets.push({ name, sha });
+  }
+  const raw = await git(repo, ['for-each-ref', '--format=%(refname:short)\t%(objectname)\t%(committerdate:unix)', `refs/remotes/${remote}/`], { signal: options?.signal });
+  const nowUnix = Math.floor(Date.now() / 1000);
+  const protectedList: RemoteBranchAudit['protected'] = [];
+  const merged: RemoteBranchAudit['merged'] = [];
+  const unmerged: RemoteBranchAudit['unmerged'] = [];
+  for (const line of raw.split(/\r?\n/).filter(Boolean)) {
+    const [shortName, sha, unixText] = line.split('\t');
+    if (!shortName || !sha || !isSha(sha)) continue;
+    const prefix = `${remote}/`;
+    const branch = shortName.startsWith(prefix) ? shortName.slice(prefix.length) : shortName;
+    if (branch === 'HEAD') continue;
+    if (isProtectedBranch(branch, options?.extraProtected)) {
+      protectedList.push({ branch, sha });
+      continue;
+    }
+    const mergedInto: string[] = [];
+    for (const target of targets) {
+      if (await assertDescendant(repo, sha, target.sha).then(() => true, () => false)) mergedInto.push(target.name);
+    }
+    if (mergedInto.length) {
+      merged.push({ branch, sha, mergedInto });
+    } else {
+      const ageDays = Math.max(0, Math.floor((nowUnix - Number(unixText || nowUnix)) / 86_400));
+      unmerged.push({ branch, sha, ageDays, stale: ageDays >= staleDays });
+    }
+  }
+  const deleted: string[] = [];
+  if (options?.deleteMerged && options?.confirm) {
+    for (const entry of merged) {
+      assertSafeBranchName(entry.branch);
+      await gitNetwork(repo, ['push', '--porcelain', '--', remote, `:refs/heads/${entry.branch}`], { signal: options.signal });
+      deleted.push(entry.branch);
+    }
+  }
+  return { remote, targets: targets.map(t => t.name), protected: protectedList, merged, unmerged, deleted };
 }
 
 export async function resolveCommit(repo: string, ref: string): Promise<string> {

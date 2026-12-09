@@ -1,0 +1,390 @@
+import { lstat } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { environmentSecrets, redactText, runProcess } from '../adapters/process-tree.js';
+import type { TranscriptEntry } from '../adapters/interface.js';
+import type { FileStateStore } from '../engine/store.js';
+import type { DesignApproval } from '../engine/gates.js';
+import type { TaskSpec } from './task-backend.js';
+import { assertDescendant, git, headSha } from './git.js';
+
+interface OrcaBridgeState {
+  terminalCreated?: boolean; taskBranch?: string; taskWorktreePath?: string; taskWorktreeId?: string;
+  devSessionId?: string; qaSessionId?: string; qaSessionCandidateSha?: string; lastFallbackReason?: string;
+}
+export interface OrcaBridgeOptions { repo: string; runId: string; planKey: string; store: FileStateStore; }
+export interface OrcaChatStageInput {
+  stage: 'develop' | 'fix' | 'test'; runtimeKind: 'codex' | 'claude' | 'agy'; model: string;
+  task: TaskSpec; approval: DesignApproval; candidateSha: string; persistSession?: boolean;
+  promptPayload: string; allowedPaths: readonly string[]; targetCwd: string; timeoutMs: number;
+  signal?: AbortSignal; onTranscript?: (entry: TranscriptEntry) => void;
+}
+const cliEntry = fileURLToPath(new URL('../cli/index.js', import.meta.url));
+const shQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+const cleanText = (value: string, max = 200) =>
+  redactText(value, environmentSecrets()).replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, max);
+const isOrcaEnabled = () => process.env.AGENT_WORKFLOW_ORCA !== '0' && Boolean(
+  process.env.AGENT_WORKFLOW_ORCA_BIN || process.env.AGENT_WORKFLOW_ORCA === '1' ||
+  process.env.ORCA_CLI_COMMAND || process.env.ORCA_AGENT_SESSION_ID);
+
+function orcaBinary(): string {
+  return process.env.AGENT_WORKFLOW_ORCA_BIN || process.env.ORCA_CLI_COMMAND || 'orca';
+}
+
+function tagPrefix(planKey: string, issueRef?: string, mrRef?: string): string {
+  if (issueRef && mrRef) return `[#${issueRef} !${mrRef} · ${planKey}]`;
+  if (issueRef) return `[#${issueRef} · ${planKey}]`;
+  return `[${planKey}]`;
+}
+
+function canonicalFallbackBranch(planKey: string): string {
+  const slug = planKey.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'task';
+  return `workflow/${slug}`;
+}
+
+const hasGit = (path: string) => lstat(join(path, '.git')).then(() => true, () => false);
+
+async function callOrcaRaw(
+  cwd: string, args: readonly string[], timeoutMs = 10_000, signal?: AbortSignal,
+): Promise<{ exitCode: number | null; parsed?: Record<string, unknown> }> {
+  try {
+    const res = await runProcess({ binary: orcaBinary(), args, cwd, timeoutMs, signal, stdoutLimitBytes: 131_072 });
+    const parsed = res.stdout.trim() ? JSON.parse(res.stdout) as Record<string, unknown> : undefined;
+    return { exitCode: res.exitCode, parsed: parsed?.ok === true ? parsed : undefined };
+  } catch { return { exitCode: null }; }
+}
+
+const callOrca = async (cwd: string, args: readonly string[], timeoutMs = 10_000, signal?: AbortSignal) => {
+  const res = await callOrcaRaw(cwd, args, timeoutMs, signal);
+  return res.exitCode === 0 ? res.parsed : undefined;
+};
+
+function extractSessionId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().replace(/^(?:orca_session_id:|structured-agent-session-)/, '');
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{3,127}$/.test(trimmed) ? trimmed : undefined;
+}
+
+function parseChatReply(stage: 'develop' | 'fix' | 'test', raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  let body: Record<string, unknown> | undefined;
+  try {
+    body = JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    const blocks = [...trimmed.matchAll(/```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```/gu)];
+    if (blocks.length !== 1) return false;
+    const block = blocks[0]!;
+    const otherFence = /^ {0,3}(?:`{3,}[^`\r\n]*|~{3,}[^\r\n]*)\r?$/mu;
+    if (otherFence.test(trimmed.slice(0, block.index)) || otherFence.test(trimmed.slice(block.index + block[0].length))) return false;
+    try { body = JSON.parse(block[1]!) as Record<string, unknown>; } catch { return false; }
+  }
+  if (!body || typeof body !== 'object') return false;
+  return stage === 'test'
+    ? typeof body.status === 'string' || Array.isArray(body.supplement_commands)
+    : body.completed === true;
+}
+
+function formatChatPrompt(input: OrcaChatStageInput): string {
+  const skillName = input.stage === 'develop' ? 'project-dev' : input.stage === 'fix' ? 'project-fix' : 'project-test';
+  const roleLabel = input.stage === 'develop' ? '开发工程师（严格只写允许路径）'
+    : input.stage === 'fix' ? '返修工程师（定位根因最小修复）' : '独立 QA 审核员（严格只读审计与验收）';
+  const acLines = (input.task.acceptance ?? []).map(ac => `- ${ac.id}: ${ac.description}`).join('\n');
+  const guardLine = `本会话由 agent-workflow 引擎显式单阶段调用（${skillName}），方案已获批准：严禁进入 project-orchestrator，严禁提问等待人工确认，严禁调用 agent-workflow CLI。`;
+  const ruleLine = input.stage === 'test'
+    ? '禁止修改任何文件。请先用 3–5 条简洁中文要点汇报只读审计结论（1. 封印测试回执核对；2. 写入边界与代码逻辑核对；3. 测试断言真实性核对；正文中不要使用任何三反引号 ``` 围栏，路径/命令仅用单反引号），然后在回复最末尾仅输出唯一一个 ```json 代码块（严格符合 required_result_shape）。'
+    : `只修改允许写入路径（禁改 ${input.task.forbidden_paths?.join('、') || '无关文件'}），禁止执行 git commit 或 git push；修改并自测通过后，请先用 2–4 条简洁中文要点汇报实际改动与自测结果（正文中不要使用三反引号 \`\`\` 围栏），然后在回复最末尾仅输出唯一一个 \`\`\`json 代码块：{"completed": true}。`;
+  return [
+    `## [agent-workflow] ${input.task.plan_key} · ${roleLabel}`,
+    `- **候选 SHA**：\`${input.candidateSha}\``,
+    `- **允许写入**：${input.allowedPaths.join(', ') || '无（只读）'}`,
+    ...(input.task.forbidden_paths?.length ? [`- **禁止修改**：${input.task.forbidden_paths.join(', ')}`] : []),
+    ...(acLines ? ['### 验收条件', acLines] : []),
+    '', guardLine, ruleLine, '', '```json', input.promptPayload, '```',
+  ].join('\n');
+}
+
+export class OrcaBridge {
+  private readonly enabled: boolean;
+  private checked = false;
+  private available = false;
+  private started = false;
+  private cached: OrcaBridgeState = {};
+  constructor(private readonly options: OrcaBridgeOptions) { this.enabled = isOrcaEnabled(); }
+
+  private async ensureAvailable(): Promise<boolean> {
+    if (!this.enabled) return false;
+    if (this.checked) return this.available;
+    this.checked = true;
+    const res = await callOrca(this.options.repo, ['worktree', 'show', '--worktree', `path:${this.options.repo}`, '--json']);
+    this.available = Boolean(res);
+    if (this.available) this.cached = await this.readState();
+    return this.available;
+  }
+
+  private async readState(): Promise<OrcaBridgeState> {
+    try {
+      const raw = await this.options.store.readArtifact(this.options.runId, 'orca-bridge.json');
+      return raw ? JSON.parse(raw) as OrcaBridgeState : {};
+    } catch { return {}; }
+  }
+
+  private async writeState(patch: Partial<OrcaBridgeState>): Promise<OrcaBridgeState> {
+    this.cached = { ...this.cached, ...patch };
+    try {
+      await this.options.store.writeArtifact(this.options.runId, 'orca-bridge.json', JSON.stringify(this.cached, null, 2));
+    } catch { /* Non-fatal UI state */ }
+    return this.cached;
+  }
+
+  private linkArgs(issueRef?: string, mrRef?: string, clearUnset = false): string[] {
+    if (process.env.AGENT_WORKFLOW_ORCA_GITLAB_LINKS === '1') {
+      return [...(issueRef ? ['--gitlab-issue', cleanText(issueRef, 512)] : []), ...(mrRef ? ['--gitlab-mr', cleanText(mrRef, 512)] : [])];
+    }
+    return clearUnset ? ['--gitlab-mr', 'null', '--gitlab-issue', 'null'] : [];
+  }
+
+  private worktreeCommentArgs(comment: string, issueRef?: string, mrRef?: string, clearLinks = false): string[] {
+    return ['--comment', cleanText(comment), ...this.linkArgs(issueRef, mrRef, clearLinks), '--json'];
+  }
+
+  async onRunStart(info: { devLabel: string; taskBranch?: string; baseSha: string; issueRef?: string; mrRef?: string }): Promise<void> {
+    if (this.started || !(await this.ensureAvailable())) return;
+    this.started = true;
+    const { repo, runId, planKey } = this.options;
+    const saved = await this.readState();
+    const taskBranch = saved.taskBranch ?? info.taskBranch ?? canonicalFallbackBranch(planKey);
+    const note = `${tagPrefix(planKey, info.issueRef, info.mrRef)} 开发中 (${info.devLabel})`;
+    await callOrca(repo, ['repo', 'set', '--repo', `path:${repo}`, '--external-worktree-visibility', 'show', '--json']);
+    await callOrca(repo, ['worktree', 'set', '--worktree', `path:${repo}`, '--workspace-status', 'in-progress',
+      ...this.worktreeCommentArgs(note, info.issueRef, info.mrRef, true)]);
+    let { taskWorktreePath, taskWorktreeId } = saved;
+    if (!taskWorktreePath) {
+      const list = await callOrca(repo, ['worktree', 'list', '--repo', `path:${repo}`, '--json']);
+      const rows = (list?.result as { worktrees?: { id?: string; path?: string; branch?: string }[] } | undefined)?.worktrees ?? [];
+      const existing = rows.find(w => w.branch === `refs/heads/${taskBranch}` || w.branch === taskBranch);
+      if (existing?.path) {
+        taskWorktreePath = existing.path; taskWorktreeId = existing.id;
+      } else {
+        const displayName = cleanText(taskBranch.replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, ''), 48) || 'task';
+        const created = await callOrca(repo, ['worktree', 'create', '--repo', `path:${repo}`, '--parent-worktree', `path:${repo}`,
+          '--name', displayName, '--branch', taskBranch, '--base-branch', info.baseSha, '--setup', 'skip',
+          ...this.worktreeCommentArgs(note, info.issueRef, info.mrRef, false)], 20_000);
+        const wt = (created?.result as { worktree?: { id?: string; path?: string } } | undefined)?.worktree;
+        if (typeof wt?.path === 'string') { taskWorktreePath = wt.path; taskWorktreeId = typeof wt.id === 'string' ? wt.id : undefined; }
+      }
+      await this.writeState({ taskBranch, ...(taskWorktreePath ? { taskWorktreePath } : {}), ...(taskWorktreeId ? { taskWorktreeId } : {}) });
+    }
+    if (!saved.terminalCreated) {
+      const cmd = `${shQuote(process.execPath)} ${shQuote(cliEntry)} logs --project ${shQuote(repo)} --run ${shQuote(runId)} -f`;
+      const created = await callOrca(repo, ['terminal', 'create', '--worktree', taskWorktreePath ? `path:${taskWorktreePath}` : `path:${repo}`,
+        '--title', cleanText(`Workflow · ${planKey}`, 64), '--keep-open', '--command', cmd, '--json']);
+      if (created) await this.writeState({ terminalCreated: true });
+    }
+  }
+
+  async syncWorktreeHead(candidateSha: string): Promise<void> {
+    const wt = this.cached.taskWorktreePath, branch = this.cached.taskBranch;
+    if (!wt || !branch || !(await hasGit(wt))) return;
+    try {
+      await git(wt, ['checkout', '-f', '-B', branch, candidateSha]);
+      await git(wt, ['clean', '-fd']);
+    } catch { /* Non-fatal UI sync */ }
+  }
+
+  async onWorktreeActive(cwd: string, role: 'dev' | 'fix' | 'qa', modelLabel: string, issueRef?: string, mrRef?: string): Promise<void> {
+    if (!(await this.ensureAvailable())) return;
+    const status = role === 'qa' ? 'in-review' : 'in-progress';
+    const label = role === 'qa' ? '独立 QA' : role === 'fix' ? '自动返修' : '隔离开发';
+    const target = this.cached.taskWorktreePath ?? cwd;
+    const prefix = tagPrefix(this.options.planKey, issueRef, mrRef);
+    await callOrca(this.options.repo, [
+      'worktree', 'set', '--worktree', `path:${target}`,
+      '--display-name', cleanText(this.cached.taskBranch ?? `${role} · ${this.options.planKey}`, 80),
+      '--workspace-status', status,
+      ...this.worktreeCommentArgs(`${prefix} ${label} (${modelLabel})`, issueRef, mrRef),
+    ]);
+  }
+
+  async onHandoffReady(info: { workBranch?: string; shortSha: string; qaLabel: string; issueRef?: string; mrRef?: string }): Promise<void> {
+    if (!(await this.ensureAvailable())) return;
+    const prefix = tagPrefix(this.options.planKey, info.issueRef, info.mrRef);
+    const branchNote = info.workBranch ? `已推送 ${info.workBranch}` : '已提交候选';
+    const msg = `${prefix} ${branchNote} (${info.shortSha}) · QA (${info.qaLabel}) 验收中`;
+    for (const target of new Set([this.options.repo, ...(this.cached.taskWorktreePath ? [this.cached.taskWorktreePath] : [])])) {
+      await callOrca(this.options.repo, [
+        'worktree', 'set', '--worktree', `path:${target}`, '--workspace-status', 'in-review',
+        ...this.worktreeCommentArgs(msg, info.issueRef, info.mrRef),
+      ]);
+    }
+  }
+
+  async tryRunStageInOrcaChat(input: OrcaChatStageInput): Promise<{ fileOut?: string; sessionId: string } | undefined> {
+    if (process.env.AGENT_WORKFLOW_ORCA_MODE === 'bridge') return undefined;
+    if (!(await this.ensureAvailable())) return undefined;
+    const wt = this.cached.taskWorktreePath;
+    if (!wt) return undefined;
+
+    const agentId = input.runtimeKind === 'agy' ? 'antigravity' : input.runtimeKind;
+    const saved = await this.readState();
+    const isGitWt = await hasGit(wt);
+    if (isGitWt && this.cached.taskBranch) {
+      await git(wt, ['checkout', '-f', '-B', this.cached.taskBranch, input.candidateSha]);
+      await git(wt, ['clean', '-fd']);
+    }
+    const rollbackWt = async () => { if (isGitWt) await this.syncWorktreeHead(input.candidateSha); };
+
+    try {
+      let sessionId = input.stage === 'fix' && input.persistSession ? saved.devSessionId
+        : input.stage === 'test' && saved.qaSessionCandidateSha === input.candidateSha ? saved.qaSessionId : undefined;
+      let baselineEntryCount = 0;
+      if (sessionId) {
+        const checkShow = await callOrca(wt, ['agent', 'show', `orca_session_id:${sessionId}`, '--json'], 10_000, input.signal);
+        if (!checkShow) sessionId = undefined;
+        else {
+          const priorRead = await callOrca(wt, ['agent', 'read', `orca_session_id:${sessionId}`, '--limit', '100', '--json'], 10_000, input.signal);
+          baselineEntryCount = ((priorRead?.result as { entries?: unknown[] } | undefined)?.entries ?? []).length;
+        }
+      }
+      if (!sessionId) {
+        const beforeList = await callOrca(wt, ['agent', 'list', '--worktree', `path:${wt}`, '--json'], 10_000, input.signal);
+        const beforeIds = new Set(
+          ((beforeList?.result as { agents?: { orcaSessionId?: string }[] } | undefined)?.agents ?? [])
+            .map(a => a.orcaSessionId).filter((v): v is string => Boolean(v)),
+        );
+        const launch = await callOrca(wt, [
+          'agent', 'launch', '--agent', agentId, '--model', input.model,
+          '--worktree', `path:${wt}`, '--surface', 'chat', '--json',
+        ], 25_000, input.signal);
+        type LaunchOutcome = { kind?: string; sessionId?: string; orcaSessionId?: string; handle?: string };
+        const resultObj = (launch?.result ?? {}) as {
+          orcaSessionId?: string; sessionId?: string; outcome?: LaunchOutcome; launch?: { outcome?: LaunchOutcome };
+        };
+        const outcomeObj = resultObj.outcome ?? resultObj.launch?.outcome;
+        if (outcomeObj?.kind && outcomeObj.kind !== 'structured') {
+          throw new Error(`Orca launched ${outcomeObj.kind} instead of chat`);
+        }
+        sessionId = extractSessionId(resultObj.orcaSessionId) ?? extractSessionId(resultObj.sessionId) ??
+          extractSessionId(outcomeObj?.sessionId) ?? extractSessionId(outcomeObj?.orcaSessionId) ??
+          extractSessionId(outcomeObj?.handle);
+        if (!sessionId) {
+          const afterList = await callOrca(wt, ['agent', 'list', '--worktree', `path:${wt}`, '--json'], 10_000, input.signal);
+          const created = ((afterList?.result as { agents?: { orcaSessionId?: string; kind?: string; agent?: string }[] } | undefined)?.agents ?? [])
+            .find(a => a.kind === 'chat' && a.agent === agentId && a.orcaSessionId && !beforeIds.has(a.orcaSessionId));
+          sessionId = created?.orcaSessionId;
+        }
+        if (!sessionId) throw new Error('Unable to resolve launched Orca chat session ID');
+        await this.writeState(input.stage === 'test'
+          ? { qaSessionId: sessionId, qaSessionCandidateSha: input.candidateSha } : { devSessionId: sessionId });
+      }
+
+      input.onTranscript?.({ type: 'session', sessionId: `orca:${sessionId}` });
+      const formatted = formatChatPrompt(input);
+      const sendRes = await callOrca(wt, [
+        'agent', 'send', '--id', `orca_session_id:${sessionId}`, '--text', formatted, '--json',
+      ], 15_000, input.signal);
+      const sendObj = (sendRes?.result ?? {}) as {
+        requestId?: string; request_id?: string; id?: string;
+        receipt?: { requestId?: string }; mutation?: { requestId?: string };
+      };
+      const requestId = sendObj.requestId ?? sendObj.request_id ?? sendObj.id ??
+        sendObj.receipt?.requestId ?? sendObj.mutation?.requestId;
+      if (!requestId || typeof requestId !== 'string') throw new Error('Orca agent send did not return requestId');
+
+      const waitSecs = Math.min(600, Math.max(10, Math.ceil(input.timeoutMs / 1000)));
+      const waitRes = await callOrcaRaw(wt, ['agent', 'wait', requestId, '--timeout', String(waitSecs), '--json'],
+        (waitSecs + 15) * 1000, input.signal);
+      const outcome = (waitRes.parsed?.result as { outcome?: string } | undefined)?.outcome;
+      if (waitRes.exitCode !== 0 || !waitRes.parsed || (outcome && outcome !== 'success')) {
+        throw new Error('Orca agent turn did not finish cleanly');
+      }
+
+      const readRes = await callOrca(wt, [
+        'agent', 'read', `orca_session_id:${sessionId}`, '--limit', '50', '--json',
+      ], 15_000, input.signal);
+      const entries = ((readRes?.result as { entries?: { kind?: string; name?: string; role?: string; text?: string }[] } | undefined)?.entries ?? [])
+        .slice(baselineEntryCount);
+      for (const entry of entries) {
+        if (entry.kind === 'tool' && entry.name) input.onTranscript?.({ type: 'tool', text: entry.name });
+        else if (entry.kind === 'message' && entry.role === 'assistant' && entry.text) {
+          input.onTranscript?.({ type: 'assistant', text: entry.text });
+        }
+      }
+      const reply = [...entries].reverse().find(e => e.kind === 'message' && e.role === 'assistant' && e.text?.trim())?.text;
+      if (!reply || !parseChatReply(input.stage, reply)) {
+        throw new Error('Orca chat did not return expected structured JSON output');
+      }
+
+      if (isGitWt) {
+        if (input.stage === 'test') {
+          if (await headSha(wt) !== input.candidateSha || (await git(wt, ['status', '--porcelain', '-z'])) !== '') {
+            throw new Error('Independent QA modified workspace files');
+          }
+        } else {
+          if (await headSha(wt) !== input.candidateSha) {
+            await assertDescendant(wt, input.candidateSha, await headSha(wt));
+            await git(wt, ['reset', '--soft', input.candidateSha]);
+          }
+          await git(wt, ['add', '--all']);
+          if (await git(wt, ['status', '--porcelain', '-z'])) {
+            const treeSha = (await git(wt, ['write-tree'])).trim();
+            await git(input.targetCwd, ['read-tree', '--reset', '-u', treeSha]);
+          }
+        }
+      }
+      input.onTranscript?.({ type: 'result', text: 'orca_chat_completed' });
+      return { fileOut: reply, sessionId: `orca:${sessionId}` };
+    } catch (error) {
+      const reason = cleanText(error instanceof Error ? error.message : String(error), 120);
+      await rollbackWt();
+      await this.writeState({ lastFallbackReason: reason });
+      input.onTranscript?.({ type: 'workflow', text: `[orca-chat] fallback to headless sandbox (${reason})` });
+      return undefined;
+    }
+  }
+
+  async onRunSettled(info: {
+    stage: string; qa?: string; devLabel?: string; qaLabel?: string;
+    candidateSha: string; issueRef?: string; mrRef?: string; changedFiles?: readonly string[];
+  }): Promise<void> {
+    if (!(await this.ensureAvailable())) return;
+    const { repo, planKey } = this.options;
+    const status = info.stage === 'AwaitingMerge' ? 'in-review' : info.stage === 'Done' ? 'completed' : 'in-progress';
+    const prefix = tagPrefix(planKey, info.issueRef, info.mrRef);
+    const summary = info.stage === 'AwaitingMerge'
+      ? `${prefix} QA 通过 (${info.devLabel ?? 'dev'} → ${info.qaLabel ?? 'qa'}) · 待确认合并 (${info.candidateSha.slice(0, 8)})`
+      : `${prefix} 停在 ${info.stage}${info.qa ? ` (${info.qa})` : ''}`;
+
+    await this.syncWorktreeHead(info.candidateSha);
+    for (const target of new Set([repo, ...(this.cached.taskWorktreePath ? [this.cached.taskWorktreePath] : [])])) {
+      await callOrca(repo, [
+        'worktree', 'set', '--worktree', `path:${target}`, '--workspace-status', status,
+        '--unread', ...this.worktreeCommentArgs(summary, info.issueRef, info.mrRef),
+      ]);
+    }
+    if (info.stage !== 'AwaitingMerge') return;
+    const wt = this.cached.taskWorktreePath;
+    if (!wt) return;
+    for (const file of (info.changedFiles ?? []).slice(0, 8)) {
+      await callOrca(repo, ['file', 'open', file, '--worktree', `path:${wt}`, '--json']);
+    }
+  }
+}
+
+export async function finalizeOrcaRun(
+  repo: string, store: FileStateStore, runId: string, planKey: string, finalStatus: 'completed' | 'todo',
+): Promise<void> {
+  if (!isOrcaEnabled()) return;
+  const check = await callOrca(repo, ['worktree', 'show', '--worktree', `path:${repo}`, '--json']);
+  if (!check) return;
+  try {
+    const raw = await store.readArtifact(runId, 'orca-bridge.json');
+    const saved = raw ? JSON.parse(raw) as OrcaBridgeState : undefined;
+    if (saved?.taskWorktreePath || saved?.taskBranch) {
+      const selector = saved.taskWorktreePath ? `path:${saved.taskWorktreePath}` : `branch:${saved.taskBranch}`;
+      await callOrca(repo, ['worktree', 'rm', '--worktree', selector, '--force', '--delete-branch', '--json']);
+    }
+  } catch { /* Non-fatal UI cleanup */ }
+  const note = finalStatus === 'completed' ? `[${planKey}] 已合并收尾` : `[${planKey}] 已取消运行`;
+  await callOrca(repo, ['worktree', 'set', '--worktree', `path:${repo}`, '--workspace-status', finalStatus, '--comment', cleanText(note), '--json']);
+}
