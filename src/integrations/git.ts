@@ -9,10 +9,10 @@ export const isSha = (value: string): boolean => /^[a-f0-9]{40}$/.test(value) &&
 
 function safeGitEnv(allowProtocol = ''): NodeJS.ProcessEnv {
   // Git control variables must not redirect the index, repository, or object reads.
+  // Network pushes/fetches may rely on system/user credential helpers (e.g. osxkeychain).
   return {
     ...Object.fromEntries(Object.entries(processEnvironment()).filter(([key]) => !/^GIT_/i.test(key))),
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: nullDevice,
+    ...(!allowProtocol ? { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: nullDevice } : {}),
     GIT_NO_REPLACE_OBJECTS: '1',
     GIT_NO_LAZY_FETCH: '1',
     GIT_ALLOW_PROTOCOL: allowProtocol,

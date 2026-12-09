@@ -209,9 +209,10 @@ export async function publishDelivery(
     `${s.stage === 'develop' ? '开发' : s.stage === 'fix' ? '返修' : '独立验收'} ${(s.durationMs / 1000).toFixed(1)}s (${s.surface})`).join(' / ') : '';
   const identity = report?.actual_runtime && report?.actual_model
     ? `- **执行端 / 模型**：\`${hostTag}\` · ${line(report.actual_runtime)} / ${line(report.actual_model)}${state.developer ? `（已核对 ≠ 开发端 ${line(state.developer.actual_runtime)} / ${line(state.developer.actual_model)}）` : ''}${stagePerf ? ` · 耗时：${stagePerf}` : ''}` : '';
-  const checkRows = telemetry?.checks?.length ? [
+  const latestChecks = [...new Map((telemetry?.checks ?? []).map(c => [c.commandId, c])).values()];
+  const checkRows = latestChecks.length ? [
     '#### 执行命令与回执', '| 检查项 | 执行位置与实际命令 | 退出码 | 耗时 / 统计 | 证据回执 |', '| :--- | :--- | :---: | :--- | :--- |',
-    ...telemetry.checks.slice(-8).map(c =>
+    ...latestChecks.slice(-8).map(c =>
       `| \`${line(c.commandId)}\` | \`${line(c.commandLine)}\` | ${c.exitCode ?? '-'} | ${(c.durationMs / 1000).toFixed(1)}s${c.tapSummary ? ` (${c.tapSummary})` : ''} | ${c.evidenceRef ? `\`${line(c.evidenceRef)}\`` : '-'} |`),
   ].join('\n').slice(0, 1100) : '';
   const acceptance = Array.isArray(report?.acceptance) && report.acceptance.length ? [
