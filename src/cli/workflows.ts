@@ -336,7 +336,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         stage, runtimeKind: runtime.kind as 'codex' | 'claude' | 'agy', model: profile.model,
         task: ctx.task, approval: ctx.approval, candidateSha: ctx.candidateSha,
         persistSession: profile.persist_session, promptPayload: prompt, allowedPaths, targetCwd: ctx.cwd,
-        timeoutMs: 300_000, signal: ctx.signal,
+        timeoutMs: 540_000, signal: ctx.signal,
         onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
       }) : undefined;
       if (chatOut) {
@@ -348,7 +348,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
           persistSession: profile.persist_session,
           onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
           worktreeRoot: ctx.cwd, outputPath: resolve(ctx.cwd, 'file-out.json'),
-          timeoutMs: 300_000, signal: ctx.signal,
+          timeoutMs: 540_000, signal: ctx.signal,
         });
       }
     } finally {
@@ -566,7 +566,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
             '(2) Audit context_pack.candidate_audit (and inspect read-only workspace files with Read/Glob/Grep if available) against context_pack.design_excerpt to confirm write boundaries, forbidden_paths, and behavioral correctness; ' +
             '(3) Verify added/changed tests contain genuine behavioral assertions rather than tautological or empty checks (report status="failed", failure_kind="test_defect" if tests are fake/insufficient, or "product_defect" if implementation is wrong). ' +
             'Write summary in concise structured Chinese (<= 220 Chinese characters, 3 clauses separated by "；": ① 回执核对：...；② 边界与逻辑审计：...；③ 测试断言质量：...; do not write a long English essay or repeat long receipt filenames already listed in acceptance). ' +
-            'Reply with a single raw JSON object matching result.schema.json. Replace placeholders with real values. ' +
+            'Reply with a single raw JSON object matching result.schema.json. In headless mode emit zero prose before or after JSON; in Orca chat end with the single ```json code fence requested. Replace placeholders with real values. ' +
             'For each passing AC copy producer and evidence_ref verbatim from its receipt. Omit failure_kind on a pass. ' +
             'Use JSON booleans for executed. For an unexecuted AC use skipped or not_run and a null evidence_ref.' +
             (allowSupplement && route.supplementCommandIds.length
