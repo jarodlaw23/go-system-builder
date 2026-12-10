@@ -9,7 +9,8 @@ import { processEnvironment } from '../dist/adapters/process-tree.js';
 import { initProject } from '../dist/cli/init.js';
 import { isAllowedTrigger, loadConfig, loadTaskBackendConfig, readData } from '../dist/config/loader.js';
 import { validateAcceptance, validateContract, validateGitLabTarget, type ContractName } from '../dist/contracts/validator.js';
-import { buildPrompt } from '../dist/engine/prompt-builder.js';
+import { assembleStageContext, buildPrompt } from '../dist/engine/prompt-builder.js';
+import { FileStateStore } from '../dist/engine/store.js';
 import { LocalExecutor } from '../dist/executors/local.js';
 import { git, headSha } from '../dist/integrations/git.js';
 
@@ -641,4 +642,89 @@ test('setup --orca-bot safely creates, appends, updates idempotently, combines w
   const malformed = configCli(home, ['setup', '--orca-bot', 'half-marker']);
   assert.equal(malformed.status, 1);
   assert.match(malformed.stderr, /Malformed agent-workflow Orca bot markers/);
+});
+
+test('assembleStageContext preserves 10 KiB design docs verbatim, marks oversized truncation, and protects design_excerpt during budget trimming', async t => {
+  const repo = await fixture(t);
+  await git(repo, ['init', '-b', 'main']);
+  await git(repo, ['config', 'user.name', 'Test User']);
+  await git(repo, ['config', 'user.email', 'test@example.invalid']);
+  await mkdir(join(repo, 'docs', 'plans'), { recursive: true });
+  await mkdir(join(repo, 'docs', 'solutions'), { recursive: true });
+  await writeFile(join(repo, 'docs', 'solutions', 'ledger.md'), '# Ledger Pitfall\n' + 'solution-line '.repeat(180));
+
+  const mediumBody = `# Medium Plan\n${'需求条款A-保留行为-'.repeat(350)}\nTAIL_MARKER_10K`;
+  assert(Buffer.byteLength(mediumBody) > 8_000 && Buffer.byteLength(mediumBody) < 16_000);
+  await writeFile(join(repo, 'docs', 'plans', 'medium.md'), mediumBody);
+
+  const bigBody = `# Oversized Plan\n${'详细规格条款-'.repeat(1_200)}\nTAIL_MARKER_BIG`;
+  assert(Buffer.byteLength(bigBody) > 16_000);
+  await writeFile(join(repo, 'docs', 'plans', 'big.md'), bigBody);
+
+  await git(repo, ['add', '.']);
+  await git(repo, ['commit', '-m', 'freeze design docs']);
+  const specRevision = await headSha(repo);
+
+  const store = new FileStateStore(repo);
+  const baseTask = {
+    id: 'local:1', plan_key: 'design.fidelity', title: 'Ledger fidelity', depth: 'feature' as const,
+    risks: ['money', 'ledger'], depends_on: [], write_paths: ['src/ledger.ts'],
+    acceptance: [{ id: 'AC-1', required: true, description: 'Preserve full design spec.' }],
+  };
+
+  // 1) Medium design doc (> 5 KiB, <= 16 KiB) must be kept verbatim with no truncation flag
+  const medPack = await assembleStageContext({
+    repo, cwd: repo, stage: 'develop', task: baseTask,
+    approval: { designRef: 'docs/plans/medium.md#sec-1', specRevision },
+    baseSha: specRevision, candidateSha: specRevision, runId: 'run-med', store,
+  });
+  assert.equal(medPack.design_truncated, undefined);
+  assert.equal(medPack.design_excerpt, mediumBody);
+  assert(medPack.design_excerpt?.includes('TAIL_MARKER_10K'));
+
+  // 2) Oversized design doc (> 16 KiB) must clip cleanly with explicit designRef notice and design_truncated=true
+  const bigPack = await assembleStageContext({
+    repo, cwd: repo, stage: 'test', task: baseTask,
+    approval: { designRef: 'docs/plans/big.md#overview', specRevision },
+    baseSha: specRevision, candidateSha: specRevision, runId: 'run-big', store,
+  });
+  assert.equal(bigPack.design_truncated, true);
+  assert(bigPack.design_excerpt && Buffer.byteLength(bigPack.design_excerpt) <= 16_000);
+  assert.match(bigPack.design_excerpt, /\.\.\.\[TRUNCATED: read full frozen design doc docs\/plans\/big\.md\]$/);
+  assert(!bigPack.design_excerpt.includes('TAIL_MARKER_BIG'));
+
+  // 3) Under tight pack budget, boilerplate (matched_references, compound_solutions, skill_guide) is shed BEFORE design_excerpt
+  const tightPack = await assembleStageContext({
+    repo, cwd: repo, stage: 'develop', task: baseTask,
+    approval: { designRef: 'docs/plans/medium.md', specRevision },
+    baseSha: specRevision, candidateSha: specRevision, runId: 'run-tight', store,
+    maxPackBytes: Buffer.byteLength(JSON.stringify({ design_excerpt: mediumBody })) + 512,
+  });
+  assert.equal(tightPack.matched_references, undefined);
+  assert.equal(tightPack.compound_solutions, undefined);
+  assert.equal(tightPack.skill_guide, undefined);
+  assert.equal(tightPack.design_excerpt, mediumBody);
+  assert.equal(tightPack.design_truncated, undefined);
+
+  // 4) When even design_excerpt alone exceeds tight budget, it shrinks cleanly with a single truncation notice (no duplicate markers)
+  const ultraTightPack = await assembleStageContext({
+    repo, cwd: repo, stage: 'develop', task: baseTask,
+    approval: { designRef: 'docs/plans/big.md', specRevision },
+    baseSha: specRevision, candidateSha: specRevision, runId: 'run-ultra', store,
+    maxPackBytes: 4_000,
+  });
+  assert.equal(ultraTightPack.design_truncated, true);
+  assert(ultraTightPack.design_excerpt);
+  assert(Buffer.byteLength(JSON.stringify(ultraTightPack)) <= 4_000);
+  assert.equal((ultraTightPack.design_excerpt.match(/\[TRUNCATED:/g) ?? []).length, 1);
+
+  // 5) When maxPackBytes cannot even hold the minimum excerpt, design_excerpt is omitted while design_truncated stays true
+  const droppedPack = await assembleStageContext({
+    repo, cwd: repo, stage: 'develop', task: baseTask,
+    approval: { designRef: 'docs/plans/big.md', specRevision },
+    baseSha: specRevision, candidateSha: specRevision, runId: 'run-drop', store,
+    maxPackBytes: 256,
+  });
+  assert.equal(droppedPack.design_excerpt, undefined);
+  assert.equal(droppedPack.design_truncated, true);
 });

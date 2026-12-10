@@ -292,8 +292,8 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       () => { if (contextPack.candidate_audit) contextPack.candidate_audit.diff = ''; },
       () => { delete contextPack.matched_references; },
       () => { delete contextPack.compound_solutions; },
-      () => { delete contextPack.design_excerpt; },
       () => { delete contextPack.skill_guide; },
+      () => { if (contextPack.design_excerpt) { delete contextPack.design_excerpt; contextPack.design_truncated = true; } },
       () => { delete contextPack.failure_dossier; },
     ]) {
       if (Buffer.byteLength(prompt) <= 65_536) break;
@@ -374,7 +374,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         `认领｜${stage === 'fix' ? '返修' : '开发'}｜${hostTag}/${modelTag}｜${ctx.task.title ?? ctx.task.plan_key}`, ctx.signal);
     }
     const { body, identity } = await invoke(ctx, profile, stage, {
-      instructions: 'Modify only the allowed paths. Follow context_pack.skill_guide, design_excerpt, matched_references, and compound_solutions. Never modify task.forbidden_paths.' +
+      instructions: 'Modify only the allowed paths. Follow approval.designRef (Read full file if context_pack.design_truncated), context_pack.design_excerpt, skill_guide, matched_references, and compound_solutions. Never modify task.forbidden_paths.' +
         (stage === 'fix' ? ' Resolve every issue in context_pack.failure_dossier at root cause without weakening assertions.' : '') +
         ' Return a JSON object with completed:true. Do not commit or publish.',
       allowed_paths: paths, forbidden_paths: ctx.task.forbidden_paths ?? [],
@@ -545,7 +545,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         return invoke(ctx, recipe.testProfile, 'test', {
           instructions: 'Perform an independent 3-part adversarial QA audit without modifying any files: ' +
             '(1) Verify the sealed execution receipts in directives.evidence ran on candidate_sha with exitCode 0 and cover every required AC; ' +
-            '(2) Audit context_pack.candidate_audit (and inspect read-only workspace files with Read/Glob/Grep if available) against context_pack.design_excerpt to confirm write boundaries, forbidden_paths, and behavioral correctness; ' +
+            '(2) Audit context_pack.candidate_audit (and inspect read-only workspace files with Read/Glob/Grep if available) against approval.designRef (Read full file if context_pack.design_truncated) and context_pack.design_excerpt to confirm write boundaries, forbidden_paths, and behavioral correctness; ' +
             '(3) Verify added/changed tests contain genuine behavioral assertions rather than tautological or empty checks (report status="failed", failure_kind="test_defect" if tests are fake/insufficient, or "product_defect" if implementation is wrong). ' +
             'Write summary in concise structured Chinese (<= 220 Chinese characters, 3 clauses separated by "；": ① 回执核对：...；② 边界与逻辑审计：...；③ 测试断言质量：...; do not write a long English essay or repeat long receipt filenames already listed in acceptance). ' +
             'Reply with a single raw JSON object matching result.schema.json. Include ONLY the keys shown in directives.required_result_shape (never copy sibling keys like route, session_id, or evidence). In headless mode emit zero prose before or after JSON; in Orca chat end with the single ```json code fence requested. Replace placeholders with real values. ' +

@@ -14,16 +14,8 @@ const MAX_STAGE_PACK_BYTES = 44 * 1024;
 const frameworkRoot = fileURLToPath(new URL('../../', import.meta.url));
 
 export interface PromptContext {
-  task: WorkflowTask;
-  outputPath: string;
-  requestId: string;
-  candidateSha: string;
-  configHash: string;
-  runtime: string;
-  model: string;
-  host: string;
-  allowedTools: readonly string[];
-  expectedBuildId: string;
+  task: WorkflowTask; outputPath: string; requestId: string; candidateSha: string; configHash: string;
+  runtime: string; model: string; host: string; allowedTools: readonly string[]; expectedBuildId: string;
 }
 
 export function buildPrompt(context: PromptContext): string {
@@ -71,15 +63,8 @@ export function buildPrompt(context: PromptContext): string {
 }
 
 export interface StageContextOptions {
-  repo: string;
-  cwd: string;
-  stage: 'develop' | 'fix' | 'test';
-  task: TaskSpec;
-  approval: DesignApproval;
-  baseSha: string;
-  candidateSha: string;
-  runId: string;
-  store: FileStateStore;
+  repo: string; cwd: string; stage: 'develop' | 'fix' | 'test'; task: TaskSpec; approval: DesignApproval;
+  baseSha: string; candidateSha: string; runId: string; store: FileStateStore; maxPackBytes?: number;
 }
 
 export interface StageContextPack {
@@ -87,15 +72,13 @@ export interface StageContextPack {
   matched_references?: { path: string; content: string }[];
   compound_solutions?: { path: string; content: string }[];
   design_excerpt?: string;
+  design_truncated?: boolean;
   failure_dossier?: {
     previous_result?: { status?: string; failure_kind?: string; summary?: string; failed_acceptance?: unknown[] };
     failed_checks?: { evidence_ref: string; command_id?: string; exit_code: number; stderr_tail?: string; stdout_tail?: string }[];
   };
   candidate_audit?: {
-    changed_files: { path: string; status: string }[];
-    write_paths: string[];
-    forbidden_paths: string[];
-    diff: string;
+    changed_files: { path: string; status: string }[]; write_paths: string[]; forbidden_paths: string[]; diff: string;
   };
 }
 
@@ -220,23 +203,33 @@ async function buildFailureDossier(
   return dossier.previous_result || dossier.failed_checks?.length ? dossier : undefined;
 }
 
-function fitBudget(pack: StageContextPack, maxBytes: number): StageContextPack {
+function clipMarked(value: string, limit: number, note: string): { text: string; truncated: boolean } {
+  const had = value.endsWith(note), base = had ? value.slice(0, -note.length) : value;
+  if (!had && Buffer.byteLength(base) <= limit) return { text: base, truncated: false };
+  const body = Math.max(0, limit - Buffer.byteLength(note));
+  return { text: body > 0 ? `${clipUtf8(base, body)}${note}` : clipUtf8(note, limit), truncated: true };
+}
+
+function fitBudget(pack: StageContextPack, maxBytes: number, designNote: string): StageContextPack {
   const bytes = () => Buffer.byteLength(JSON.stringify(pack));
   if (bytes() <= maxBytes) return pack;
   if (pack.candidate_audit?.diff) {
-    const excess = bytes() - maxBytes;
-    const target = Math.max(0, Buffer.byteLength(pack.candidate_audit.diff) - excess - 64);
+    const target = Math.max(0, Buffer.byteLength(pack.candidate_audit.diff) - (bytes() - maxBytes) - 64);
     pack.candidate_audit.diff = clipUtf8(pack.candidate_audit.diff, target);
   }
   if (bytes() > maxBytes && pack.matched_references?.length) {
     pack.matched_references = pack.matched_references.slice(0, 1).map(ref => ({ ...ref, content: clipUtf8(ref.content, 1_500) }));
   }
-  if (bytes() > maxBytes && pack.design_excerpt) pack.design_excerpt = clipUtf8(pack.design_excerpt, 1_500);
-  if (bytes() > maxBytes && pack.skill_guide) pack.skill_guide = clipUtf8(pack.skill_guide, 1_500);
   if (bytes() > maxBytes) delete pack.matched_references;
   if (bytes() > maxBytes) delete pack.compound_solutions;
-  if (bytes() > maxBytes) delete pack.design_excerpt;
+  if (bytes() > maxBytes && pack.skill_guide) pack.skill_guide = clipUtf8(pack.skill_guide, 1_500);
   if (bytes() > maxBytes) delete pack.skill_guide;
+  if (bytes() > maxBytes && pack.design_excerpt) {
+    const keep = Math.max(1_500, Buffer.byteLength(pack.design_excerpt) - (bytes() - maxBytes) - 128);
+    pack.design_excerpt = clipMarked(pack.design_excerpt, keep, designNote).text;
+    pack.design_truncated = true;
+  }
+  if (bytes() > maxBytes && pack.design_excerpt) { delete pack.design_excerpt; pack.design_truncated = true; }
   return pack;
 }
 
@@ -263,10 +256,15 @@ export async function assembleStageContext(options: StageContextOptions): Promis
   if (solutions.length) pack.compound_solutions = solutions;
 
   const designFile = options.approval.designRef.split('#')[0] ?? '';
+  const designNote = `\n...[TRUNCATED: read full frozen design doc ${safePromptText(designFile || options.approval.designRef, secrets, 200)}]`;
   if (designFile && isSha(options.approval.specRevision)) {
     try {
       const design = await readBlob(options.repo, options.approval.specRevision, designFile);
-      if (design) pack.design_excerpt = safePromptText(design, secrets, 5_000);
+      if (design) {
+        const clipped = clipMarked(safePromptText(design, secrets), 16_000, designNote);
+        pack.design_excerpt = clipped.text;
+        if (clipped.truncated) pack.design_truncated = true;
+      }
     } catch { /* ignore if missing in synthetic repo */ }
   }
 
@@ -287,5 +285,5 @@ export async function assembleStageContext(options: StageContextOptions): Promis
       forbidden_paths: [...(options.task.forbidden_paths ?? [])], diff: diffText,
     };
   }
-  return fitBudget(pack, MAX_STAGE_PACK_BYTES);
+  return fitBudget(pack, options.maxPackBytes ?? MAX_STAGE_PACK_BYTES, designNote);
 }
