@@ -68,3 +68,15 @@
 | 评论触发、异构 QA 与防重防自激 | 在 `#1` 发 `/agent test profile=qa` 并连跑两次 `dispatch --once` | Claude `sonnet`（GLM-5.3-Flash）在候选 `d7102ed` 上通过 2 项固定 E2E 并自动回写报告与切换标签；二次轮询中触发评论返回 `duplicate`、工作流回写返回 `ignored`，QA 仅执行一次。 |
 | 两段合并门禁与下游解锁 | MR `!1` 合并前后分别执行 `approve --merge` | 合并前返回 `ready_to_merge` 并保持 `AwaitingMerge`；MR 合并（`6282094`）后再确认转 `Done`，`#1` 自动切 `stage:done`，下游 `#2` 通过依赖检查解锁。 |
 | 尚未现场实跑项 | — | MR 补推触发 `stale`、215 SSH 远端测试、GitLab CI Runner 与 `launchd` 定时轮询留待后续按需实测。 |
+
+## V0.4a 实战深化与 Orca 原生闭环实测记录（阶段 2）
+
+2026-12-09 ～ 2026-12-10（北京时间），隔离测试仓 [hkbcs/workflow-demo](http://172.16.88.152:9999/hkbcs/workflow-demo)（收尾后 `main` @ `19e4fd2`，全量 23/23 通过），框架分支 `codex/workflow-lightweight`（`06594d4`，`src/*/*.ts` 共 7,499 行，单元测试 `127` 条：通过 `126`、失败 `0`、默认跳过 `1` 条 opt-in live 冒烟）。
+
+| 验证项 | 实测动作 | 结果 |
+| --- | --- | --- |
+| `FIN-DEMO-06` 快捷流与 Orca 双可见会话 | [Issue #5](http://172.16.88.152:9999/hkbcs/workflow-demo/-/issues/5) / `MR !5`（`1eb4ac0`） | 跑通 `bug_fix` 快捷流、Orca 规范子 Worktree 与 Dev/QA 双可见原生 Chat 闭环并收尾关闭。 |
+| `FIN-DEMO-07` 完整 Feature 与结构化审计 | [Issue #6](http://172.16.88.152:9999/hkbcs/workflow-demo/-/issues/6) / `MR !6`（`077a5e2b`） | 锁定 `docs/plans/invoice-void.md` 基线 SHA，HTTP GitLab 推送建 MR，`codex:gpt-6.2-sol` 开发 + `claude:sonnet` 只读 QA、结构化中文审计摘要与合前检查、`approve --merge --close` 收尾（`stage:done`）。 |
+| `FIN-DEMO-08` 自动返修、密封命令校验与 `stale` | [Issue #7](http://172.16.88.152:9999/hkbcs/workflow-demo/-/issues/7) / `MR !7`（`e5f5685f`） | 触发真实 `product_defect` 自动返修（`648632d2` → `FixingProduct` → `e05ebb31`），验证 `AC-3` 密封 `qa_supplement` `self-check` 命令强校验、`compound_tip` 提示；`MR !7` 补推 `d9a2ad22` 触发 `stale` 退回并通过 `resume` 重验关闭（`stage:done`）。 |
+| `FIN-DEMO-09` Orca Bot 宿主配置与并发冲突恢复 | [Issue #8](http://172.16.88.152:9999/hkbcs/workflow-demo/-/issues/8) / `MR !8`（`a09897ad`） | 通过 `agent-workflow setup --orca-bot`（[templates/orca/bot-soul.md](../templates/orca/bot-soul.md) 托管块）配置 `hkbcs` Bot 完成两轮交互对齐与交付（`docs/plans/health-check.md`）；并发 MR 冲突合并 `c836c195` 后全量 `stale` 重验关闭，`workflow-demo` `main` 23/23 通过。 |
+| 当前仍待实跑项 | — | `215` 真实 `SSHExecutor`（含 Playwright 证据回收）、`GitLabCIExecutor` Runner 现场运行、定时轮询（`launchd` / Orca `automations` 已按要求延后）、真模型 `test_defect` / `design_defect` 现场分支、原生 `zcode`。 |
