@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import YAML from 'yaml';
-import type { DeliveryRecipe } from '../dist/cli/workflows.js';
+import { formatExecutionTopology, formatTopologySummary, type DeliveryRecipe } from '../dist/cli/workflows.js';
 import { validateContract } from '../dist/contracts/validator.js';
 import type { DeliveryState } from '../dist/engine/runner-delivery.js';
 import { FileStateStore } from '../dist/engine/store.js';
@@ -464,4 +464,116 @@ test('dispatch resumes an interrupted claim before run state is written and skip
   assert.equal(directReplay.code, 0, directReplay.stderr);
   assert.deepEqual(JSON.parse(directReplay.stdout), { state: 'duplicate', requestId });
   assert.deepEqual(await f.store.readState(requestId), state);
+});
+
+test('mixed dev local and qa ssh profiles split executors across self-check, QA, cancelRemote, and toggle back to local', async t => {
+  const f = await fixture(t);
+  const eventsPath = join(f.root, 'events.jsonl');
+  const pauseFlag = join(f.root, 'pause-ssh.flag');
+  const selfScript = join(f.root, 'local-self.mjs');
+  const sshStub = join(f.root, 'ssh-stub.mjs');
+  await writeFile(selfScript, [
+    "import { appendFileSync, readFileSync } from 'node:fs';",
+    "import assert from 'node:assert/strict';",
+    `appendFileSync(${JSON.stringify(eventsPath)}, JSON.stringify({ kind: 'local', stage: 'self' }) + '\\n');`,
+    "assert.match(readFileSync('receipt.txt', 'utf8'), /recorded/);",
+  ].join('\n'));
+  await writeFile(sshStub, [
+    `#!${process.execPath}`,
+    "import { appendFileSync, existsSync } from 'node:fs';",
+    "const [dest, scriptPath, sha, reqId, cmdId, jobId] = process.argv.slice(process.argv.indexOf('--') + 1);",
+    `appendFileSync(${JSON.stringify(eventsPath)}, JSON.stringify({ kind: 'ssh', dest, scriptPath, sha, reqId, cmdId, jobId }) + '\\n');`,
+    "if (scriptPath === '/opt/workflow/bin/verify') {",
+    `  if (existsSync(${JSON.stringify(pauseFlag)})) process.exit(255);`,
+    "  console.log(JSON.stringify({ candidate_sha: sha, client_request_id: reqId, verify_command_id: cmdId, exit_code: 0, build_id: 'offline-build' }));",
+    "} else if (scriptPath === '/opt/workflow/bin/status') {",
+    "  console.log(JSON.stringify({ candidate_sha: sha, client_request_id: reqId, state: 'not_found' }));",
+    "}",
+  ].join('\n'));
+  await chmod(sshStub, 0o755);
+
+  const mixedTask = (planKey: string) => ({
+    plan_key: planKey, depth: 'feature' as const, risks: [], depends_on: [],
+    write_paths: ['receipt.txt'], acceptance: [{ id: 'AC-1', required: true, description: 'Verify split execution.' }],
+  });
+  await writeFile(f.designPath, JSON.stringify({
+    approval: { designRef: 'design.md', specRevision: f.baseSha },
+    tasks: [mixedTask('receipt.mixed'), mixedTask('receipt.cancel'), mixedTask('receipt.local_back')],
+  }));
+  await rm(f.recipePath);
+
+  const mixedConfig = {
+    ...f.config,
+    profiles: {
+      ...f.config.profiles,
+      qa: { ...f.config.profiles.qa, execution_target: 'ssh-qa' },
+    },
+    execution_targets: {
+      local: {
+        kind: 'local' as const,
+        commands: {
+          self: { binary_path: process.execPath, args: [selfScript] },
+          receipt: f.config.execution_targets.local.commands.receipt,
+        },
+      },
+      'ssh-qa': {
+        kind: 'ssh' as const,
+        binary_path: sshStub,
+        destination: 'qa@215.invalid',
+        verify_path: '/opt/workflow/bin/verify',
+        status_path: '/opt/workflow/bin/status',
+        cancel_path: '/opt/workflow/bin/cancel',
+      },
+    },
+  };
+  await writeFile(f.configPath, JSON.stringify(mixedConfig));
+  assert.match(formatExecutionTopology(mixedConfig as never, 'dev'), /`local`/);
+  assert.match(formatExecutionTopology(mixedConfig as never, 'qa'), /`ssh`.*qa@215\.invalid/);
+  assert.match(formatTopologySummary(mixedConfig as never), /^dev: `local`.*｜ qa: `ssh`/);
+
+  await f.approve();
+  const mixed = await f.run('run', 'delivery', '--plan-key', 'receipt.mixed');
+  assert.equal(mixed.code, 0, mixed.stderr || mixed.stdout);
+  const mixedState = JSON.parse(mixed.stdout) as DeliveryState;
+  assert.equal(mixedState.stage, 'AwaitingMerge');
+
+  const events1 = (await readFile(eventsPath, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(events1.map(e => ({ kind: e.kind, target: e.kind === 'local' ? e.stage : `${e.scriptPath}:${e.cmdId}` })), [
+    { kind: 'local', target: 'self' },
+    { kind: 'ssh', target: '/opt/workflow/bin/verify:fixed-e2e' },
+  ]);
+  const mixedTel = JSON.parse((await f.store.readArtifact(mixedState.runId, 'telemetry.json'))!);
+  const selfCheckTel = mixedTel.checks.find((c: { stage: string }) => c.stage === 'SelfChecking');
+  const qaCheckTel = mixedTel.checks.find((c: { stage: string }) => c.stage === 'ReadyForTest');
+  assert.doesNotMatch(selfCheckTel.commandLine, /^ssh /);
+  assert.equal(qaCheckTel.commandLine, 'ssh qa@215.invalid /opt/workflow/bin/verify (fixed-e2e)');
+  const mixedSummary = (await f.store.readArtifact(mixedState.runId, 'run-summary.md'))!;
+  assert.match(mixedSummary, /- Topology: dev: `local`.*｜ qa: `ssh`/);
+
+  await writeFile(pauseFlag, 'pause');
+  const paused = await f.run('run', 'delivery', '--plan-key', 'receipt.cancel');
+  assert.equal(paused.code, 1);
+  const pausedState = JSON.parse(paused.stdout) as DeliveryState;
+  assert.equal(pausedState.stage, 'Paused');
+  await rm(pauseFlag);
+  const cancelled = await f.run('cancel', '--run', pausedState.runId);
+  assert.equal(cancelled.code, 0, cancelled.stderr || cancelled.stdout);
+  const events2 = (await readFile(eventsPath, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(
+    events2.filter(e => e.kind === 'ssh' && e.scriptPath === '/opt/workflow/bin/cancel').map(e => e.cmdId),
+    ['fixed-e2e'],
+  );
+
+  const sshCountBeforeLocal = events2.filter(e => e.kind === 'ssh').length;
+  const localConfig = { ...mixedConfig, profiles: { ...mixedConfig.profiles, qa: { ...mixedConfig.profiles.qa, execution_target: 'local' } } };
+  await writeFile(f.configPath, JSON.stringify(localConfig));
+  const localBack = await f.run('run', 'delivery', '--plan-key', 'receipt.local_back');
+  assert.equal(localBack.code, 0, localBack.stderr || localBack.stdout);
+  const localState = JSON.parse(localBack.stdout) as DeliveryState;
+  assert.equal(localState.stage, 'AwaitingMerge');
+  const events3 = (await readFile(eventsPath, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(events3.filter(e => e.kind === 'ssh').length, sshCountBeforeLocal);
+  assert.equal(events3.at(-1)?.kind, 'local');
+  const localTel = JSON.parse((await f.store.readArtifact(localState.runId, 'telemetry.json'))!);
+  assert.ok(localTel.checks.every((c: { commandLine: string }) => !c.commandLine.startsWith('ssh ')));
 });

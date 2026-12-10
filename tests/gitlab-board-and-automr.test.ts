@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { hostname, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
@@ -449,4 +449,51 @@ test('GitLab cross-machine SSOT, board next prioritization, classification label
   const dispatched = await h.runCli('dispatch', '--once', '--plan-key', 'KAN-02');
   assert.equal(dispatched.code, 0, dispatched.stderr || dispatched.stdout);
   assert.equal(JSON.parse(dispatched.stdout).at(-1).state, 'consumed');
+});
+
+test('GitLab design --approve and dev_handoff accurately reflect split dev local and qa ssh topologies', async t => {
+  const h = await harness(t);
+  const sshStub = join(h.root, 'ssh-gitlab-stub.mjs');
+  await writeFile(sshStub, [
+    `#!${process.execPath}`,
+    "const [, scriptPath, sha, reqId, cmdId] = process.argv.slice(process.argv.indexOf('--') + 1);",
+    "if (scriptPath === '/opt/workflow/bin/verify') {",
+    "  console.log(JSON.stringify({ candidate_sha: sha, client_request_id: reqId, verify_command_id: cmdId, exit_code: 0, build_id: 'b1' }));",
+    "} else if (scriptPath === '/opt/workflow/bin/status') {",
+    "  console.log(JSON.stringify({ candidate_sha: sha, client_request_id: reqId, state: 'not_found' }));",
+    "}",
+  ].join('\n'));
+  await chmod(sshStub, 0o755);
+
+  const cfg = JSON.parse(await readFile(h.configPath, 'utf8'));
+  cfg.profiles.qa.execution_target = 'ssh-qa';
+  cfg.execution_targets['ssh-qa'] = {
+    kind: 'ssh', binary_path: sshStub, destination: 'qa@215.invalid',
+    verify_path: '/opt/workflow/bin/verify', status_path: '/opt/workflow/bin/status', cancel_path: '/opt/workflow/bin/cancel',
+  };
+  await writeFile(h.configPath, JSON.stringify(cfg));
+  await writeFile(join(h.repo, '.workflow', 'design.json'), JSON.stringify({
+    approval: { designRef: 'design.md', specRevision: h.baseSha },
+    tasks: [{
+      plan_key: 'SPLIT-01', title: 'Split dev local qa ssh', depth: 'feature', risks: [], depends_on: [],
+      write_paths: ['src/app.txt'], acceptance: [{ id: 'AC-1', description: 'Verify remote QA', required: true }],
+    }],
+  }));
+
+  const app = await h.runCli('approve');
+  assert.equal(app.code, 0, app.stderr);
+  assert.match(h.issues[0].description, /## 执行与测试环境[\s\S]*dev: `local`.*｜ qa: `ssh` · 远端测试主机 qa@215\.invalid（\/opt\/workflow\/bin\/verify）/);
+
+  const delivery = await h.runCli('run', 'delivery', '--plan-key', 'SPLIT-01');
+  assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'AwaitingMerge');
+
+  const noteBodies = h.notes.filter(n => n.issueIid === 1).map(n => n.body);
+  const handoffNote = noteBodies.find(b => /### \[开发交接\] Round 1/.test(b)) ?? '';
+  assert.match(handoffNote, /- \*\*自测环境与命令\*\*：`local` · 本机隔离工作区/);
+  assert.doesNotMatch(handoffNote, /qa@215\.invalid/);
+  const qaNote = noteBodies.find(b => /### \[独立测试报告\] Round 1/.test(b)) ?? '';
+  assert.match(qaNote, /- \*\*测试执行环境\*\*：`ssh` · 远端测试主机 qa@215\.invalid（\/opt\/workflow\/bin\/verify）/);
+  assert.match(qaNote, /ssh qa@215\.invalid \/opt\/workflow\/bin\/verify \(fixed-e2e\)/);
 });
