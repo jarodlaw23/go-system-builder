@@ -16,7 +16,7 @@ import { MockExecutionAdapter } from '../executors/mock.js';
 import { GitLabCIExecutor } from '../executors/gitlab-ci.js';
 import { SSHExecutor } from '../executors/ssh.js';
 import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js';
-import { initProject, setupGlobal } from './init.js';
+import { initProject, setupGlobal, syncOrcaBotSoul } from './init.js';
 import { remoteCheck, runWorkflowCommand } from './workflows.js';
 import { gitlabCli } from './gitlab.js';
 import { lifecycle } from './lifecycle.js';
@@ -24,7 +24,7 @@ import { ops } from './ops.js';
 
 const usage = `agent-workflow doctor [--project DIR] [--global FILE] [--override FILE]
 agent-workflow validate CONTRACT FILE
-agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix]
+agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix] [--orca-bot NAME]
 agent-workflow init DIR [--dry-run] [--minimal]
 agent-workflow sync DIR [--dry-run]
 agent-workflow gitlab bootstrap|next|branches|close [--project DIR]
@@ -227,13 +227,18 @@ async function main([command, ...argv]: string[]): Promise<number> {
   }
   if (command === 'setup') {
     const { values } = parseArgs({ args: argv, options: {
-      force: { type: 'boolean' }, path: { type: 'string' },
+      force: { type: 'boolean' }, path: { type: 'string' }, 'orca-bot': { type: 'string' },
       dev: { type: 'string' }, qa: { type: 'string' }, 'auto-fix': { type: 'boolean' },
     } });
-    const created = await setupGlobal(values.path, values.force, {
-      dev: values.dev, qa: values.qa, autoFix: values['auto-fix'] === true,
-    });
-    console.log(`Created ${created}\nNext: agent-workflow init <dir> --minimal`);
+    const bot = values['orca-bot'];
+    if (bot === undefined || values.force !== undefined || values.path !== undefined ||
+        values.dev !== undefined || values.qa !== undefined || values['auto-fix'] !== undefined) {
+      const created = await setupGlobal(values.path, values.force, {
+        dev: values.dev, qa: values.qa, autoFix: values['auto-fix'] === true,
+      });
+      console.log(`Created ${created}\nNext: agent-workflow init <dir> --minimal`);
+    }
+    if (bot !== undefined) { const res = await syncOrcaBotSoul(bot); console.log(`${res.action} ${res.path}`); }
     return 0;
   }
   if (command === 'init' || command === 'sync') {

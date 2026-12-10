@@ -46,6 +46,10 @@ agent-workflow doctor
 
 ```bash
 agent-workflow setup --dev codex:gpt-6.2-sol --qa claude:sonnet --auto-fix
+
+# 可选：若你在 Orca 中使用独立 Bot 充当跨项目总控，可同步/升级通用操作说明书
+# （仅更新托管标记块，保留你自己编写的 Bot 人设与项目简称表，绝不覆盖自定义区）
+agent-workflow setup --orca-bot <bot名>
 ```
 
 > 已有全局配置需要更新时加 `--force`。CLI 凭据只通过本机客户端登录态或受控环境变量注入，**严禁**将 Token 或 API Key 写入配置文件。
@@ -117,6 +121,7 @@ checks:
 - **做新功能**：*“帮我给收款接口增加防重校验，先和我对齐方案和改动边界再开始。”* → 对话确认后说 *“方案确认了，开干”* → 自动隔离开发、过静态删测门禁、独立异构验收、停在合并前汇报给你拍板。
 - **修 Bug**：*“收款金额传负数时报错不清晰，按 bug 修复并独立测试，先和我说清楚拟改范围。”* → 确认后直接走 `bug_fix` 快捷流完成修复与复验。
 - **显式调用单一阶段**：也可以按需直接点名 `$project-orchestrator`（或 `/project-orchestrator`）以及其余单阶段入口（`project-design`、`project-dev`、`project-fix`、`project-test`、`project-review`、`project-ops`、`project-compound`）。
+- **通过 Orca Bot 跨项目总控**：执行一次 `agent-workflow setup --orca-bot <bot名>` 注入托管说明书（[templates/orca/bot-soul.md](templates/orca/bot-soul.md)）后，即可直接在 Orca Bot 中按项目简称或动态发现的仓库启动四点对齐与确定性交付。
 
 常用底层查询与控制命令速查：
 

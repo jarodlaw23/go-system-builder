@@ -9,38 +9,16 @@ import { validateContract } from '../contracts/validator.js';
 
 const frameworkRoot = fileURLToPath(new URL('../../', import.meta.url));
 const runtimeRule = '/.agent-runtime/';
-const businessTemplates = {
-  'AGENTS.md': 'AGENTS.md',
-  'CLAUDE.md': 'CLAUDE.md',
-  '.workflow/agents.yaml': 'config/agents.example.yaml',
-  '.workflow/project.yaml': 'config/project.example.yaml',
-};
+const businessTemplates = { 'AGENTS.md': 'AGENTS.md', 'CLAUDE.md': 'CLAUDE.md',
+  '.workflow/agents.yaml': 'config/agents.example.yaml', '.workflow/project.yaml': 'config/project.example.yaml' };
 
-export interface InitOptions {
-  mode: 'init' | 'sync';
-  dryRun?: boolean;
-  minimal?: boolean;
-}
+export interface InitOptions { mode: 'init' | 'sync'; dryRun?: boolean; minimal?: boolean; }
+export interface InitAction { path: string; action: 'create' | 'update' | 'append' | 'unchanged' | 'preserve'; }
+interface Operation extends InitAction { content?: Buffer; }
 
-export interface InitAction {
-  path: string;
-  action: 'create' | 'update' | 'append' | 'unchanged' | 'preserve';
-}
-
-interface Operation extends InitAction {
-  content?: Buffer;
-}
-
-function errorCode(error: unknown): string | undefined {
-  return (error as NodeJS.ErrnoException | undefined)?.code;
-}
-
+const errorCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | undefined)?.code;
 async function inspect(path: string): Promise<Stats | undefined> {
-  try {
-    return await lstat(path);
-  } catch (error) {
-    if (errorCode(error) !== 'ENOENT') throw error;
-  }
+  try { return await lstat(path); } catch (error) { if (errorCode(error) !== 'ENOENT') throw error; }
 }
 
 // Canonicalize the requested root so platform aliases such as /tmp still work.
@@ -64,11 +42,7 @@ async function targetParent(root: string, relative: string, create: boolean, mod
     path = join(path, component);
     let info = await inspect(path);
     if (!info && create) {
-      try {
-        await mkdir(path, { mode });
-      } catch (error) {
-        if (errorCode(error) !== 'EEXIST') throw error;
-      }
+      try { await mkdir(path, { mode }); } catch (error) { if (errorCode(error) !== 'EEXIST') throw error; }
       info = await inspect(path);
     }
     if (info && !info.isDirectory()) throw new Error(`Unsafe managed directory: ${path}`);
@@ -84,9 +58,7 @@ async function readRegular(path: string): Promise<Buffer | undefined> {
   try {
     if (!(await file.stat()).isFile()) throw new Error(`Expected an ordinary file: ${path}`);
     return await file.readFile();
-  } finally {
-    await file.close();
-  }
+  } finally { await file.close(); }
 }
 
 async function sourceFile(path: string): Promise<Buffer> {
@@ -107,9 +79,7 @@ async function syncPaths(): Promise<string[]> {
     }
   }
   for (const entry of await readdir(join(frameworkRoot, '.agents/references'), { withFileTypes: true })) {
-    if (entry.isFile() && /^[a-z0-9-]+\.md$/.test(entry.name)) {
-      paths.push(`.agents/references/${entry.name}`);
-    }
+    if (entry.isFile() && /^[a-z0-9-]+\.md$/.test(entry.name)) paths.push(`.agents/references/${entry.name}`);
   }
   return paths.sort();
 }
@@ -180,37 +150,27 @@ async function appendIgnore(path: string): Promise<void> {
     if (!info.isFile() || info.nlink !== 1) throw new Error(`Unsafe .gitignore: ${path}`);
     const addition = ignoreAddition(await file.readFile());
     if (addition) await file.writeFile(addition);
-  } finally {
-    await file.close();
-  }
+  } finally { await file.close(); }
 }
 
 async function install(root: string, operation: Operation): Promise<void> {
   if (!operation.content || operation.action === 'unchanged' || operation.action === 'preserve') return;
   const path = join(root, operation.path);
-  if (operation.action === 'append') {
-    await appendIgnore(path);
-    return;
-  }
+  if (operation.action === 'append') { await appendIgnore(path); return; }
   const parent = await targetParent(root, operation.path, true);
   const scratch = await mkdtemp(join(parent, '.agent-workflow-init-'));
   try {
     const staging = join(scratch, 'payload');
     await writeFile(staging, operation.content, { flag: 'wx' });
-    if (operation.action === 'update') {
-      await rename(staging, path);
-    } else {
-      try {
-        await link(staging, path);
-      } catch (error) {
+    if (operation.action === 'update') { await rename(staging, path); }
+    else {
+      try { await link(staging, path); } catch (error) {
         if (errorCode(error) !== 'EEXIST') throw error;
         // Another initializer or the project owner already created this file.
         return;
       }
     }
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+  } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
 export async function initProject(projectDir: string, options: InitOptions): Promise<InitAction[]> {
@@ -286,51 +246,87 @@ async function setupConfig(options: SetupOptions = {}): Promise<AgentConfig> {
   return config;
 }
 
-export async function setupGlobal(pathOption?: string, force = false, options: SetupOptions = {}): Promise<string> {
-  const defaults = defaultGlobalConfig();
-  const path = pathOption === undefined ? defaults.path : resolve(pathOption);
+async function resolveManagedTarget(pathOption: string, homeDir: string) {
+  const path = resolve(pathOption);
   // Trust the selected home and platform temp roots; check each managed component beneath them.
   let base = parse(path).root;
-  const aliases = process.platform === 'darwin' ? ['/tmp', '/var'] : [];
-  for (const candidate of [defaults.home, ...aliases]) {
+  for (const candidate of [homeDir, ...(process.platform === 'darwin' ? ['/tmp', '/var'] : [])]) {
     if (path.startsWith(candidate + sep) && await inspect(candidate)) { base = candidate; break; }
   }
-  const root = await realpath(base);
-  const managed = relative(base, path).split(sep).join('/');
+  const root = await realpath(base), managed = relative(base, path).split(sep).join('/');
   const parent = await targetParent(root, managed, false);
-  const target = join(parent, basename(path));
-  const exists = await inspect(target);
-  const alreadyExists = () => new Error(`Config already exists: ${path}. Use --force to replace it.`);
-  if (exists && !force) throw alreadyExists();
-  if (exists && !exists.isFile()) throw new Error(`Expected an ordinary file: ${path}`);
-  const config = await setupConfig(options);
-  validateContract('agent-config', config);
-  await targetParent(root, managed, true, 0o700);
+  return { path, root, managed, target: join(parent, basename(path)) };
+}
+
+async function atomicPublishPrivate(
+  target: string, root: string, managed: string, data: string | Buffer, replace: boolean, onExists: () => Error,
+) {
+  const parent = await targetParent(root, managed, true, 0o700);
   const scratch = await mkdtemp(join(parent, '.agent-workflow-setup-'));
   try {
-    const staging = join(scratch, 'config.yaml');
+    const staging = join(scratch, 'payload');
     const file = await open(staging, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0), 0o600);
-    try {
-      await file.chmod(0o600);
-      await file.writeFile('# For a native runtime, copy profiles.demo and set runtime and model to your verified choices.\n'
-        + YAML.stringify(config));
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    if (force) {
+    try { await file.chmod(0o600); await file.writeFile(data); await file.sync(); } finally { await file.close(); }
+    if (replace) {
       const current = await inspect(target);
-      if (current && !current.isFile()) throw new Error(`Expected an ordinary file: ${path}`);
+      if (current && !current.isFile()) throw new Error(`Expected an ordinary file: ${target}`);
       await rename(staging, target);
     } else {
       // Publish without a race between checking for an existing file and creating it.
       await link(staging, target);
     }
   } catch (error) {
-    if (errorCode(error) === 'EEXIST') throw alreadyExists();
+    if (errorCode(error) === 'EEXIST') throw onExists();
     throw error;
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+}
+
+export async function setupGlobal(pathOption?: string, force = false, options: SetupOptions = {}): Promise<string> {
+  const defaults = defaultGlobalConfig();
+  const { path, root, managed, target } = await resolveManagedTarget(pathOption === undefined ? defaults.path : pathOption, defaults.home);
+  const exists = await inspect(target);
+  const alreadyExists = () => new Error(`Config already exists: ${path}. Use --force to replace it.`);
+  if (exists && !force) throw alreadyExists();
+  if (exists && !exists.isFile()) throw new Error(`Expected an ordinary file: ${path}`);
+  const config = await setupConfig(options);
+  validateContract('agent-config', config);
+  const payload = '# For a native runtime, copy profiles.demo and set runtime and model to your verified choices.\n' + YAML.stringify(config);
+  await atomicPublishPrivate(target, root, managed, payload, force, alreadyExists);
   return path;
+}
+
+const botMarkerStart = '<!-- agent-workflow:orca-bot:start -->';
+const botMarkerEnd = '<!-- agent-workflow:orca-bot:end -->';
+
+/** Safely create or idempotently refresh the framework-managed block inside ~/.orca/bots/<name>/SOUL.md. */
+export async function syncOrcaBotSoul(botName: string, homeOverride?: string): Promise<{ path: string; action: 'create' | 'update' | 'append' | 'unchanged' }> {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(botName)) throw new Error(`Invalid Orca bot name: ${botName}`);
+  const homeDir = homeOverride ?? defaultGlobalConfig().home;
+  const { path, root, managed, target } = await resolveManagedTarget(join(homeDir, '.orca', 'bots', botName, 'SOUL.md'), homeDir);
+  const exists = await inspect(target);
+  if (exists && !exists.isFile()) throw new Error(`Expected an ordinary file: ${path}`);
+  const block = (await sourceFile('templates/orca/bot-soul.md')).toString('utf8').trim();
+  if (!block.startsWith(botMarkerStart) || !block.endsWith(botMarkerEnd)) throw new Error('Invalid framework Orca bot template markers');
+  let action: 'create' | 'update' | 'append' | 'unchanged', next: string;
+  if (!exists) {
+    action = 'create';
+    next = `# ${botName}\n\n${block}\n`;
+  } else {
+    const current = (await readRegular(target))!.toString('utf8');
+    const start = current.indexOf(botMarkerStart), end = current.indexOf(botMarkerEnd);
+    if ((start === -1) !== (end === -1) || (start !== -1 && end < start) ||
+        (start !== -1 && (current.indexOf(botMarkerStart, start + 1) !== -1 || current.indexOf(botMarkerEnd, end + 1) !== -1))) {
+      throw new Error(`Malformed agent-workflow Orca bot markers in ${path}`);
+    }
+    if (start !== -1) {
+      next = current.slice(0, start) + block + current.slice(end + botMarkerEnd.length);
+      action = next === current ? 'unchanged' : 'update';
+    } else {
+      const prefix = current.replace(/[\r\n]+$/, '');
+      next = `${prefix ? prefix + '\n\n' : ''}${block}\n`;
+      action = 'append';
+    }
+  }
+  if (action !== 'unchanged') await atomicPublishPrivate(target, root, managed, next, exists !== undefined, () => new Error(`Orca bot SOUL already exists: ${path}`));
+  return { path, action };
 }

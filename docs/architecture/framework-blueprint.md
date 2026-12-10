@@ -7,7 +7,7 @@
 > 2. **两层极简配置与零胶水交付**：支持 `agent-workflow setup --dev --qa --auto-fix` 全局默认与项目 10 行简写语法糖（`dev`/`qa`/`fix`/`checks`），内存展开后仍 100% 过六维 Schema 与 `qa-readonly`（默认 `['Read', 'Glob', 'Grep']` 只读审计工具）校验；支持 `execution_targets.*.commands.preflight` 前置体检与 `run delivery --plan-key <KEY>` 零胶水直跑（免手写 `delivery.json`）。
 > 3. **运行透明化、上下文装配与对抗式 QA**：增加 `runs` / `logs -f` 脱敏流式日志、`pause` 保留草稿与独立 `steer` 纠偏、`persist_session` 开发可选与 QA 双层硬禁；`assembleStageContext` 为各阶段自动注入规范引导、风险参考、`docs/solutions/` 复利文档、锁定设计切片、`fix` 失败卷宗（`failure_dossier`）与 QA 候选审计 Diff（`candidate_audit`），并强制执行 `forbidden_paths` 物理红线（`exit 2` 转 `PausedRedline`）。
 > 4. **GitLab 标准 SSOT、看板队列与表格回执**：Issue 正文采用标准 YAML `---` Frontmatter + 四段式中文结构（任务目标/范围与约束/执行与测试环境/`- [ ]`→`- [x]` 验收清单），支持跨机白名单作者验真 SSOT、`prio:*`/`type:*` 分类标签、`gitlab next` 优先级领单（`rework > ready-test > ready-dev`，`p0..p3`），以及含环境拓扑与检查命令/AC 证据矩阵表的中文交付报告；支持 RFC1918 私网 HTTP 显式开关与 `ready_to_merge` / `merged` 双态合前门禁。
-> 5. **Orca 原生深度集成与体量护栏**：在运行起点直接于 Orca 中创建唯一规范任务分支子 Worktree（如 `bugfix/<iid>-<slug>`）及内部 `Workflow · <planKey>` 实时终端，并在同一子 Worktree 中拉起可见的 `Codex`/`Claude` 原生 Chat 会话（`orca agent launch --surface chat`，`git write-tree`/`read-tree` 确定性同步改动；不可用时自动降级 headless 沙盒），同时抑制内网 GitLab MR 徽标导致的桌面端无限转圈。`src/` 非测试 TS 护栏同步调整为 `≤ 7,500 行`（当前 `7,498` 行），运行期依赖维持 `ajv`、`ajv-formats`、`yaml` 三项不变。
+> 5. **Orca 原生深度集成与体量护栏**：在运行起点直接于 Orca 中创建唯一规范任务分支子 Worktree（如 `bugfix/<iid>-<slug>`）及内部 `Workflow · <planKey>` 实时终端，并在同一子 Worktree 中拉起可见的 `Codex`/`Claude` 原生 Chat 会话（`orca agent launch --surface chat`，`git write-tree`/`read-tree` 确定性同步改动；不可用时自动降级 headless 沙盒），同时抑制内网 GitLab MR 徽标导致的桌面端无限转圈。`src/` 非测试 TS 护栏同步调整为 `≤ 7,500 行`（当前 `7,499` 行），运行期依赖维持 `ajv`、`ajv-formats`、`yaml` 三项不变。
 
 ## 一、顶层架构定位与核心设计定稿
 

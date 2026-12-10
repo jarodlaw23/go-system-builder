@@ -560,3 +560,85 @@ test('setup --dev --qa --auto-fix works zero-edit with init --minimal and 1-line
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /RUNTIME:MODEL/);
 });
+
+test('setup --orca-bot safely creates, appends, updates idempotently, combines with config, and rejects unsafe targets', async t => {
+  const home = await fixture(t);
+  const template = await readFile(new URL('../templates/orca/bot-soul.md', import.meta.url), 'utf8');
+  assert(!template.includes('workflow-demo') && !template.includes('hkbcs-admin-go'));
+
+  // 1) Standalone --orca-bot creates SOUL.md without touching or failing on existing config.yaml
+  const cfgPath = join(home, '.config/agent-workflow/config.yaml');
+  await mkdir(join(home, '.config/agent-workflow'), { recursive: true });
+  await writeFile(cfgPath, 'existing-sentinel\n');
+  const createBot = configCli(home, ['setup', '--orca-bot', 'helper-bot']);
+  assert.equal(createBot.status, 0, createBot.stderr);
+  assert.match(createBot.stdout, /^create /);
+  assert.equal(await readFile(cfgPath, 'utf8'), 'existing-sentinel\n');
+  const createdSoul = await readFile(join(home, '.orca/bots/helper-bot/SOUL.md'), 'utf8');
+  assert.match(createdSoul, /^# helper-bot\n/);
+  assert(createdSoul.includes(template.trim()));
+
+  // 2) Append preserves existing custom SOUL.md text and is idempotent on subsequent runs
+  const customSoulPath = join(home, '.orca/bots/custom-bot/SOUL.md');
+  await mkdir(join(home, '.orca/bots/custom-bot'), { recursive: true });
+  await writeFile(customSoulPath, '# custom-bot\n\n- demo -> /path/to/demo\n');
+  const appended = configCli(home, ['setup', '--orca-bot', 'custom-bot']);
+  assert.equal(appended.status, 0, appended.stderr);
+  assert.match(appended.stdout, /^append /);
+  const afterAppend = await readFile(customSoulPath, 'utf8');
+  assert(afterAppend.startsWith('# custom-bot\n\n- demo -> /path/to/demo\n\n<!-- agent-workflow:orca-bot:start -->'));
+  assert.equal((await stat(customSoulPath)).mode & 0o777, 0o600);
+
+  const unchanged = configCli(home, ['setup', '--orca-bot', 'custom-bot']);
+  assert.equal(unchanged.status, 0, unchanged.stderr);
+  assert.match(unchanged.stdout, /^unchanged /);
+
+  // 3) Outdated managed block refreshes in-place while preserving content both before and after markers
+  await writeFile(
+    customSoulPath,
+    '# custom-bot\nKeep top.\n<!-- agent-workflow:orca-bot:start -->\nstale block\n<!-- agent-workflow:orca-bot:end -->\nKeep tail.\n',
+  );
+  const updated = configCli(home, ['setup', '--orca-bot', 'custom-bot']);
+  assert.equal(updated.status, 0, updated.stderr);
+  assert.match(updated.stdout, /^update /);
+  const afterUpdate = await readFile(customSoulPath, 'utf8');
+  assert(afterUpdate.startsWith('# custom-bot\nKeep top.\n<!-- agent-workflow:orca-bot:start -->'));
+  assert(afterUpdate.endsWith('<!-- agent-workflow:orca-bot:end -->\nKeep tail.\n'));
+  assert(!afterUpdate.includes('stale block'));
+
+  // 4) Combined setup configures both config.yaml and SOUL.md together
+  const comboCfg = join(home, 'combo.yaml');
+  const combo = configCli(home, ['setup', '--path', comboCfg, '--dev', 'codex:gpt-6.2-sol', '--qa', 'claude:sonnet', '--orca-bot', 'combo-bot']);
+  assert.equal(combo.status, 0, combo.stderr);
+  assert.match(combo.stdout, /Created .*combo\.yaml/);
+  assert.match(combo.stdout, /create .*combo-bot\/SOUL\.md/);
+  assert(await readData(comboCfg));
+  assert((await readFile(join(home, '.orca/bots/combo-bot/SOUL.md'), 'utf8')).includes(template.trim()));
+
+  // 5) Security & malformed marker rejections
+  for (const badName of ['../escape', 'a/b', '']) {
+    const r = configCli(home, ['setup', '--orca-bot', badName]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /Invalid Orca bot name/);
+  }
+  const outside = join(home, 'outside-bot');
+  await mkdir(outside, { recursive: true });
+  await writeFile(join(outside, 'secret.md'), 'keep');
+  await mkdir(join(home, '.orca/bots/sym-file'), { recursive: true });
+  await symlink(join(outside, 'secret.md'), join(home, '.orca/bots/sym-file/SOUL.md'));
+  const symTarget = configCli(home, ['setup', '--orca-bot', 'sym-file']);
+  assert.equal(symTarget.status, 1);
+  assert.match(symTarget.stderr, /Expected an ordinary file/);
+  assert.equal(await readFile(join(outside, 'secret.md'), 'utf8'), 'keep');
+
+  await symlink(outside, join(home, '.orca/bots/sym-parent'));
+  const symParent = configCli(home, ['setup', '--orca-bot', 'sym-parent']);
+  assert.equal(symParent.status, 1);
+  assert.match(symParent.stderr, /Unsafe managed directory/);
+
+  await mkdir(join(home, '.orca/bots/half-marker'), { recursive: true });
+  await writeFile(join(home, '.orca/bots/half-marker/SOUL.md'), '<!-- agent-workflow:orca-bot:start -->\nunclosed\n');
+  const malformed = configCli(home, ['setup', '--orca-bot', 'half-marker']);
+  assert.equal(malformed.status, 1);
+  assert.match(malformed.stderr, /Malformed agent-workflow Orca bot markers/);
+});
