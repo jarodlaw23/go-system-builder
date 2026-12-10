@@ -26,8 +26,8 @@ export type DeliveryContext = {
   recordSession?(runtime: string, sessionId: string): Promise<void>;
 };
 type EvidenceProducer = 'ci_fixed' | 'qa_supplement';
-type IssuedProof = { producer: EvidenceProducer; exitCode: number };
-type EvidenceReceipt<P extends EvidenceProducer> = { evidence_ref: string; producer: P; exit_code: number };
+type IssuedProof = { producer: EvidenceProducer; exitCode: number; commandId?: string };
+type EvidenceReceipt<P extends EvidenceProducer> = { evidence_ref: string; producer: P; exit_code: number; command_id?: string };
 export type Supplement = EvidenceReceipt<'qa_supplement'>;
 export type QaContext = DeliveryContext & {
   buildId: string; sessionId: string; evidenceRoot: string; handoff: AgentIdentity;
@@ -70,11 +70,12 @@ type QaResult = AgentIdentity & {
   request_id: string; tested_commit: string; build_id?: string;
   status: 'passed' | 'failed' | 'blocked' | 'inconclusive';
   failure_kind?: FixKind | 'design_defect'; summary?: string;
-  acceptance: { executed: boolean; producer: string; evidence_ref: string | null }[];
+  acceptance: { acceptance_id: string; executed: boolean; producer: string; evidence_ref: string | null }[];
 };
 
 export async function assertPassingDeliveryEvidence(
   result: unknown, options: Parameters<typeof acceptanceGate>[1], proofs: ReadonlyMap<string, IssuedProof>,
+  requiredCommands?: ReadonlyMap<string, string>,
 ): Promise<void> {
   await acceptanceGate(result, options);
   for (const ac of (result as QaResult).acceptance) {
@@ -82,6 +83,10 @@ export async function assertPassingDeliveryEvidence(
     const proof = ac.evidence_ref && proofs.get(ac.evidence_ref);
     if (!proof || proof.producer !== ac.producer) throw new Error('Unissued QA evidence or mismatched producer');
     if (proof.exitCode !== 0) throw new Error('Failed QA evidence cannot support a passing result');
+    const expectedCmd = requiredCommands?.get(ac.acceptance_id);
+    if (expectedCmd && proof.commandId && proof.commandId !== expectedCmd) {
+      throw new Error(`Acceptance ${ac.acceptance_id} requires evidence from command ${expectedCmd}, got ${proof.commandId}`);
+    }
   }
 }
 
@@ -425,9 +430,9 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           const exitCode = evidenceReceiptGate(report, { candidateSha: ctx.candidateSha, clientRequestId: receiptId });
           await checkDeliveryIdentity(checkContext, expectedBuildId, actions);
           const evidence_ref = `${producer === 'ci_fixed' ? 'fixed' : 'supplement'}-${receiptId}.json`;
-          const proof = { evidence_ref, producer, exit_code: exitCode };
+          const proof = { evidence_ref, producer, exit_code: exitCode, command_id: command };
           await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...report, ...proof }), null, 2));
-          proofs.set(evidence_ref, { producer, exitCode });
+          proofs.set(evidence_ref, { producer, exitCode, commandId: command });
           return proof;
         };
         const issued = new Map<string, Promise<Supplement>>();
@@ -464,8 +469,11 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
                   const archivedCode = receipt.exitCode === undefined ? receipt.exit_code : receipt.exitCode;
                   const exitCode = evidenceReceiptGate({ ...receipt, exitCode: archivedCode },
                     { candidateSha: ctx.candidateSha, clientRequestId });
-                  if ((receipt.exit_code === undefined || receipt.exit_code === exitCode) &&
-                      (typeof entry === 'string' || entry?.exitCode === exitCode)) proofs.set(name, { producer, exitCode });
+                  const cmdId = typeof entry === 'object' && entry?.commandId ? entry.commandId
+                    : typeof receipt.command_id === 'string' ? receipt.command_id : undefined;
+                  if ((receipt.exit_code === undefined || receipt.exit_code === exitCode) && (typeof entry === 'string' || entry?.exitCode === exitCode)) {
+                    proofs.set(name, { producer, exitCode, ...(cmdId ? { commandId: cmdId } : {}) });
+                  }
                 }
                 reused = true;
               }
@@ -492,13 +500,15 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           if (result.request_id !== ctx.requestId || result.tested_commit !== ctx.candidateSha ||
               result.build_id !== expectedBuildId) throw new Error('QA report identity drift');
           if (result.status === 'passed') {
+            const acCmds = new Map((task.acceptance ?? []).filter(ac => ac.command).map(ac => [ac.id, ac.command!]));
             await assertPassingDeliveryEvidence(result, { candidateSha: ctx.candidateSha, expectedBuildId,
-              requiredAcceptanceIds: required, evidenceRoot, requestId: ctx.requestId }, proofs);
+              requiredAcceptanceIds: required, evidenceRoot, requestId: ctx.requestId }, proofs, acCmds);
           }
           const body = JSON.stringify(result, null, 2);
           if (JSON.stringify(redactEvidence(result), null, 2) !== body) throw new Error('QA result contains sensitive data');
           if (!reused) {
-            await artifact('result-seal.json', JSON.stringify({ digest: digest(body), requestId: ctx.requestId, proofs: Object.fromEntries(proofs) }));
+            const sealProofs = Object.fromEntries([...proofs].map(([k, { producer, exitCode }]) => [k, { producer, exitCode }]));
+            await artifact('result-seal.json', JSON.stringify({ digest: digest(body), requestId: ctx.requestId, proofs: sealProofs }));
             await artifact('result.json', body);
             if (actions.afterReport) {
               try { await actions.afterReport(state); }

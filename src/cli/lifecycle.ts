@@ -179,7 +179,9 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       });
       if (stage === 'StaticGating') await publishDelivery(repo, config, saved.recipe.planKey, next, lease);
       if (stage === 'Done') await finalizeOrcaRun(repo, store, runId, saved.recipe.planKey, 'completed');
-      console.log(JSON.stringify(next));
+      const output = stage === 'Done' && next.productFixes + next.testFixes > 0
+        ? { ...next, compound_tip: 'Repairs occurred; consider running project-compound to capture reusable lessons in docs/solutions/.' } : next;
+      console.log(JSON.stringify(output));
       return next.exitCode;
     });
   }

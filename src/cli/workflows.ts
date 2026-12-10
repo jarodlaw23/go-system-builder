@@ -23,32 +23,21 @@ import { currentBranch, git, gitDiffEntries, headSha, pushCandidateBranch, resol
 import { OrcaBridge } from '../integrations/orca.js';
 import { LocalTaskBackend, type DesignApproval, type TaskSpec } from '../integrations/task-backend.js';
 
-export interface DeliveryRecipe {
-  planKey: string; developProfile: string; testProfile: string; fixProfile?: string;
-  baseSha?: string; baseBranch?: string; targetBranch?: string; workBranch?: string;
-  candidateSha?: string; developer?: DeliveryInput['developer'];
-  mergeRef?: string; mrIid?: number; selfCheckCommand: string; supplementCommands: string[]; fixedCheckCommands?: string[];
-  allowedFiles?: string[];
-}
+export interface DeliveryRecipe { planKey: string; developProfile: string; testProfile: string; fixProfile?: string;
+  baseSha?: string; baseBranch?: string; targetBranch?: string; workBranch?: string; candidateSha?: string; mrIid?: number;
+  developer?: DeliveryInput['developer']; mergeRef?: string; selfCheckCommand: string; supplementCommands: string[];
+  fixedCheckCommands?: string[]; allowedFiles?: string[]; }
 
-interface StageTelemetry {
-  stage: 'develop' | 'fix' | 'test'; runtime: string; model: string; host: string;
-  durationMs: number; surface: 'orca-chat' | 'headless'; sessionId?: string;
-}
-interface CheckTelemetry {
-  commandId: string; commandLine: string; stage: string; exitCode: number | null;
-  durationMs: number; tapSummary?: string; evidenceRef?: string;
-}
-interface RunTelemetry { stages: StageTelemetry[]; checks: CheckTelemetry[] }
+type StageTelemetry = { stage: 'develop' | 'fix' | 'test'; runtime: string; model: string; host: string; durationMs: number; surface: 'orca-chat' | 'headless'; sessionId?: string };
+type CheckTelemetry = { commandId: string; commandLine: string; stage: string; exitCode: number | null; durationMs: number; tapSummary?: string; evidenceRef?: string };
+type RunTelemetry = { stages: StageTelemetry[]; checks: CheckTelemetry[] };
 
 const telemetryQueue = new Map<string, Promise<void>>();
 async function recordTelemetry(store: FileStateStore, runId: string, mutate: (data: RunTelemetry) => void): Promise<void> {
-  const prev = telemetryQueue.get(runId) ?? Promise.resolve();
-  const next = prev.catch(() => {}).then(async () => {
+  const next = (telemetryQueue.get(runId) ?? Promise.resolve()).catch(() => {}).then(async () => {
     let data: RunTelemetry = { stages: [], checks: [] };
     try { const raw = await store.readArtifact(runId, 'telemetry.json'); if (raw) data = JSON.parse(raw) as RunTelemetry; } catch { /* ignore */ }
-    mutate(data);
-    await store.writeArtifact(runId, 'telemetry.json', JSON.stringify(data, null, 2));
+    mutate(data); await store.writeArtifact(runId, 'telemetry.json', JSON.stringify(data, null, 2));
   });
   telemetryQueue.set(runId, next);
   try { await next; } finally { if (telemetryQueue.get(runId) === next) telemetryQueue.delete(runId); }
@@ -69,10 +58,9 @@ export function formatExecutionTopology(
 }
 function formatCommandSpec(target: AgentConfig['execution_targets'][string] | undefined, commandId: string): string {
   if (!target) return commandId;
-  if (target.kind === 'local') { const cmd = target.commands[commandId]; return cmd ? `${cmd.binary_path} ${cmd.args.join(' ')}`.trim() : commandId; }
-  if (target.kind === 'ssh') return `ssh ${target.destination} ${target.verify_path} (${commandId})`;
-  if (target.kind === 'gitlab-ci') return `gitlab-ci ${target.ref}/${target.job_name} (${commandId})`;
-  return commandId;
+  if (target.kind === 'local') { const c = target.commands[commandId]; return c ? `${c.binary_path} ${c.args.join(' ')}`.trim() : commandId; }
+  return target.kind === 'ssh' ? `ssh ${target.destination} ${target.verify_path} (${commandId})`
+    : target.kind === 'gitlab-ci' ? `gitlab-ci ${target.ref}/${target.job_name} (${commandId})` : commandId;
 }
 function parseTapSummary(stdout: string): string | undefined {
   const pass = /^# pass (\d+)/mu.exec(stdout)?.[1], fail = /^# fail (\d+)/mu.exec(stdout)?.[1], skip = /^# skipped (\d+)/mu.exec(stdout)?.[1];
@@ -123,16 +111,12 @@ export function deriveDeliveryRecipe(
   const [devRuntime, devModel] = splitModel(routing?.last_dev_model);
   const hasDevIdentity = Boolean(routing?.last_dev_model || routing?.last_dev_host);
   return {
-    planKey, developProfile, testProfile,
-    ...(fixProfile ? { fixProfile } : {}),
+    planKey, developProfile, testProfile, ...(fixProfile ? { fixProfile } : {}),
     ...(routing?.base_branch ? { baseBranch: routing.base_branch } : {}),
     ...(routing?.target_branch ? { targetBranch: routing.target_branch } : {}),
     ...(routing?.work_branch ? { workBranch: routing.work_branch } : {}),
-    ...(routing?.mr_iid ? { mrIid: routing.mr_iid } : {}),
-    ...(testOnly ? { candidateSha: routing!.candidate_sha } : {}),
-    ...(testOnly || hasDevIdentity ? {
-      developer: { actual_runtime: devRuntime, actual_model: devModel, actual_host: routing?.last_dev_host || 'external' },
-    } : {}),
+    ...(routing?.mr_iid ? { mrIid: routing.mr_iid } : {}), ...(testOnly ? { candidateSha: routing!.candidate_sha } : {}),
+    ...(testOnly || hasDevIdentity ? { developer: { actual_runtime: devRuntime, actual_model: devModel, actual_host: routing?.last_dev_host || 'external' } } : {}),
     selfCheckCommand, fixedCheckCommands, supplementCommands,
   };
 }
@@ -205,7 +189,8 @@ export async function publishDelivery(
   const conclusion = state.stage === 'AwaitingMerge' ? 'PASS' : state.stage === 'PausedDesign' ? 'DESIGN_CONFLICT'
     : kind === 'product_defect' || kind === 'test_defect' ? `FAIL (${kind})` : String(kind).toUpperCase();
   const topology = config.profiles && config.execution_targets ? `- **测试执行环境**：${formatExecutionTopology(config as AgentConfig, savedRec?.recipe?.testProfile)}` : '';
-  const stagePerf = telemetry?.stages?.length ? telemetry.stages.slice(-2).map(s =>
+  const latestStages = [...new Map((telemetry?.stages ?? []).map(s => [s.stage, s])).values()];
+  const stagePerf = latestStages.length ? latestStages.map(s =>
     `${s.stage === 'develop' ? '开发' : s.stage === 'fix' ? '返修' : '独立验收'} ${(s.durationMs / 1000).toFixed(1)}s (${s.surface})`).join(' / ') : '';
   const identity = report?.actual_runtime && report?.actual_model
     ? `- **执行端 / 模型**：\`${hostTag}\` · ${line(report.actual_runtime)} / ${line(report.actual_model)}${state.developer ? `（已核对 ≠ 开发端 ${line(state.developer.actual_runtime)} / ${line(state.developer.actual_model)}）` : ''}${stagePerf ? ` · 耗时：${stagePerf}` : ''}` : '';
@@ -327,7 +312,8 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     }
     const started = Date.now();
     const transcript = transcriptSink(store, ctx.runId);
-    const chatEnabled = (!runtime.node_script_path || process.env.AGENT_WORKFLOW_ORCA_CHAT_TEST === '1') &&
+    const chatEnabled = !(stage === 'test' && process.env.AGENT_WORKFLOW_ORCA_QA_STRICT === '1') &&
+      (!runtime.node_script_path || process.env.AGENT_WORKFLOW_ORCA_CHAT_TEST === '1') &&
       !runtime.args?.length && (runtime.kind === 'codex' || runtime.kind === 'claude' || runtime.kind === 'agy');
     let surface: 'orca-chat' | 'headless' = 'headless';
     let output: { exitCode: number | null; timedOut: boolean; aborted: boolean; fileOut?: string; sessionId?: string };
@@ -656,11 +642,8 @@ export async function resolveApprovedTask(repo: string, config: AgentConfig, pla
 }
 
 export async function runWorkflowCommand(mode: string, args: string[]): Promise<number> {
-  const { values } = parseArgs({ args, options: {
-    project: { type: 'string' }, request: { type: 'string' }, approve: { type: 'boolean' },
-    'plan-key': { type: 'string' }, commit: { type: 'string' },
-    global: { type: 'string' }, override: { type: 'string' },
-  } });
+  const { values } = parseArgs({ args, options: { project: { type: 'string' }, request: { type: 'string' }, approve: { type: 'boolean' },
+    'plan-key': { type: 'string' }, commit: { type: 'string' }, global: { type: 'string' }, override: { type: 'string' } } });
   if (values.request === '') throw new Error('A local workflow --request file is required');
   const repo = resolve(values.project ?? '.');
   if (mode === 'design') {
@@ -670,9 +653,18 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
     const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override };
     const backendCfg = values.approve ? await loadTaskBackendConfig(opts) : undefined;
     const actors = values.approve && backendCfg?.gitlab ? await loadTriggerActors(opts) : undefined;
-    const fullCfg = values.approve ? await loadConfig(opts).catch(() => undefined) : undefined;
+    const fullCfg = values.approve ? await loadConfig(opts).catch(() => undefined)?.then(r => r?.config) : undefined;
+    const qaProf = fullCfg?.profiles[Object.hasOwn(fullCfg.profiles, 'qa') ? 'qa' : fullCfg.default_profile];
+    const qaTgt = qaProf ? fullCfg?.execution_targets[qaProf.execution_target] : undefined;
+    if (qaTgt?.kind === 'local') {
+      for (const task of plan.tasks) for (const ac of task.acceptance ?? []) {
+        if (ac.command && (ac.command === 'preflight' || !Object.hasOwn(qaTgt.commands, ac.command))) {
+          throw new Error(`Task ${task.plan_key} AC ${ac.id} references unknown check command "${ac.command}"`);
+        }
+      }
+    }
     const backend = values.approve ? taskBackend(repo, { ...backendCfg, allowed_trigger_users: actors }) : undefined;
-    const environmentSummary = fullCfg ? formatExecutionTopology(fullCfg.config) : undefined;
+    const environmentSummary = fullCfg ? formatExecutionTopology(fullCfg) : undefined;
     const result = await runDesign(repo, { tasks: plan.tasks, approval: values.approve ? plan.approval : undefined },
       backend, environmentSummary ? { environmentSummary } : undefined);
     console.log(JSON.stringify(result, null, 2));

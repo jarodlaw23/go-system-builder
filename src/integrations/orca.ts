@@ -337,7 +337,10 @@ export class OrcaBridge {
     } catch (error) {
       const reason = cleanText(error instanceof Error ? error.message : String(error), 120);
       await rollbackWt();
-      await this.writeState({ lastFallbackReason: reason });
+      await this.writeState({
+        lastFallbackReason: reason,
+        ...(input.stage === 'test' ? { qaSessionId: undefined, qaSessionCandidateSha: undefined } : {}),
+      });
       input.onTranscript?.({ type: 'workflow', text: `[orca-chat] fallback to headless sandbox (${reason})` });
       return undefined;
     }

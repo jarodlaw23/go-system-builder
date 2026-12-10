@@ -357,3 +357,66 @@ test('GitLab HTTP bounds responses, refuses unsafe URL and redirects, and never 
   controller.abort(new Error('sensitive cancellation reason'));
   await assert.rejects(pending, { message: 'GitLab request interrupted or unavailable' });
 });
+
+test('publishDelivery deduplicates stage telemetry and approve validates AC check commands', async t => {
+  const { backend, repo, task, approval, config, notes } = await fixture(t);
+  const plan = task('receipt.telemetry');
+  await backend.syncPlanByKey(approval, [plan]);
+  const store = new FileStateStore(repo);
+  const runId = 'telemetry-dedupe-run';
+  const state: DeliveryState = {
+    runId, candidateSha: approval.specRevision, stage: 'AwaitingMerge',
+    history: ['Developing', 'StaticGating', 'SelfChecking', 'ReadyForTest', 'Testing', 'AwaitingMerge'],
+    requestId: 'req-dedupe', qa: 'passed', passedQaSha: approval.specRevision, exitCode: 0,
+    productFixes: 0, testFixes: 0, selfFixes: 0,
+    developer: { actual_runtime: 'codex', actual_model: 'gpt-6.2-sol', actual_host: hostname() },
+  };
+  await store.writeState(runId, state);
+  await store.writeArtifact(runId, 'telemetry.json', JSON.stringify({
+    stages: [
+      { stage: 'develop', runtime: 'codex', model: 'gpt-6.2-sol', host: hostname(), durationMs: 1000, surface: 'orca-chat' },
+      { stage: 'test', runtime: 'claude', model: 'sonnet', host: hostname(), durationMs: 4300, surface: 'headless' },
+      { stage: 'test', runtime: 'claude', model: 'sonnet', host: hostname(), durationMs: 1200, surface: 'orca-chat' },
+    ],
+    checks: [
+      { commandId: 'verify', commandLine: 'node --version', stage: 'SelfChecking', exitCode: 0, durationMs: 300 },
+      { commandId: 'verify', commandLine: 'node --version', stage: 'SelfChecking', exitCode: 0, durationMs: 400 },
+    ],
+  }));
+  await store.writeArtifact(runId, 'result.json', JSON.stringify({
+    request_id: 'req-dedupe', tested_commit: approval.specRevision, status: 'passed',
+    actual_runtime: 'claude', actual_model: 'sonnet', actual_host: hostname(),
+    summary: '①回执核对：通过；②边界审计：通过；③断言质量：通过',
+    acceptance: [{ acceptance_id: 'AC-1', executed: true, status: 'passed', producer: 'ci_fixed',
+      runner_host: hostname(), actual_runtime: 'claude', actual_model: 'sonnet', evidence_ref: 'fixed-check.json' }],
+  }));
+  await publishDelivery(repo, { gitlab: config }, plan.plan_key, state);
+  const body = notes.at(-1).body;
+  assert.match(body, /开发 1\.0s \(orca-chat\) \/ 独立验收 1\.2s \(orca-chat\)/);
+  assert.doesNotMatch(body, /4\.3s/);
+  assert.equal((body.match(/\| `verify` \|/g) ?? []).length, 1);
+
+  const globalCfg = join(repo, 'global-approve.json');
+  const noop = { command: process.execPath, args: ['--version'] };
+  await writeFile(globalCfg, JSON.stringify({
+    default_profile: 'qa', dispatcher_host: hostname(), allowed_trigger_users: ['tester'],
+    profiles: { qa: { model: 'm', runtime: 'r', agent_host: 'local', tool_profile: 'ro', execution_target: 'local', environment_target: 'iso' } },
+    runtimes: { r: { kind: 'generic-cli', node_script_path: fileURLToPath(new URL('../dist/cli/index.js', import.meta.url)) } },
+    agent_hosts: { local: { kind: 'local' } }, tool_profiles: { ro: { allowed_tools: ['Read'] } },
+    execution_targets: { local: { kind: 'local', commands: { verify: { binary_path: noop.command, args: noop.args } } } },
+    environment_targets: { iso: { kind: 'isolated_test', expected_build_id: 'b', prepare: noop, reset_data: noop, teardown: noop, verify_identity: noop } },
+  }));
+  const badDesign = join(repo, 'bad-design.json');
+  await writeFile(badDesign, JSON.stringify({
+    approval,
+    tasks: [{
+      ...plan,
+      acceptance: [{ id: 'AC-1', description: 'Bad cmd', required: true, command: 'missing-cmd' }],
+    }],
+  }));
+  const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
+  await assert.rejects(
+    promisify(execFile)(process.execPath, [cli, 'approve', '--project', repo, '--global', globalCfg, '--request', badDesign]),
+    err => /references unknown check command "missing-cmd"/.test(String((err as { stderr?: string }).stderr ?? err)),
+  );
+});

@@ -12,7 +12,7 @@ const exec = promisify(execFile);
 const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
 const gitAuthor = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false'];
 
-async function orcaFixture(t: TestContext, options: { registered: boolean; chatMode?: boolean }) {
+async function orcaFixture(t: TestContext, options: { registered: boolean; chatMode?: boolean; failFirstQaChat?: boolean }) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'orca-bridge-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
@@ -87,6 +87,11 @@ if (args[0] === 'agent' && args[1] === 'send') {
       { kind: 'message', role: 'assistant', text: 'Done.\\n\\n\\\`\\\`\\\`json\\n{"completed":true}\\n\\\`\\\`\\\`' },
     ];
   } else {
+    if (${Boolean(options.failFirstQaChat)} && p.stage === 'test' && !s.qaFailedOnce) {
+      s.qaFailedOnce = true; s.failWait = true; save();
+      console.log(JSON.stringify({ ok: true, result: { status: 'accepted', receipt: { requestId: reqId }, mutation: { requestId: reqId } } }));
+      process.exit(0);
+    }
     const proof = p.directives.evidence[0];
     const reply = JSON.stringify({
       request_id: p.request_id, tested_commit: p.candidate_sha, build_id: p.directives.build_id,
@@ -102,6 +107,11 @@ if (args[0] === 'agent' && args[1] === 'send') {
   process.exit(0);
 }
 if (args[0] === 'agent' && args[1] === 'wait') {
+  if (s.failWait) {
+    s.failWait = false; save();
+    console.log(JSON.stringify({ ok: true, result: { state: 'done', outcome: 'failed' } }));
+    process.exit(1);
+  }
   console.log(JSON.stringify({ ok: true, result: { state: 'done', outcome: 'success' } }));
   process.exit(0);
 }
@@ -120,6 +130,8 @@ const emit = v => console.log(JSON.stringify({ type: 'result', is_error: false, 
 if (prompt.stage === 'develop') {
   writeFileSync('src/app.txt', 'updated\\n');
   writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], JSON.stringify({ completed: true }));
+} else if (process.env.MOCK_HEADLESS_QA_FAIL === '1') {
+  process.exit(1);
 } else {
   const proof = prompt.directives.evidence[0];
   emit(JSON.stringify({
@@ -169,9 +181,15 @@ if (prompt.stage === 'develop') {
     env: {
       ...process.env, HOME: root, USERPROFILE: root, AGENT_WORKFLOW_ORCA: '1', AGENT_WORKFLOW_ORCA_BIN: mockOrca,
       ...(options.chatMode ? { AGENT_WORKFLOW_ORCA_CHAT_TEST: '1' } : {}),
+      ...(options.failFirstQaChat ? { MOCK_HEADLESS_QA_FAIL: '1' } : {}),
     },
   });
-  return { root, repo, taskWt, logPath, runCli };
+  const runCliEnv = (extraEnv: Record<string, string>, ...args: string[]) =>
+    exec(process.execPath, [cli, ...args, '--project', repo, '--global', configPath], {
+      cwd: root,
+      env: { ...process.env, HOME: root, USERPROFILE: root, AGENT_WORKFLOW_ORCA: '1', AGENT_WORKFLOW_ORCA_BIN: mockOrca, ...extraEnv },
+    });
+  return { root, repo, taskWt, logPath, runCli, runCliEnv };
 }
 
 test('Orca bridge creates canonical task child worktree at run start, clears MR spinner, puts terminal in child worktree, and cleans up on merge', async t => {
@@ -220,4 +238,24 @@ test('Orca bridge stays silently inactive when repo is not registered in Orca', 
   assert.equal(state.stage, 'AwaitingMerge');
   const calls = (await readFile(f.logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string[]);
   assert.ok(calls.every(a => a[0] === 'worktree' && a[1] === 'show'));
+});
+
+test('Orca chat QA failure clears stale qaSessionId so resume launches a fresh QA session', async t => {
+  const f = await orcaFixture(t, { registered: true, chatMode: true, failFirstQaChat: true });
+  await f.runCli('approve');
+  const pausedRes = await f.runCli('run', 'delivery').catch(err => err as { stdout: string; code: number });
+  const paused = JSON.parse(pausedRes.stdout) as DeliveryState;
+  assert.equal(paused.stage, 'Paused');
+  const bridgeBefore = JSON.parse(await readFile(join(f.repo, '.agent-runtime', 'runs', paused.runId, 'orca-bridge.json'), 'utf8'));
+  assert.equal(bridgeBefore.qaSessionId, undefined);
+  assert.equal(bridgeBefore.qaSessionCandidateSha, undefined);
+  assert.match(bridgeBefore.lastFallbackReason, /did not finish cleanly/);
+
+  const resumed = await f.runCliEnv({ AGENT_WORKFLOW_ORCA_CHAT_TEST: '1' }, 'resume', '--run', paused.runId);
+  const done = JSON.parse(resumed.stdout) as DeliveryState;
+  assert.equal(done.stage, 'AwaitingMerge');
+  assert.equal(done.qa, 'passed');
+  const calls = (await readFile(f.logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string[]);
+  const claudeLaunches = calls.filter(a => a[0] === 'agent' && a[1] === 'launch' && a.includes('claude'));
+  assert.equal(claudeLaunches.length, 2);
 });

@@ -343,4 +343,35 @@ describe('isolated demo receipt delivery', { concurrency: 5 }, () => {
     assert.equal(verdict.exitCode, 2);
     assert.match(verdict.reason ?? '', /assertion/);
   });
+
+  test('assertPassingDeliveryEvidence enforces AC command matching when configured', async t => {
+    const evidenceDir = await mkdtemp(join(tmpdir(), 'ac-cmd-proof-'));
+    t.after(() => rm(evidenceDir, { recursive: true, force: true }));
+    await writeFile(join(evidenceDir, 'fixed-r.json'), '{}');
+    await writeFile(join(evidenceDir, 'supp-r.json'), '{}');
+    const proofs = new Map([
+      ['fixed-r.json', { producer: 'ci_fixed' as const, exitCode: 0, commandId: 'fixed' }],
+      ['supp-r.json', { producer: 'qa_supplement' as const, exitCode: 0, commandId: 'self' }],
+    ]);
+    const acCommands = new Map([['AC-1', 'self']]);
+    const baseResult = {
+      request_id: 'req-cmd-1', tested_commit: 'a'.repeat(40), build_id: buildId, status: 'passed',
+      ...qa,
+    };
+    const opts = {
+      candidateSha: 'a'.repeat(40), expectedBuildId: buildId,
+      requiredAcceptanceIds: ['AC-1'], evidenceRoot: evidenceDir, requestId: 'req-cmd-1',
+    };
+    await assert.rejects(assertPassingDeliveryEvidence({
+      ...baseResult,
+      acceptance: [{ acceptance_id: 'AC-1', executed: true, status: 'passed', producer: 'ci_fixed',
+        evidence_ref: 'fixed-r.json', runner_host: qa.actual_host, actual_runtime: qa.actual_runtime, actual_model: qa.actual_model }],
+    }, opts, proofs, acCommands), /requires evidence from command self, got fixed/);
+
+    await assertPassingDeliveryEvidence({
+      ...baseResult,
+      acceptance: [{ acceptance_id: 'AC-1', executed: true, status: 'passed', producer: 'qa_supplement',
+        evidence_ref: 'supp-r.json', runner_host: qa.actual_host, actual_runtime: qa.actual_runtime, actual_model: qa.actual_model }],
+    }, opts, proofs, acCommands);
+  });
 });
