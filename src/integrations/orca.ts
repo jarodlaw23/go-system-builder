@@ -359,6 +359,7 @@ export class OrcaBridge {
       : `${prefix} 停在 ${info.stage}${info.qa ? ` (${info.qa})` : ''}`;
 
     await this.syncWorktreeHead(info.candidateSha);
+    if (info.stage === 'Paused') await this.writeState({ qaSessionId: undefined, qaSessionCandidateSha: undefined });
     for (const target of new Set([repo, ...(this.cached.taskWorktreePath ? [this.cached.taskWorktreePath] : [])])) {
       await callOrca(repo, [
         'worktree', 'set', '--worktree', `path:${target}`, '--workspace-status', status,
