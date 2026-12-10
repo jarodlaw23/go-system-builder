@@ -80,3 +80,15 @@
 | `FIN-DEMO-08` 自动返修、密封命令校验与 `stale` | [Issue #7](http://172.16.88.152:9999/hkbcs/workflow-demo/-/issues/7) / `MR !7`（`e5f5685f`） | 触发真实 `product_defect` 自动返修（`648632d2` → `FixingProduct` → `e05ebb31`），验证 `AC-3` 密封 `qa_supplement` `self-check` 命令强校验、`compound_tip` 提示；`MR !7` 补推 `d9a2ad22` 触发 `stale` 退回并通过 `resume` 重验关闭（`stage:done`）。 |
 | `FIN-DEMO-09` Orca Bot 宿主配置与并发冲突恢复 | [Issue #8](http://172.16.88.152:9999/hkbcs/workflow-demo/-/issues/8) / `MR !8`（`a09897ad`） | 通过 `agent-workflow setup --orca-bot`（[templates/orca/bot-soul.md](../templates/orca/bot-soul.md) 托管块）配置 `hkbcs` Bot 完成两轮交互对齐与交付（`docs/plans/health-check.md`）；并发 MR 冲突合并 `c836c195` 后全量 `stale` 重验关闭，`workflow-demo` `main` 23/23 通过。 |
 | 当前仍待实跑项 | — | `215` 真实 `SSHExecutor`（含 Playwright 证据回收）、`GitLabCIExecutor` Runner 现场运行、定时轮询（`launchd` / Orca `automations` 已按要求延后）、真模型 `test_defect` / `design_defect` 现场分支、原生 `zcode`。 |
+
+## V0.4a 业务沙盒接入与 215 SSH 混跑实测记录（阶段 3）
+
+2026-12-10（北京时间），独立业务沙盒仓 [hkbcs/hkbcs-admin-go-sandbox](http://172.16.88.152:9999/hkbcs/hkbcs-admin-go-sandbox)（GitLab `#58`，收尾后 `main` @ `00b280d8`；本机 Go `./utils/...` & `./middleware/...` 6 个有测包与 `test:dev:entry` 10/10 全部通过；原业务仓 `#55`、Runner `id: 2` 及 `215` 原目录零改动），框架分支 `codex/workflow-lightweight`（`c63ad84`，`src/*/*.ts` 共 7,495 行，单元测试 `129` 条：通过 `128`、失败 `0`、默认跳过 `1` 条 opt-in live 冒烟）。
+
+| 验证项 | 实测动作 | 结果 |
+| --- | --- | --- |
+| 阶段 1：Dev/QA 双执行器分流与混跑单测 | `src/cli/workflows.ts` 拆分 `devExecutor`/`qaExecutor` 与拓扑提示；`npm run build && npm test` | 支持 `dev: local` + `qa: ssh` 自定义混跑及切回全本地还原；`129` 条单测中通过 `128`、失败 `0`、默认跳过 `1`。 |
+| 阶段 2：沙盒全本地基线闭环（`HKBCS-SBX-01`） | [Issue #1](http://172.16.88.152:9999/hkbcs/hkbcs-admin-go-sandbox/-/issues/1) / `MR !1`（`30147bee`） | 完成 `dev: local` + `qa: local` 全闭环：`codex:gpt-6.2-sol` 开发、`claude:sonnet` 触发 `go-unit` 密封补测、0 返修一次通过并合并关闭（`stage:done`）。 |
+| 阶段 3：`215` 独立沙盒与 SSH 固定 E2E 冒烟 | `215` 部署 `/home/jarod.luo/agent-workflow-sandbox`；`agent-workflow run --profile qa --check fixed-e2e` | 通过独立只读 Deploy Token 与 `bin/verify` 完成远端校验（`run_id: 999df298`），`buildId: hkbcs-sandbox-215-1` 执行 Go + Node + Playwright `crm56/entry.spec.ts` `4 passed / 0 skipped`（总耗时 `50s`）。 |
+| 阶段 3：`dev: local + qa: ssh` 混合交付闭环（`HKBCS-SBX-02`） | [Issue #2](http://172.16.88.152:9999/hkbcs/hkbcs-admin-go-sandbox/-/issues/2) / `MR !2`（`00b280d8`） | `codex:gpt-6.2-sol` 在本机与 Orca 会话完成改动及 `self-check`（`local`），`claude:sonnet` 配合 `SSHExecutor` 在 `215` 完成 `fixed-e2e`（`63.8s`，`ssh` `jarod.luo@172.16.220.215`），0 返修一次通过；合并清理后 `stage:done`。 |
+| 当前仍待实跑项 | — | `GitLabCIExecutor` Runner 现场运行、定时轮询（`launchd` / Orca `automations` 已按要求延后）、真模型 `test_defect` / `design_defect` 现场分支、原生 `zcode`。 |
