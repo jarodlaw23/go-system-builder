@@ -144,11 +144,15 @@ test('init dry-run is read-only and init fills missing business and framework fi
   for (const path of opsPaths) assert(preview.some(action => action.path === path && action.action === 'create'));
   await assert.rejects(readFile(join(root, 'AGENTS.md')), { code: 'ENOENT' });
   await initProject(root, { mode: 'init' });
-  for (const path of ['AGENTS.md', 'CLAUDE.md', '.workflow/agents.yaml', '.workflow/project.yaml',
+  for (const path of ['AGENTS.md', 'CLAUDE.md', 'docs/README.md', '.workflow/agents.yaml', '.workflow/project.yaml',
     '.agents/skills/project-design/SKILL.md', '.claude/skills/project-compound/SKILL.md',
     '.agents/references/security-review.md', 'templates/implementation-plan.md']) {
     assert((await readFile(join(root, path), 'utf8')).length > 0);
   }
+  const docsReadme = await readFile(join(root, 'docs/README.md'), 'utf8');
+  assert.match(docsReadme, /docs\/plans\//);
+  assert.match(docsReadme, /docs\/solutions\//);
+  assert.match(docsReadme, /\.agent-runtime\//);
   assert.match(await readFile(join(root, '.gitignore'), 'utf8'), /\/\.agent-runtime\//);
   const [ops, metadata, claude] = await Promise.all(opsPaths.map(path => readFile(join(root, path), 'utf8')));
   assert.match(ops, /^name: project-ops$/m);
@@ -171,6 +175,7 @@ test('init and sync preserve existing business configuration while replacing onl
   const entries: Record<string, string> = {
     'AGENTS.md': 'project rules\n',
     'CLAUDE.md': 'project Claude rules\n',
+    'docs/README.md': 'custom docs navigation\n',
     '.workflow/agents.yaml': 'custom agents bytes\n',
     '.workflow/project.yaml': 'custom project bytes\n',
     '.workflow/local.pem': 'private unmanaged fixture\n',
@@ -727,4 +732,35 @@ test('assembleStageContext preserves 10 KiB design docs verbatim, marks oversize
   });
   assert.equal(droppedPack.design_excerpt, undefined);
   assert.equal(droppedPack.design_truncated, true);
+});
+
+test('assembleStageContext discovers categorized 1-level docs/solutions and matches via write_paths for Chinese-titled tasks', async t => {
+  const repo = await fixture(t);
+  await git(repo, ['init', '-b', 'main']);
+  await git(repo, ['config', 'user.name', 'Test User']);
+  await git(repo, ['config', 'user.email', 'test@example.invalid']);
+  await mkdir(join(repo, 'docs', 'plans'), { recursive: true });
+  await mkdir(join(repo, 'docs', 'solutions', 'runtime-errors'), { recursive: true });
+  await mkdir(join(repo, 'docs', 'solutions', 'database-issues'), { recursive: true });
+  await writeFile(join(repo, 'docs', 'plans', 'inv.md'), '# 定期开票方案\n');
+  await writeFile(join(repo, 'docs', 'solutions', 'auth-cookie.md'), '# Auth Cookie Pitfall\nSameSite rules.\n');
+  await writeFile(join(repo, 'docs', 'solutions', 'database-issues', 'migration-lock.md'), '# DB Lock\nAvoid long locks.\n');
+  await writeFile(join(repo, 'docs', 'solutions', 'runtime-errors', 'invoice-recurring-idempotency.md'), '# Invoice Recurring Idempotency\nUse unique billing_period key.\n');
+  await git(repo, ['add', '.']);
+  await git(repo, ['commit', '-m', 'seed categorized solutions']);
+  const specRevision = await headSha(repo);
+
+  const pack = await assembleStageContext({
+    repo, cwd: repo, stage: 'develop',
+    task: {
+      id: 'local:2', plan_key: 'inv.recurring', title: '修复定期开票重复生成草稿问题', depth: 'bug_fix',
+      risks: [], depends_on: [], write_paths: ['src/invoice/recurring.ts'],
+      acceptance: [{ id: 'AC-1', required: true, description: 'Prevent duplicate recurring draft.' }],
+    },
+    approval: { designRef: 'docs/plans/inv.md', specRevision },
+    baseSha: specRevision, candidateSha: specRevision, runId: 'run-sol', store: new FileStateStore(repo),
+  });
+  assert.equal(pack.compound_solutions?.length, 1);
+  assert.equal(pack.compound_solutions?.[0]?.path, 'docs/solutions/runtime-errors/invoice-recurring-idempotency.md');
+  assert.match(pack.compound_solutions?.[0]?.content ?? '', /billing_period/);
 });

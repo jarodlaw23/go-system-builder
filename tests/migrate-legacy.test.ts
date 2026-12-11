@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { initProject } from '../dist/cli/init.js';
+import { inspectLegacy } from '../dist/cli/migrate.js';
 
 const cliPath = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
 
@@ -481,4 +482,40 @@ test('code/test reference protection shields referenced legacy paths while docs 
   assert.match(doc2.stdout, /docs\/reports\/playwright-report\//);
   assert.match(doc2.stdout, /docs\/reports\/shots\/（堆叠 16 张截图\/图片）/);
   assert.match(doc2.stdout, /\.agent-runtime\//);
+});
+
+test('large docs/ (> 4 KiB git ls-files) with UTF-8 Chinese paths is never truncated and caps CLI output cleanly', async t => {
+  const base = await makeTempDir(t);
+  const home = join(base, 'home');
+  const repo = join(base, 'large-repo');
+  await mkdir(home);
+  await mkdir(repo);
+  assert.equal(runCli(home, ['setup']).status, 0);
+  await initProject(repo, { mode: 'init', minimal: true });
+  assert.equal(await exists(join(repo, 'docs/README.md')), true);
+
+  // Create 12 screenshot-pile directories (16 PNGs each = 192 tracked files -> > 8 KiB git ls-files stdout)
+  // including a UTF-8 Chinese path and a worst pile with 20 images to verify sorting & cap.
+  const tree: Record<string, string> = {};
+  for (let d = 1; d <= 11; d++) {
+    const dir = d === 1 ? 'docs/归档/截图证据-中文目录' : `docs/archive/long-verification-evidence-dir-${String(d).padStart(2, '0')}`;
+    const n = d === 1 ? 20 : 15;
+    for (let i = 1; i <= n; i++) tree[`${dir}/screenshot-evidence-${String(i).padStart(2, '0')}.png`] = 'png';
+  }
+  tree['docs/archive/large-run-trace.log'] = 'log\n';
+  await writeTree(repo, tree);
+  gitSync(repo, ['init']);
+  gitSync(repo, ['add', '.']);
+  gitSync(repo, ['commit', '-m', 'seed large docs tree']);
+
+  const report = await inspectLegacy(repo);
+  assert.equal(report.docsHygieneIssues.length, 12);
+  assert.ok(report.docsHygieneIssues.includes('docs/归档/截图证据-中文目录/（堆叠 20 张截图/图片）'));
+  assert.ok(report.docsHygieneIssues.includes('docs/archive/large-run-trace.log（运行日志/过程产物）'));
+
+  const doc = runCli(home, ['doctor', '--project', repo]);
+  assert.equal(doc.status, 0, doc.stderr);
+  assert.match(doc.stdout, /Docs hygiene advisory/);
+  assert.match(doc.stdout, /docs\/归档\/截图证据-中文目录\/（堆叠 20 张截图\/图片）/);
+  assert.match(doc.stdout, /\.\.\. 另有 2 项/);
 });

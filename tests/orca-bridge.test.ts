@@ -7,6 +7,8 @@ import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { DeliveryState } from '../dist/engine/runner-delivery.js';
+import { FileStateStore } from '../dist/engine/store.js';
+import { OrcaBridge } from '../dist/integrations/orca.js';
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
@@ -258,4 +260,96 @@ test('Orca chat QA failure clears stale qaSessionId so resume launches a fresh Q
   const calls = (await readFile(f.logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string[]);
   const claudeLaunches = calls.filter(a => a[0] === 'agent' && a[1] === 'launch' && a.includes('claude'));
   assert.equal(claudeLaunches.length, 2);
+});
+
+test('Orca chat persistSession handles >128 KiB transcripts and rolling 100-entry windows without false fallback', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'orca-roll-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const target = join(root, 'sandbox');
+  const taskWt = join(root, 'task-wt');
+  await mkdir(join(repo, 'src'), { recursive: true });
+  const g = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  g(repo, 'init', '-q', '--initial-branch=main');
+  await writeFile(join(repo, 'src', 'app.txt'), 'v1\n');
+  g(repo, 'add', '.');
+  g(repo, ...gitAuthor, 'commit', '-qm', 'init');
+  const sha = g(repo, 'rev-parse', 'HEAD');
+  g(repo, 'worktree', 'add', '-q', '-B', 'workflow/roll', taskWt, sha);
+  g(repo, 'worktree', 'add', '-q', '--detach', target, sha);
+
+  // Seed 105 prior entries totaling > 150 KiB (exceeds old 128 KiB stdout cap and 100-entry rolling limit)
+  const prior = Array.from({ length: 105 }, (_, i) => ({
+    kind: 'message', role: i % 2 === 0 ? 'assistant' : 'user',
+    text: `prior-entry-${i}-` + 'x'.repeat(1600),
+  }));
+  const statePath = join(root, 'roll-state.json');
+  await writeFile(statePath, JSON.stringify({ entries: prior }));
+  const mockOrca = join(root, 'mock-roll-orca.mjs');
+  await writeFile(mockOrca, `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const opt = flag => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
+const s = JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8'));
+if (args[0] === 'worktree' && args[1] === 'show') {
+  console.log(JSON.stringify({ ok: true, result: { worktree: { path: ${JSON.stringify(repo)} } } }));
+} else if (args[0] === 'agent' && args[1] === 'show') {
+  console.log(JSON.stringify({ ok: true, result: { orcaSessionId: 'sess-roll-1', state: 'done' } }));
+} else if (args[0] === 'agent' && args[1] === 'send') {
+  writeFileSync(${JSON.stringify(join(taskWt, 'src', 'app.txt'))}, 'fixed-in-rolling-window\\n');
+  for (let i = 0; i < 20; i++) s.entries.push({ kind: 'tool', name: 'step-' + i });
+  s.entries.push({ kind: 'message', role: 'assistant', text: ${JSON.stringify('修复完成。\n\n```json\n{"completed":true}\n```')} });
+  writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(s));
+  console.log(JSON.stringify({ ok: true, result: { requestId: 'req-roll-2' } }));
+} else if (args[0] === 'agent' && args[1] === 'wait') {
+  console.log(JSON.stringify({ ok: true, result: { state: 'done', outcome: 'success' } }));
+} else if (args[0] === 'agent' && args[1] === 'read') {
+  const limit = Number(opt('--limit') || '20');
+  console.log(JSON.stringify({ ok: true, result: { entries: s.entries.slice(-limit) } }));
+} else {
+  console.log(JSON.stringify({ ok: true, result: {} }));
+}
+`, { mode: 0o755 });
+
+  const prevEnabled = process.env.AGENT_WORKFLOW_ORCA;
+  const prevBin = process.env.AGENT_WORKFLOW_ORCA_BIN;
+  const prevMode = process.env.AGENT_WORKFLOW_ORCA_MODE;
+  process.env.AGENT_WORKFLOW_ORCA = '1';
+  process.env.AGENT_WORKFLOW_ORCA_BIN = mockOrca;
+  delete process.env.AGENT_WORKFLOW_ORCA_MODE;
+  t.after(() => {
+    if (prevEnabled === undefined) delete process.env.AGENT_WORKFLOW_ORCA; else process.env.AGENT_WORKFLOW_ORCA = prevEnabled;
+    if (prevBin === undefined) delete process.env.AGENT_WORKFLOW_ORCA_BIN; else process.env.AGENT_WORKFLOW_ORCA_BIN = prevBin;
+    if (prevMode === undefined) delete process.env.AGENT_WORKFLOW_ORCA_MODE; else process.env.AGENT_WORKFLOW_ORCA_MODE = prevMode;
+  });
+
+  const runDir = join(repo, '.agent-runtime', 'runs', 'run-roll');
+  await mkdir(runDir, { recursive: true });
+  await writeFile(join(runDir, 'orca-bridge.json'), JSON.stringify({
+    taskWorktreePath: taskWt, taskBranch: 'workflow/roll', devSessionId: 'sess-roll-1',
+  }));
+
+  const bridge = new OrcaBridge({ repo, runId: 'run-roll', planKey: 'ORCA-ROLL-01', store: new FileStateStore(repo) });
+  // Seed cached worktree path from persisted bridge state via restore/private cache check
+  Object.assign(bridge as unknown as { cached: Record<string, unknown> }, {
+    cached: { taskWorktreePath: taskWt, taskBranch: 'workflow/roll', devSessionId: 'sess-roll-1' },
+  });
+  const transcripts: string[] = [];
+  const res = await bridge.tryRunStageInOrcaChat({
+    stage: 'fix', runtimeKind: 'codex', model: 'gpt-6.2-sol', candidateSha: sha,
+    approval: { designRef: 'design.md', specRevision: sha },
+    targetCwd: target, allowedPaths: ['src/app.txt'], promptPayload: '{"stage":"fix"}',
+    timeoutMs: 30_000, persistSession: true,
+    task: {
+      id: 'local:1', plan_key: 'ORCA-ROLL-01', title: 'Rolling window fix', depth: 'bug_fix',
+      risks: [], depends_on: [], write_paths: ['src/app.txt'],
+      acceptance: [{ id: 'AC-1', required: true, description: 'Fix cleanly.' }],
+    },
+    onTranscript: e => { if (e.text) transcripts.push(e.text); },
+  });
+  assert.ok(res, 'Expected Orca chat fix turn to succeed without falling back');
+  assert.equal(res.sessionId, 'orca:sess-roll-1');
+  assert.equal(transcripts.filter(x => x.startsWith('prior-entry-')).length, 0);
+  assert.equal(transcripts.filter(x => x.startsWith('step-')).length, 20);
+  assert.equal(await readFile(join(target, 'src', 'app.txt'), 'utf8'), 'fixed-in-rolling-window\n');
 });

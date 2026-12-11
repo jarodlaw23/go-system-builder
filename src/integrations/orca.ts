@@ -48,7 +48,7 @@ async function callOrcaRaw(
   cwd: string, args: readonly string[], timeoutMs = 10_000, signal?: AbortSignal,
 ): Promise<{ exitCode: number | null; parsed?: Record<string, unknown> }> {
   try {
-    const res = await runProcess({ binary: orcaBinary(), args, cwd, timeoutMs, signal, stdoutLimitBytes: 131_072 });
+    const res = await runProcess({ binary: orcaBinary(), args, cwd, timeoutMs, signal, stdoutLimitBytes: 1_048_576 });
     const parsed = res.stdout.trim() ? JSON.parse(res.stdout) as Record<string, unknown> : undefined;
     return { exitCode: res.exitCode, parsed: parsed?.ok === true ? parsed : undefined };
   } catch { return { exitCode: null }; }
@@ -237,13 +237,13 @@ export class OrcaBridge {
     try {
       let sessionId = input.stage === 'fix' && input.persistSession ? saved.devSessionId
         : input.stage === 'test' && saved.qaSessionCandidateSha === input.candidateSha ? saved.qaSessionId : undefined;
-      let baselineEntryCount = 0;
+      let priorKeys: string[] = [];
       if (sessionId) {
         const checkShow = await callOrca(wt, ['agent', 'show', `orca_session_id:${sessionId}`, '--json'], 10_000, input.signal);
         if (!checkShow) sessionId = undefined;
         else {
           const priorRead = await callOrca(wt, ['agent', 'read', `orca_session_id:${sessionId}`, '--limit', '100', '--json'], 10_000, input.signal);
-          baselineEntryCount = ((priorRead?.result as { entries?: unknown[] } | undefined)?.entries ?? []).length;
+          priorKeys = ((priorRead?.result as { entries?: unknown[] } | undefined)?.entries ?? []).map(e => JSON.stringify(e));
         }
       }
       if (!sessionId) {
@@ -300,10 +300,15 @@ export class OrcaBridge {
       }
 
       const readRes = await callOrca(wt, [
-        'agent', 'read', `orca_session_id:${sessionId}`, '--limit', '50', '--json',
+        'agent', 'read', `orca_session_id:${sessionId}`, '--limit', '100', '--json',
       ], 15_000, input.signal);
-      const entries = ((readRes?.result as { entries?: { kind?: string; name?: string; role?: string; text?: string }[] } | undefined)?.entries ?? [])
-        .slice(baselineEntryCount);
+      const allEntries = (readRes?.result as { entries?: { kind?: string; name?: string; role?: string; text?: string }[] } | undefined)?.entries ?? [];
+      const allKeys = priorKeys.length ? allEntries.map(e => JSON.stringify(e)) : [];
+      let overlap = 0;
+      for (let k = Math.min(priorKeys.length, allKeys.length); k > 0; k--) {
+        if (priorKeys.slice(-k).every((v, i) => v === allKeys[i])) { overlap = k; break; }
+      }
+      const entries = allEntries.slice(overlap);
       for (const entry of entries) {
         if (entry.kind === 'tool' && entry.name) input.onTranscript?.({ type: 'tool', text: entry.name });
         else if (entry.kind === 'message' && entry.role === 'assistant' && entry.text) {

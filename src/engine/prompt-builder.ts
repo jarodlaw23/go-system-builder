@@ -112,26 +112,31 @@ async function readLocalMarkdown(path: string): Promise<string | undefined> {
 const readDoc = async (repo: string, rel: string) =>
   (await readLocalMarkdown(join(repo, rel))) ?? (await readLocalMarkdown(join(frameworkRoot, rel)));
 
+const genericPathTokens = new Set(['src', 'web', 'app', 'pkg', 'cmd', 'lib', 'api', 'server', 'client', 'tests', 'test', 'spec', 'docs', 'index', 'main', 'utils', 'common']);
 async function loadCompoundSolutions(repo: string, task: TaskSpec, secrets: readonly string[]): Promise<{ path: string; content: string }[]> {
   const dir = join(repo, 'docs', 'solutions');
   try {
-    const entries = await readdir(dir, { withFileTypes: true });
-    const keywords = [
-      ...task.risks,
-      ...(task.title ?? '').split(/[\s,.;:/\\()\[\]{}<>]+/),
-    ].map(w => w.trim().toLowerCase()).filter(w => w.length >= 2);
-    const hits: { path: string; content: string; score: number }[] = [];
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
-      const body = await readLocalMarkdown(join(dir, entry.name));
-      if (!body) continue;
-      const hay = `${entry.name}\n${body}`.toLowerCase();
-      const score = keywords.length
-        ? keywords.reduce((n, kw) => n + (hay.includes(kw) ? 1 : 0), 0)
-        : 1;
-      if (score > 0 || entries.length <= 2) {
-        hits.push({ path: `docs/solutions/${entry.name}`, content: safePromptText(body, secrets), score });
+    const files: { rel: string; full: string }[] = [];
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.md')) files.push({ rel: `docs/solutions/${entry.name}`, full: join(dir, entry.name) });
+      else if (entry.isDirectory() && !entry.name.startsWith('.')) {
+        for (const sub of await readdir(join(dir, entry.name), { withFileTypes: true }).catch(() => [])) {
+          if (sub.isFile() && sub.name.endsWith('.md')) files.push({ rel: `docs/solutions/${entry.name}/${sub.name}`, full: join(dir, entry.name, sub.name) });
+        }
       }
+    }
+    const pathTokens = task.write_paths.flatMap(p => p.replace(/\.[a-z0-9]+$/i, '').split(/[\/_.-]+/))
+      .map(w => w.trim().toLowerCase()).filter(w => w.length >= 3 && !genericPathTokens.has(w));
+    const keywords = [...new Set([
+      ...task.risks, ...pathTokens, ...(task.title ?? '').split(/[\s,.;:/\\()\[\]{}<>]+/),
+    ].map(w => w.trim().toLowerCase()).filter(w => w.length >= 2))];
+    const hits: { path: string; content: string; score: number }[] = [];
+    for (const file of files) {
+      const body = await readLocalMarkdown(file.full);
+      if (!body) continue;
+      const hay = `${file.rel}\n${body}`.toLowerCase();
+      const score = keywords.length ? keywords.reduce((n, kw) => n + (hay.includes(kw) ? 1 : 0), 0) : 1;
+      if (score > 0 || files.length <= 2) hits.push({ path: file.rel, content: safePromptText(body, secrets), score });
     }
     hits.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
     const selected: { path: string; content: string }[] = [];
@@ -143,9 +148,7 @@ async function loadCompoundSolutions(repo: string, task: TaskSpec, secrets: read
       budget -= Buffer.byteLength(piece);
     }
     return selected;
-  } catch {
-    return [];
-  }
+  } catch { return []; }
 }
 
 async function buildFailureDossier(

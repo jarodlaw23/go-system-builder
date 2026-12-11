@@ -63,8 +63,8 @@ agent-workflow init /path/to/your-project --minimal
 agent-workflow doctor --project /path/to/your-project
 ```
 
-- **会写入**：[AGENTS.md](AGENTS.md)（自动总控路由）、`CLAUDE.md`、`.agents/skills/` 与 `.claude/skills/`（含 `project-orchestrator` 等 8 套双宿主 Skill）、9 份短参考、[实施计划模板](templates/implementation-plan.md)、`.gitignore` 追加 `/.agent-runtime/`，以及缺失时自动按 Go / Node 生成 `.workflow/project.yaml`。
-- **不会覆盖**：你已有的 `AGENTS.md`、`CLAUDE.md`、`.workflow/project.yaml` 与 `.workflow/agents.yaml`。
+- **会写入**：[AGENTS.md](AGENTS.md)（自动总控路由）、`CLAUDE.md`、[docs/README.md](templates/docs-readme.md)（文档路由与仓库卫生红线导航，不预建空业务目录）、`.agents/skills/` 与 `.claude/skills/`（含 `project-orchestrator` 等 8 套双宿主 Skill）、9 份短参考、[实施计划模板](templates/implementation-plan.md)、`.gitignore` 追加 `/.agent-runtime/`，以及缺失时自动按 Go / Node 生成 `.workflow/project.yaml`。
+- **不会覆盖**：你已有的 `AGENTS.md`、`CLAUDE.md`、`docs/README.md`、`.workflow/project.yaml` 与 `.workflow/agents.yaml`（后续 `sync` 亦不触碰业务配置与 `docs/README.md`）。
 - **后续框架升级同步**：在框架目录更新源码并 `npm run build` 后，到业务仓运行下面一条命令即可无损升级同步区（不碰你的业务配置）：
   ```bash
   agent-workflow sync /path/to/your-project
@@ -104,13 +104,13 @@ checks:
 
 ## 4. 老项目清理旧框架并迁移
 
-如果你的业务仓库里已经装过旧版本工作流（例如残留旧版 `.claude/settings.json` hooks、`.claude/bin/`、大量旧技能或超长旧规则文件），请按 **3 步原则**安全切换：
+如果你的业务仓库里已经装过旧版 `loop-harness` 工作流（存在 `.claude/bin/loop-harness*`、`.claude/agents/`、大量旧 `.claude/skills/` 或 `package.json` 失效 `loop*` 脚本），请按 **3 步安全闭环**切换：
 
-1. **先建隔离迁移分支**：`git checkout -b chore/migrate-agent-workflow`（不动业务源码、数据库脚本、部署流水线与生产分支）。
-2. **清理旧框架残留并保留业务规则**：先备份旧规则里的项目架构、接口、权限与发布约定，再删掉旧框架生成的 hooks / 二进制包装 / 冗余技能。
-3. **重新接入并核验**：运行 `agent-workflow init . --minimal`，把业务专属规则并回 [AGENTS.md](AGENTS.md)，写入简写 `.workflow/project.yaml`，最后用 `agent-workflow doctor --project .` 核验。
+1. **先建隔离迁移分支并接入新版**：`git checkout -b chore/migrate-agent-workflow` → `agent-workflow init . --minimal`（不动业务代码、`.claude/rules/`、部署流水线与既有 `AGENTS.md`/`docs/README.md`）。
+2. **只读预览与抢救业务定制资产（默认 `--dry-run` 零删除）**：运行 `agent-workflow migrate --cleanup-legacy --project . --dry-run`，逐项核对 `[受保护保留]` 与 `[需先抢救/确认去向]`（引擎会自动扫描 `git grep` 代码/测试硬编码引用与定制修改，禁止静默删除），将有价值的领域文档迁至 `docs/architecture/` 或 `docs/solutions/`。
+3. **人工确认后执行清理与体检**：运行 `agent-workflow migrate --cleanup-legacy --project . --apply`（确认旧基线已在 Git 留存时可追加 `--purge-evidence`），最后用 `agent-workflow doctor --project .` 核验双框架混装与 `docs/` 仓库卫生。
 
-完整「必留 / 安全清理 / 需合并」三列对照表和分步命令见 [老项目迁移指南](docs/migration-from-legacy.md)。
+完整边界对照表和 6 步迁出核对清单见 [老项目迁移指南](docs/migration-from-legacy.md)。
 
 ---
 
@@ -127,6 +127,7 @@ checks:
 
 | 目的 | 命令 |
 | --- | --- |
+| 项目健康体检 / 旧框架安全迁移 | `agent-workflow doctor --project .` / `agent-workflow migrate --cleanup-legacy --project . --dry-run` |
 | 查看最近运行列表与状态 | `agent-workflow runs --limit 10` / `agent-workflow status --run RUN_ID` |
 | 初始化 GitLab 看板与盘点分支 | `agent-workflow gitlab bootstrap` / `agent-workflow gitlab branches` |
 | 按优先级自动领单 / 免胶水交付 | `agent-workflow gitlab next [--run]` / `agent-workflow run delivery --plan-key KEY` |

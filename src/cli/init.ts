@@ -9,7 +9,7 @@ import { validateContract } from '../contracts/validator.js';
 
 const frameworkRoot = fileURLToPath(new URL('../../', import.meta.url));
 const runtimeRule = '/.agent-runtime/';
-const businessTemplates = { 'AGENTS.md': 'AGENTS.md', 'CLAUDE.md': 'CLAUDE.md',
+const businessTemplates = { 'AGENTS.md': 'AGENTS.md', 'CLAUDE.md': 'CLAUDE.md', 'docs/README.md': 'templates/docs-readme.md',
   '.workflow/agents.yaml': 'config/agents.example.yaml', '.workflow/project.yaml': 'config/project.example.yaml' };
 
 export interface InitOptions { mode: 'init' | 'sync'; dryRun?: boolean; minimal?: boolean; }

@@ -4,6 +4,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { runProcess } from '../adapters/process-tree.js';
 import { readData } from '../config/loader.js';
+import { git } from '../integrations/git.js';
 
 const safeSkillName = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const managedSkillPattern = /^project-[a-z0-9-]+$/;
@@ -70,8 +71,12 @@ async function listFilesRecursive(base: string, relPrefix: string): Promise<{ re
 }
 
 async function gitQuery(root: string, args: string[], input?: string): Promise<{ ok: boolean; stdout: string }> {
+  if (input === undefined) {
+    try { return { ok: true, stdout: await git(root, args) }; } catch { return { ok: false, stdout: '' }; }
+  }
   const res = await runProcess({
-    binary: 'git', args, cwd: root, timeoutMs: 5_000, stdin: input, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    binary: 'git', args: ['-c', 'core.quotePath=false', ...args], cwd: root, timeoutMs: 5_000, stdin: input,
+    stdoutLimitBytes: 1_048_576, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
   }).catch(() => ({ exitCode: null, stdout: '' }));
   return { ok: res.exitCode === 0, stdout: res.stdout };
 }
@@ -171,22 +176,19 @@ async function inspectDocsHygiene(root: string, isGitRepo: boolean): Promise<str
   const files = isGitRepo
     ? (await gitQuery(root, ['ls-files', '-z', '--', 'docs'])).stdout.split('\0').filter(Boolean)
     : (await listFilesRecursive(docsDir, 'docs')).filter(f => !f.isSymlink).map(f => f.rel);
-  const issues: string[] = [];
-  const pollutedDirs = new Set<string>();
-  const imagesByDir = new Map<string, number>();
+  const issues: string[] = [], logs: string[] = [];
+  const pollutedDirs = new Set<string>(), imagesByDir = new Map<string, number>();
   for (const rel of files) {
     if (docsPollutionDir.test(rel)) {
       const m = /^(.+?\/(?:playwright-report|test-results))\//i.exec(rel);
       if (m && !pollutedDirs.has(m[1]!)) { pollutedDirs.add(m[1]!); issues.push(`${m[1]}/（测试报告/临时产物目录）`); }
-    } else if (docsPollutionExt.test(rel)) {
-      if (issues.length < 12) issues.push(`${rel}（运行日志/过程产物）`);
-    } else if (docsImageExt.test(rel)) {
-      const dir = dirname(rel);
-      imagesByDir.set(dir, (imagesByDir.get(dir) ?? 0) + 1);
-    }
+    } else if (docsPollutionExt.test(rel)) logs.push(`${rel}（运行日志/过程产物）`);
+    else if (docsImageExt.test(rel)) imagesByDir.set(dirname(rel), (imagesByDir.get(dirname(rel)) ?? 0) + 1);
   }
-  for (const [dir, count] of [...imagesByDir.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-    if (count >= 15) issues.push(`${dir}/（堆叠 ${count} 张截图/图片）`);
+  issues.push(...logs.slice(0, 12));
+  if (logs.length > 12) issues.push(`docs/ 另有 ${logs.length - 12} 个追踪的运行日志/过程产物`);
+  for (const [dir, count] of [...imagesByDir.entries()].filter(([, n]) => n >= 15).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) {
+    issues.push(`${dir}/（堆叠 ${count} 张截图/图片）`);
   }
   return issues;
 }
@@ -380,10 +382,13 @@ export async function migrateLegacy(
   return { report, applied: { removedPaths, purgedEvidence, removedScripts, refreshedReadme } };
 }
 
+const capBullets = (items: string[], max = 10) => items.length <= max
+  ? items.map(i => `  - ${i}`) : [...items.slice(0, max).map(i => `  - ${i}`), `  - ... 另有 ${items.length - max} 项`];
+
 export function formatLegacyDoctorWarning(report: LegacyReport, projectArg?: string): string[] {
   const hygiene = report.docsHygieneIssues.length
     ? ['Docs hygiene advisory (docs/ contains tracked logs/reports/screenshot piles; keep transient evidence in .agent-runtime/ or GitLab Issue / CI Artifacts):',
-      ...report.docsHygieneIssues.map(i => `  - ${i}`)]
+      ...capBullets(report.docsHygieneIssues)]
     : [];
   if (!report.hasLegacy) {
     return [
@@ -432,7 +437,7 @@ export function formatMigrateReport(report: LegacyReport, applied?: MigrateApply
   ];
   if (report.docsHygieneIssues.length > 0) {
     lines.push('\n[仓库卫生提示（docs/）] 运行日志、QA/E2E 截图堆与过程证据建议留在 .agent-runtime/ 或 GitLab Issue / CI Artifacts，不提交进 Git docs/：',
-      ...report.docsHygieneIssues.map(i => `  - ${i}`));
+      ...capBullets(report.docsHygieneIssues));
   }
   if (report.settingsHasLegacyHooks) lines.push('\n[手工提示] .claude/settings.json（永久受保护未自动修改）仍含 loop-harness hooks，请手工移除 hooks 段。');
   if (!applied && (report.safeRemovals.length || report.legacyScripts.length || report.evidenceDirs.length || report.readmeNeedsRefresh)) {

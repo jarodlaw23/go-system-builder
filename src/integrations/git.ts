@@ -123,7 +123,7 @@ export async function auditRemoteBranches(repo: string, options?: {
   const staleDays = options?.staleDays ?? 30;
   if (!Number.isSafeInteger(staleDays) || staleDays < 0) throw new Error(`Invalid staleDays: ${staleDays}`);
   if (options?.fetch) await gitNetwork(repo, ['fetch', '--prune', '--', remote], { signal: options.signal });
-  const targetNames = options?.targets?.length ? [...options.targets] : ['feature/test6', 'feature/test5', 'feature/test3', 'prod3', 'main', 'master'];
+  const targetNames = options?.targets?.length ? [...options.targets] : ['feature/test7', 'feature/test6', 'feature/test5', 'feature/test3', 'prod3', 'main', 'master'];
   const targets: { name: string; sha: string }[] = [];
   for (const name of targetNames) {
     assertSafeBranchName(name);

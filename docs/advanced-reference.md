@@ -56,7 +56,7 @@ agent-workflow approve --merge --run RUN_ID [--project DIR]
 
 - 省略 `--request` 时默认读取 `.workflow/design.json` 与 `.workflow/delivery.json`（或 `.workflow/delivery-recipe.yaml`）。
 - 重复批准相同 `plan_key` 会幂等更新原任务并校验 `depends_on` 无环。
-- 本地模式可省略 `mergeRef`，交付与 `approve --merge` 核对同一运行引用 `refs/agent-workflow/runs/<runId>`；显式指定分支时须以 `refs/heads/` 开头。GitLab 模式必填 `mrIid`。
+- 本地模式可省略 `mergeRef`，交付与 `approve --merge` 核对同一运行引用 `refs/agent-workflow/runs/<runId>`；显式指定分支时须以 `refs/heads/` 开头。GitLab 模式省略 `mrIid` 时自动推送规范短分支（`feature/<iid>-<slug>` / `bugfix/<iid>-<slug>`）并创建或更新 `Refs #<iid>` MR，亦可显式传入已有 `mrIid`。
 
 ### 日志追踪、暂停、插话与接管
 
@@ -88,7 +88,7 @@ agent-workflow cancel --run RUN_ID
    agent-workflow dispatch --once --project /path/to/project [--recipe FILE]
    ```
 4. 引擎自带 `workflow-dispatcher:reply` 防自激标记、本地 `claimed` 领取账本和防重复触发；合并前执行 `approve --merge --run RUN_ID`：MR 未合并时返回 `ready_to_merge` 并保持下游锁定，GitLab 页面合并后再次执行同一命令才转 `Done`（若配置 `post_merge_stage` 则先切入该列，待验证后用 `gitlab close --plan-key KEY` 关单）并解锁下游依赖。若期间 MR 推了新 commit，旧 QA 结论自动判 `stale` 退回 `StaticGating`；可用 `agent-workflow gitlab branches` 只读盘点可清理短分支（`--delete-merged --confirm` 才真删）。
-5. **Orca 原生界面联动**：检测到在 Orca 会话中运行时（且非 `AGENT_WORKFLOW_ORCA=0`），自动展示外部工作区、为当前 Worktree 挂上 `--gitlab-issue` / `--gitlab-mr` 徽标与实时阶段备注、弹出流式 `logs -f` 面板，并在 `AwaitingMerge` 建只读审阅子 Worktree 打开变更文件；`approve --merge` 或 `cancel` 时自动清理。在 T3 Code 或无头环境中自动静默跳过。
+5. **Orca 原生界面联动**：检测到在 Orca 会话中运行时（且非 `AGENT_WORKFLOW_ORCA=0`），`onRunStart` 自动展示外部工作区、创建唯一规范任务分支子 Worktree（如 `feature/<iid>-<slug>` / `bugfix/<iid>-<slug>`）与内置 `Workflow · <planKey>` 实时终端，并在同一子 Worktree 拉起可见的 `Codex`（开发/返修）与 `Claude`（独立 QA）原生 Chat 会话（不可用时自动无缝降级至无头 CLI 沙盒）；默认清空 `--gitlab-mr`/`--gitlab-issue` 避免内网 GitLab 徽标转圈（如需开启设 `AGENT_WORKFLOW_ORCA_GITLAB_LINKS=1`），并在 `AwaitingMerge` 标未读与打开变更文件；`approve --merge` 或 `cancel` 时自动清理子 Worktree。在 T3 Code 或无头环境中自动静默跳过。
 
 ### SSH 与 GitLab CI 同源验证协议
 

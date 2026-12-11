@@ -65,7 +65,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
   }
   if (subcommand === 'branches') {
     const staleDays = values['stale-days'] !== undefined ? Number(values['stale-days']) : 30;
-    const defaultTargets = [gitlab?.target_branch, gitlab?.base_branch, 'feature/test6', 'feature/test5', 'feature/test3', 'prod3', 'main', 'master']
+    const defaultTargets = [gitlab?.target_branch, gitlab?.base_branch, 'feature/test7', 'feature/test6', 'feature/test5', 'feature/test3', 'prod3', 'main', 'master']
       .filter((item): item is string => Boolean(item));
     const targets = values.targets ? values.targets.split(',').map(s => s.trim()).filter(Boolean) : [...new Set(defaultTargets)];
     const extraProtected = values.protect ? values.protect.split(',').map(s => s.trim()).filter(Boolean) : undefined;
