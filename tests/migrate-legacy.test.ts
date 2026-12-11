@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -179,31 +179,44 @@ test('AC-3: custom skills, modified manifest skills, extra references/, and git-
   assert.match(dry.stdout, /Git 历史核查提示/);
   assert.match(dry.stdout, /remove deleted-custom skill/);
 
-  // Applying must ONLY remove unmodified stock bug-resolution & manifest, NEVER rescue candidates
+  // Applying must ONLY remove unmodified stock bug-resolution, deferring framework-installation.json while rescue items remain
   const applied = runCli(home, ['migrate', '--cleanup-legacy', '--project', repo, '--apply']);
   assert.equal(applied.status, 0, applied.stderr);
   assert.equal(await exists(join(repo, '.claude/skills/bug-resolution')), false);
+  assert.equal(await exists(join(repo, '.claude/framework-installation.json')), true);
   assert.equal(await exists(join(repo, '.claude/skills/gorm/SKILL.md')), true);
   assert.equal(await exists(join(repo, '.claude/skills/backend-engineering/references/hk-document-variables.md')), true);
   assert.equal(await exists(join(repo, '.claude/skills/invoice-prototype-style/SKILL.md')), true);
   assert.equal(await exists(join(repo, '.claude/docs/business-custom.md')), true);
 
-  // Also test heuristic rescue when NO framework-installation.json exists
+  // A SECOND --apply before rescue items are resolved MUST NOT flip customized gorm or .claude/docs into safe removals
+  const appliedAgain = runCli(home, ['migrate', '--cleanup-legacy', '--project', repo, '--apply']);
+  assert.equal(appliedAgain.status, 0, appliedAgain.stderr);
+  assert.equal(await exists(join(repo, '.claude/skills/gorm/SKILL.md')), true);
+  assert.equal(await exists(join(repo, '.claude/docs/business-custom.md')), true);
+  assert.equal(await exists(join(repo, '.claude/framework-installation.json')), true);
+
+  // Also test heuristic rescue when NO framework-installation.json exists (including symlink inside stock skill)
   const repoNoManifest = join(base, 'repo-no-manifest');
   await mkdir(repoNoManifest);
   await writeTree(repoNoManifest, {
+    'docs/external-domain.md': '# external doc\n',
     '.claude/skills/gin/SKILL.md': '# stock gin\n',
+    '.claude/skills/eslint/SKILL.md': '# stock eslint\n',
     '.claude/skills/user-flow-design/SKILL.md': '# stock flow\n',
     '.claude/skills/user-flow-design/references/hk-custom-flow.md': '# custom ref\n',
     '.claude/skills/custom-finance-domain/SKILL.md': '# custom finance\n',
   });
+  await symlink(join(repoNoManifest, 'docs/external-domain.md'), join(repoNoManifest, '.claude/skills/eslint/linked-doc.md'));
   const dry2 = runCli(home, ['migrate', '--cleanup-legacy', '--project', repoNoManifest, '--dry-run']);
   assert.equal(dry2.status, 0, dry2.stderr);
+  assert.match(dry2.stdout, /\.claude\/skills\/eslint — 包含额外定制\/参考文件：linked-doc\.md\(symlink\)/);
   assert.match(dry2.stdout, /\.claude\/skills\/user-flow-design — 包含额外定制\/参考文件/);
   assert.match(dry2.stdout, /\.claude\/skills\/custom-finance-domain — 非标准 loop-harness Skill/);
   const apply2 = runCli(home, ['migrate', '--cleanup-legacy', '--project', repoNoManifest, '--apply']);
   assert.equal(apply2.status, 0, apply2.stderr);
   assert.equal(await exists(join(repoNoManifest, '.claude/skills/gin')), false);
+  assert.equal(await exists(join(repoNoManifest, '.claude/skills/eslint/SKILL.md')), true);
   assert.equal(await exists(join(repoNoManifest, '.claude/skills/user-flow-design/references/hk-custom-flow.md')), true);
   assert.equal(await exists(join(repoNoManifest, '.claude/skills/custom-finance-domain/SKILL.md')), true);
 });
@@ -274,7 +287,7 @@ test('AC-4: --apply cleans legacy remnants, updates package.json & README, prese
         'env:doctor': 'node scripts/loop-env.mjs doctor',
         loop: '.claude/bin/loop-harness',
         'loop:doctor': '.claude/bin/loop-harness doctor --root .',
-        'loop:validate': '.claude/bin/loop-harness validate --all --root .',
+        'loop:validate': '.claude\\bin\\loop-harness validate --all --root .',
         'test:dev:entry': 'node --test scripts/entry.test.mjs',
       },
     }, null, 2) + '\n',

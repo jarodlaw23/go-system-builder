@@ -7,7 +7,7 @@ import { readData } from '../config/loader.js';
 
 const safeSkillName = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const managedSkillPattern = /^project-[a-z0-9-]+$/;
-const legacyScriptPattern = /(?:^|[\s"'`/])\.claude\/bin\/loop-harness\b/;
+const legacyScriptPattern = /(?:^|[\s"'`/\\])\.claude[/\\]bin[/\\]loop-harness\b/;
 const loopHarnessBinPattern = /^loop-harness(?:$|[-.])/;
 const stockLoopSkills = new Set([
   'acceptance-and-handoff', 'agent-dispatch', 'api-contracts', 'backend-engineering', 'bug-resolution',
@@ -56,15 +56,16 @@ async function statNoFollow(path: string) {
   try { return await lstat(path); } catch (error) { if (errCode(error) !== 'ENOENT') throw error; }
 }
 
-async function listFilesRecursive(base: string, relPrefix: string): Promise<string[]> {
-  const out: string[] = [];
+async function listFilesRecursive(base: string, relPrefix: string): Promise<{ rel: string; isSymlink: boolean }[]> {
+  const out: { rel: string; isSymlink: boolean }[] = [];
   for (const entry of await readdir(base, { withFileTypes: true }).catch(() => [])) {
     if (entry.name === '.DS_Store') continue;
     const full = join(base, entry.name), rel = `${relPrefix}/${entry.name}`;
-    if (entry.isDirectory()) out.push(...await listFilesRecursive(full, rel));
-    else if (entry.isFile()) out.push(rel);
+    if (entry.isSymbolicLink()) out.push({ rel, isSymlink: true });
+    else if (entry.isDirectory()) out.push(...await listFilesRecursive(full, rel));
+    else if (entry.isFile()) out.push({ rel, isSymlink: false });
   }
-  return out.sort();
+  return out.sort((a, b) => a.rel.localeCompare(b.rel));
 }
 
 async function gitQuery(root: string, args: string[], input?: string): Promise<{ ok: boolean; stdout: string }> {
@@ -132,7 +133,8 @@ const isStockSkillFileAllowed = (skill: string, sub: string) =>
 
 async function checkAgainstManifest(root: string, dirRel: string, manifest: Record<string, string>): Promise<string[]> {
   const reasons: string[] = [];
-  for (const rel of await listFilesRecursive(join(root, dirRel), dirRel)) {
+  for (const { rel, isSymlink } of await listFilesRecursive(join(root, dirRel), dirRel)) {
+    if (isSymlink) { reasons.push(`清单外符号链接 ${rel}`); continue; }
     const expected = manifest[rel];
     if (!expected) { reasons.push(`清单外新增文件 ${rel}`); continue; }
     const sha = createHash('sha256').update(await readFile(join(root, rel))).digest('hex');
@@ -234,8 +236,9 @@ export async function inspectLegacy(projectDir: string, options: { keepSkills?: 
           suggestion: '建议先人工核对并抢救业务知识至 docs/architecture/ 或 docs/solutions/，或迁入 .agents/skills/ 留用' });
       }
     } else if (stockLoopSkills.has(entry.name)) {
-      const extras = (await listFilesRecursive(join(root, rel), rel)).map(f => f.slice(rel.length + 1))
-        .filter(sub => !isStockSkillFileAllowed(entry.name, sub));
+      const extras = (await listFilesRecursive(join(root, rel), rel))
+        .filter(f => f.isSymlink || !isStockSkillFileAllowed(entry.name, f.rel.slice(rel.length + 1)))
+        .map(f => f.isSymlink ? `${f.rel.slice(rel.length + 1)}(symlink)` : f.rel.slice(rel.length + 1));
       if (extras.length > 0) {
         rescueCandidates.push({ path: rel, reason: `包含额外定制/参考文件：${extras.slice(0, 3).join(', ')}`,
           suggestion: '建议先导出额外参考文档至 docs/architecture/ 或 docs/solutions/ 后再清理' });
@@ -243,6 +246,17 @@ export async function inspectLegacy(projectDir: string, options: { keepSkills?: 
     } else {
       rescueCandidates.push({ path: rel, reason: '非标准 loop-harness Skill，疑似项目定制领域规范',
         suggestion: '建议先抢救有效规范至 docs/architecture/ 或 docs/solutions/，或迁入 .agents/skills/ 登记留用' });
+    }
+  }
+
+  if (rescueCandidates.length > 0) {
+    const manifestIdx = safeRemovals.findIndex(i => i.path === '.claude/framework-installation.json');
+    if (manifestIdx >= 0) {
+      safeRemovals.splice(manifestIdx, 1);
+      protectedItems.push({
+        path: '.claude/framework-installation.json',
+        reason: '尚存待抢救定制项，暂保留以维持 SHA-256 复检基线（定制项处理完后再清理）',
+      });
     }
   }
 
