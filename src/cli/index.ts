@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createAgentAdapter, probeRuntime } from '../adapters/index.js';
 import { environmentSecrets, redactText, runProcess } from '../adapters/process-tree.js';
-import { assertAgentHost, defaultGlobalConfig, exampleAgentsPath, loadConfig, readData } from '../config/loader.js';
+import { assertAgentHost, defaultGlobalConfig, exampleAgentsPath, loadConfig, readData, type AgentConfig } from '../config/loader.js';
 import { type ContractName, validateContract } from '../contracts/validator.js';
 import { buildPrompt } from '../engine/prompt-builder.js';
 import { FileStateStore, transcriptSink } from '../engine/store.js';
@@ -15,6 +15,7 @@ import { LocalExecutor } from '../executors/local.js';
 import { MockExecutionAdapter } from '../executors/mock.js';
 import { GitLabCIExecutor } from '../executors/gitlab-ci.js';
 import { SSHExecutor } from '../executors/ssh.js';
+import { GitLabClient, type GitLabConfig } from '../integrations/gitlab.js';
 import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js';
 import { initProject, setupGlobal, syncOrcaBotSoul } from './init.js';
 import { formatLegacyDoctorWarning, inspectLegacy, migrateCli } from './migrate.js';
@@ -23,7 +24,7 @@ import { gitlabCli } from './gitlab.js';
 import { lifecycle } from './lifecycle.js';
 import { ops } from './ops.js';
 
-const usage = `agent-workflow doctor [--project DIR] [--global FILE] [--override FILE]
+const usage = `agent-workflow doctor [--project DIR] [--global FILE] [--override FILE] [--check-remote]
 agent-workflow validate CONTRACT FILE
 agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix] [--orca-bot NAME]
 agent-workflow init DIR [--dry-run] [--minimal]
@@ -57,20 +58,52 @@ function selectExecutor(target: ExecutionTarget): ExecutionAdapter {
   }
 }
 
+async function probeGitLabTarget(label: string, cfg: GitLabConfig, endpoint: 'issues' | 'pipelines'): Promise<{ ok: boolean; line: string }> {
+  const isLoopback = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::|\/|$)/.test(cfg.api_base_url);
+  const hasToken = Boolean(process.env[cfg.token_env]);
+  if (!hasToken && !isLoopback) return { ok: false, line: `  - ${label}: FAIL (env ${cfg.token_env} is not set)` };
+  try {
+    await new GitLabClient(cfg).request<unknown[]>(`${endpoint}?per_page=1`, { signal: AbortSignal.timeout(10_000) });
+    return { ok: true, line: `  - ${label}: OK (${hasToken ? `env ${cfg.token_env} set` : 'loopback'}; ${endpoint} API reachable)` };
+  } catch (error) {
+    const raw = error instanceof Error ? error.message : String(error);
+    const msg = redactText(raw, [...environmentSecrets(), process.env[cfg.token_env] ?? '']);
+    return { ok: false, line: `  - ${label}: FAIL (${msg})` };
+  }
+}
+
+async function probeRemoteTargets(config: AgentConfig, cwd: string): Promise<{ ok: boolean; lines: string[] }> {
+  const tasks: Promise<{ ok: boolean; line: string }>[] = [];
+  if (config.gitlab) {
+    tasks.push(probeGitLabTarget(`gitlab (${config.gitlab.api_base_url} · project ${config.gitlab.project_id})`, config.gitlab, 'issues'));
+  }
+  for (const [name, target] of Object.entries(config.execution_targets)) {
+    if (target.kind === 'ssh') {
+      const label = `ssh[${name}] (${target.destination}${target.port ? `:${target.port}` : ''})`;
+      tasks.push(new SSHExecutor(target).probe(cwd, 10_000).then(res => ({ ok: res.ok, line: `  - ${label}: ${res.ok ? 'OK' : 'FAIL'} (${res.detail})` })));
+    } else if (target.kind === 'gitlab-ci') {
+      tasks.push(probeGitLabTarget(`gitlab-ci[${name}] (${target.api_base_url} · project ${target.project_id})`, target, 'pipelines'));
+    }
+  }
+  if (!tasks.length) return { ok: true, lines: ['Remote check: no GitLab or SSH targets configured.'] };
+  const results = await Promise.all(tasks);
+  return { ok: results.every(r => r.ok), lines: ['Remote check:', ...results.map(r => r.line)] };
+}
+
 async function doctor(argv: string[]): Promise<number> {
-  const { values } = parseArgs({ args: argv, options: configOptions });
+  const { values } = parseArgs({ args: argv, options: { ...configOptions, 'check-remote': { type: 'boolean' } } });
   const cwd = resolve(values.project ?? '.');
-  let runtimes: Record<string, RuntimeSpec>;
-  let keepSkills: string[] | undefined;
-  if (values.project || values.global || values.override) {
+  let runtimes: Record<string, RuntimeSpec>, keepSkills: string[] | undefined, loadedConfig: AgentConfig | undefined;
+  if (values.project || values.global || values.override || values['check-remote']) {
     try {
-      ({ config: { runtimes, keep_skills: keepSkills } } = await loadConfig({
-        projectRoot: cwd, globalPath: values.global, overridePath: values.override,
-      }));
+      ({ config: loadedConfig } = await loadConfig({ projectRoot: cwd, globalPath: values.global, overridePath: values.override }));
+      runtimes = loadedConfig.runtimes;
+      keepSkills = loadedConfig.keep_skills;
     } catch (error) {
       const hasGlobal = await lstat(defaultGlobalConfig().path).then(() => true, () => false);
       const hasAgents = await lstat(join(cwd, '.workflow/agents.yaml')).then(() => true, () => false);
-      if (values.global || values.override || hasGlobal || hasAgents || !(error instanceof Error) || !error.message.startsWith('Invalid agent-config:')) {
+      if (values['check-remote'] || values.global || values.override || hasGlobal || hasAgents ||
+          !(error instanceof Error) || !error.message.startsWith('Invalid agent-config:')) {
         throw error;
       }
       ({ runtimes } = await readData(exampleAgentsPath) as { runtimes: Record<string, RuntimeSpec> });
@@ -91,6 +124,11 @@ async function doctor(argv: string[]): Promise<number> {
   if (values.project) {
     const legacy = await inspectLegacy(cwd, { keepSkills });
     for (const line of formatLegacyDoctorWarning(legacy, values.project)) console.log(line);
+  }
+  if (values['check-remote'] && loadedConfig) {
+    const remote = await probeRemoteTargets(loadedConfig, cwd);
+    for (const line of remote.lines) console.log(line);
+    if (!remote.ok) return 1;
   }
   return 0;
 }

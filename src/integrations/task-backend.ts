@@ -5,31 +5,18 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { validateContract } from '../contracts/validator.js';
 import { designGate, type DesignApproval, type TestDiffJustification } from '../engine/gates.js';
-import { withLease } from '../engine/lease.js';
+import { errorCode, withLease } from '../engine/lease.js';
 import type { DesignDepth } from '../engine/router.js';
 import type { WorkflowTask } from '../types/index.js';
 
 export type { DesignApproval } from '../engine/gates.js';
 export interface TaskSpec extends WorkflowTask {
-  depth: DesignDepth;
-  title?: string;
-  description?: string;
-  risks: string[];
-  depends_on: string[];
-  write_paths: string[];
-  forbidden_paths?: string[];
-  priority?: 'p0' | 'p1' | 'p2' | 'p3';
-  task_mode?: 'dev_and_test' | 'test_only';
-  environment_note?: string;
-  spec_revision?: string;
+  depth: DesignDepth; title?: string; description?: string; risks: string[]; depends_on: string[];
+  write_paths: string[]; forbidden_paths?: string[]; priority?: 'p0' | 'p1' | 'p2' | 'p3';
+  task_mode?: 'dev_and_test' | 'test_only'; environment_note?: string; spec_revision?: string;
   test_diff_justification?: Omit<TestDiffJustification, 'approved'>;
 }
-export interface LocalTask {
-  id: string;
-  approval: DesignApproval;
-  task: TaskSpec;
-  stage: `stage:${string}`;
-}
+export interface LocalTask { id: string; approval: DesignApproval; task: TaskSpec; stage: `stage:${string}`; }
 export interface TaskBackend {
   syncPlanByKey(approval: DesignApproval, tasks: readonly TaskSpec[], options?: { environmentSummary?: string }): Promise<LocalTask[]>;
   get(planKey: string): Promise<LocalTask | undefined>;
@@ -38,28 +25,24 @@ export interface TaskBackend {
 }
 
 export function checkGraph(tasks: Map<string, LocalTask>): void {
-  const visiting = new Set<string>();
-  const visited = new Set<string>();
-  function visit(key: string) {
+  const visiting = new Set<string>(), visited = new Set<string>();
+  const visit = (key: string) => {
     if (visiting.has(key)) throw new Error(`Cyclic depends_on at ${key}`);
     if (visited.has(key)) return;
     const item = tasks.get(key);
     if (!item) throw new Error(`Unknown dependency: ${key}`);
     visiting.add(key);
     for (const dependency of item.task.depends_on) visit(dependency);
-    visiting.delete(key);
-    visited.add(key);
-  }
+    visiting.delete(key); visited.add(key);
+  };
   for (const key of tasks.keys()) visit(key);
 }
 
 export function ready(tasks: LocalTask[], planKey: string, allowed: (stage: string) => boolean = stage => stage === 'stage:ready-dev'): LocalTask {
   const item = tasks.find(entry => entry.task.plan_key === planKey);
   if (!item || !allowed(item.stage)) throw new Error(`Task is not ready: ${planKey}`);
-  for (const dependency of item.task.depends_on) {
-    if (!tasks.some(entry => entry.task.plan_key === dependency && entry.stage === 'stage:done')) {
-      throw new Error(`Task ${planKey} is waiting on ${dependency}`);
-    }
+  for (const dep of item.task.depends_on) {
+    if (!tasks.some(entry => entry.task.plan_key === dep && entry.stage === 'stage:done')) throw new Error(`Task ${planKey} is waiting on ${dep}`);
   }
   return item;
 }
@@ -99,12 +82,10 @@ export class LocalTaskBackend implements TaskBackend {
     for (const name of ['.agent-runtime', 'tasks']) {
       current = join(current, name);
       try {
-        if (create) await mkdir(current, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== 'EEXIST') throw error;
-        });
+        if (create) await mkdir(current, { mode: 0o700 }).catch(error => { if (errorCode(error) !== 'EEXIST') throw error; });
         if (!(await lstat(current)).isDirectory()) throw new Error('Unsafe local task directory');
       } catch (error) {
-        if (!create && (error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        if (!create && errorCode(error) === 'ENOENT') return undefined;
         throw error;
       }
     }
@@ -122,12 +103,8 @@ export class LocalTaskBackend implements TaskBackend {
       const info = await file.stat();
       if (!info.isFile() || info.nlink !== 1) throw new Error('Unsafe local task state');
       return JSON.parse(await file.readFile('utf8')) as LocalTask[];
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw error;
-    } finally {
-      await file?.close();
-    }
+    } catch (error) { if (errorCode(error) === 'ENOENT') return []; throw error; }
+    finally { await file?.close(); }
   }
 
   private async update<T>(change: (entries: LocalTask[]) => { entries: LocalTask[]; result: T }): Promise<T> {

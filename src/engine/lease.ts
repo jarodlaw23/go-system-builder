@@ -16,17 +16,16 @@ export interface Lease {
 
 type Owner = { pid: number; host: string; fencing_token: string };
 const ownerName = /^owner-([0-9a-f-]{36})\.json$/;
-const code = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
+export const errorCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | undefined)?.code;
+export const isSafeId = (id: string): boolean =>
+  /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.exec(id)?.[0] === id && !/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(id);
+const code = errorCode;
 
 export function assertDispatcherHost(configuredHost: string): void {
-  if (!configuredHost || configuredHost !== hostname()) {
-    throw new Error('Automatic dispatch requires the configured dispatcher_host');
-  }
+  if (!configuredHost || configuredHost !== hostname()) throw new Error('Automatic dispatch requires the configured dispatcher_host');
 }
-
 async function ensureDirectory(path: string): Promise<void> {
-  try { await mkdir(path, { mode: 0o700 }); }
-  catch (error) { if (code(error) !== 'EEXIST') throw error; }
+  try { await mkdir(path, { mode: 0o700 }); } catch (error) { if (code(error) !== 'EEXIST') throw error; }
   if (!(await lstat(path)).isDirectory()) throw new Error('Unsafe lease directory');
 }
 
@@ -56,30 +55,13 @@ async function currentOwner(path: string): Promise<{ owner: Owner; file: string 
 
 function ownerIsDead(owner: Owner): boolean {
   if (owner.host !== hostname()) return false;
-  try { process.kill(owner.pid, 0); return false; }
-  catch (error) { return code(error) === 'ESRCH'; }
+  try { process.kill(owner.pid, 0); return false; } catch (error) { return code(error) === 'ESRCH'; }
 }
-
-async function removeEmpty(path: string): Promise<void> {
-  try { await rmdir(path); }
-  catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(code(error) ?? '')) throw error; }
-}
-
-async function removeOwner(file: string): Promise<void> {
-  try { await unlink(file); }
-  catch (error) { if (code(error) !== 'ENOENT') throw error; }
-}
-
-function assertId(id: string): void {
-  if (/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.exec(id)?.[0] !== id ||
-      /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(id)) throw new Error('Invalid lease ID');
-}
-
+const removeEmpty = (path: string) => rmdir(path).catch(error => { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(code(error) ?? '')) throw error; });
+const removeOwner = (file: string) => unlink(file).catch(error => { if (code(error) !== 'ENOENT') throw error; });
+const assertId = (id: string) => { if (!isSafeId(id)) throw new Error('Invalid lease ID'); };
 const markerPath = (kind: 'cancel' | 'pause', root: string, id: string, token: string) => join(root, `.${kind}-${id}-${token}`);
-export class ManualPause extends Error {
-  constructor() { super('Run pause requested'); }
-}
-
+export class ManualPause extends Error { constructor() { super('Run pause requested'); } }
 export const requestLeaseCancellation = (repo: string, id: string) => requestControl('cancel', repo, id);
 export const requestLeasePause = (repo: string, id: string) => requestControl('pause', repo, id);
 
@@ -112,74 +94,49 @@ async function requestControl(kind: 'cancel' | 'pause', repo: string, id: string
 export async function acquireLease(repo: string, id: string, options: LeaseOptions = {}): Promise<Lease> {
   if (options.dispatcherHost !== undefined) assertDispatcherHost(options.dispatcherHost);
   assertId(id);
-  const runtime = join(await realpath(repo), '.agent-runtime');
+  const runtime = join(await realpath(repo), '.agent-runtime'), root = join(runtime, 'leases'), path = join(root, id);
   await ensureDirectory(runtime);
-  const root = join(runtime, 'leases');
   await ensureDirectory(root);
-  const path = join(root, id);
-  const token = randomUUID();
-  const filename = `owner-${token}.json`;
-  const scratch = await mkdtemp(join(root, '.new-'));
+  const token = randomUUID(), filename = `owner-${token}.json`, scratch = await mkdtemp(join(root, '.new-'));
   const ownRecord = { pid: process.pid, host: hostname(), fencing_token: token };
   let acquired = false;
   try {
     const handle = await open(join(scratch, filename), 'wx', 0o600);
-    try { await handle.writeFile(JSON.stringify(ownRecord)); await handle.sync(); }
-    finally { await handle.close(); }
+    try { await handle.writeFile(JSON.stringify(ownRecord)); await handle.sync(); } finally { await handle.close(); }
     for (let attempt = 0; attempt < 4; attempt++) {
-      try {
-        await rename(scratch, path);
-        acquired = true;
-        break;
-      } catch (error) {
-        if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(code(error) ?? '')) throw error;
-      }
+      try { await rename(scratch, path); acquired = true; break; }
+      catch (error) { if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(code(error) ?? '')) throw error; }
       const record = await currentOwner(path);
       if (record) {
         if (!ownerIsDead(record.owner)) throw new Error(`Lease ${id} is already held`);
-        // Only delete the exact dead generation. An old reaper cannot unlink a newer token.
         await removeOwner(record.file);
         for (const kind of ['cancel', 'pause'] as const) await removeOwner(markerPath(kind, root, id, record.owner.fencing_token));
       }
       await removeEmpty(path);
     }
     if (!acquired) throw new Error(`Lease ${id} could not be acquired`);
-  } finally {
-    if (!acquired) await rm(scratch, { recursive: true, force: true });
-  }
+  } finally { if (!acquired) await rm(scratch, { recursive: true, force: true }); }
 
-  let released = false;
-  let queue: Promise<unknown> = Promise.resolve();
-  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
-    const run = queue.then(fn);
-    queue = run.catch(() => {});
-    return run;
-  };
+  let released = false, queue: Promise<unknown> = Promise.resolve();
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => { const run = queue.then(fn); queue = run.catch(() => {}); return run; };
   const assertCurrent = async () => {
     const record = !released && await currentOwner(path);
     if (!record || record.owner.fencing_token !== token || record.owner.pid !== process.pid ||
         record.owner.host !== ownRecord.host) throw new Error('Stale fencing_token: lease owner changed');
   };
-  const requested = async (kind: 'cancel' | 'pause') => {
-    try { return (await lstat(markerPath(kind, root, id, token))).isFile(); }
-    catch (error) { if (code(error) === 'ENOENT') return false; throw error; }
-  };
+  const requested = (kind: 'cancel' | 'pause') => lstat(markerPath(kind, root, id, token))
+    .then(s => s.isFile(), error => { if (code(error) === 'ENOENT') return false; throw error; });
   return {
-    fencing_token: token,
-    assertCurrent,
-    cancelRequested: () => requested('cancel'),
-    pauseRequested: () => requested('pause'),
-    fenced<T>(write: () => Promise<T>): Promise<T> { return serial(async () => { await assertCurrent(); return write(); }); },
-    release(): Promise<void> {
-      return serial(async () => {
-        if (released) return;
-        await assertCurrent();
-        await removeOwner(join(path, filename));
-        released = true;
-        await removeEmpty(path);
-        for (const kind of ['cancel', 'pause'] as const) await removeOwner(markerPath(kind, root, id, token));
-      });
-    },
+    fencing_token: token, assertCurrent, cancelRequested: () => requested('cancel'), pauseRequested: () => requested('pause'),
+    fenced: <T>(write: () => Promise<T>) => serial(async () => { await assertCurrent(); return write(); }),
+    release: () => serial(async () => {
+      if (released) return;
+      await assertCurrent();
+      await removeOwner(join(path, filename));
+      released = true;
+      await removeEmpty(path);
+      for (const kind of ['cancel', 'pause'] as const) await removeOwner(markerPath(kind, root, id, token));
+    }),
   };
 }
 

@@ -1,15 +1,8 @@
 import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { acquireLease } from '../engine/lease.js';
+import { acquireLease, errorCode as code, isSafeId as validTaskId } from '../engine/lease.js';
 import { basename, dirname, join } from 'node:path';
 import { git, headSha, isSha } from './git.js';
-
-const validTaskId = (id: string) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.exec(id)?.[0] === id &&
-  !/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(id);
-
-function code(error: unknown): string | undefined {
-  return (error as NodeJS.ErrnoException | undefined)?.code;
-}
 
 const queues = new Map<string, Promise<unknown>>();
 
@@ -36,10 +29,7 @@ async function withRegistry<T>(root: string, operation: () => Promise<T>): Promi
 }
 
 async function directory(path: string, create: boolean): Promise<void> {
-  if (create) {
-    try { await mkdir(path, { mode: 0o700 }); }
-    catch (error) { if (code(error) !== 'EEXIST') throw error; }
-  }
+  if (create) await mkdir(path, { mode: 0o700 }).catch(error => { if (code(error) !== 'EEXIST') throw error; });
   if (!(await lstat(path)).isDirectory()) throw new Error('Unsafe worktree directory');
 }
 

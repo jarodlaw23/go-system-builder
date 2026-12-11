@@ -12,28 +12,13 @@ const matches = (pattern: RegExp, value: unknown): value is string =>
 const key = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 const store = async (repo: string) => new FileStateStore(await realpath(repo));
 
-export interface TestRequest {
-  project: string;
-  issue: string;
-  request_id: string;
-  candidate_sha: string;
-  spec_revision: string;
-  profile: string;
-}
+export interface TestRequest { project: string; issue: string; request_id: string; candidate_sha: string; spec_revision: string; profile: string; }
 export interface TestNote { note_id: string; actor: string; body: string; request: TestRequest }
 export interface DispatchOptions {
-  repo: string;
-  project: string;
-  dispatcherHost: string;
-  allowedActors: readonly string[];
-  allowedProfiles: readonly string[];
-  hasRun?: (requestId: string) => Promise<boolean>;
+  repo: string; project: string; dispatcherHost: string; allowedActors: readonly string[];
+  allowedProfiles: readonly string[]; hasRun?: (requestId: string) => Promise<boolean>;
 }
-export type DispatchOutcome = {
-  state: 'consumed' | 'duplicate' | 'rejected' | 'ignored';
-  requestId?: string;
-  noteId?: string;
-};
+export type DispatchOutcome = { state: 'consumed' | 'duplicate' | 'rejected' | 'ignored'; requestId?: string; noteId?: string; };
 type Fence = Pick<Lease, 'assertCurrent' | 'fenced'>;
 export type Consume = (request: Readonly<TestRequest>, context: Fence & {
   cwd: string; fencingToken: string; signal: AbortSignal; recovering: boolean;
@@ -41,30 +26,18 @@ export type Consume = (request: Readonly<TestRequest>, context: Fence & {
 
 export function parseTestCommand(body: string): { profile?: string } | undefined {
   if (typeof body !== 'string' || /<!--\s*workflow-dispatcher:reply\b/i.test(body)) return;
-  let fence: { char: string; length: number } | undefined;
-  let command: { profile?: string } | undefined;
-  let comment = false;
-  let codeTag: string | undefined;
+  let fence: { char: string; length: number } | undefined, command: { profile?: string } | undefined, comment = false, codeTag: string | undefined;
   for (const raw of body.split(/\r?\n/u)) {
     if (fence) {
       const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u.exec(raw)?.[1];
       if (close?.[0] === fence.char && close.length >= fence.length) fence = undefined;
       continue;
     }
-    if (comment || raw.includes('<!--')) {
-      comment = raw.lastIndexOf('<!--') > raw.lastIndexOf('-->') || (comment && !raw.includes('-->'));
-      continue;
-    }
+    if (comment || raw.includes('<!--')) { comment = raw.lastIndexOf('<!--') > raw.lastIndexOf('-->') || (comment && !raw.includes('-->')); continue; }
     const tag = codeTag ?? /^ {0,3}<(pre|code)\b/i.exec(raw)?.[1]?.toLowerCase();
-    if (tag) {
-      codeTag = raw.toLowerCase().includes('</' + tag + '>') ? undefined : tag;
-      continue;
-    }
+    if (tag) { codeTag = raw.toLowerCase().includes('</' + tag + '>') ? undefined : tag; continue; }
     const open = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(raw);
-    if (open?.[1] && (open[1][0] !== '`' || !open[2]?.includes('`'))) {
-      fence = { char: open[1][0]!, length: open[1].length };
-      continue;
-    }
+    if (open?.[1] && (open[1][0] !== '`' || !open[2]?.includes('`'))) { fence = { char: open[1][0]!, length: open[1].length }; continue; }
     const match = /^ {0,3}\/agent[ \t]+test(?:[ \t]+profile=([A-Za-z0-9][A-Za-z0-9_.-]{0,127}))?[ \t]*$/u.exec(raw);
     if (match?.[0] !== raw) continue;
     if (command) return;
@@ -179,20 +152,13 @@ export async function dispatchOnce(
   }, { dispatcherHost: options.dispatcherHost });
 }
 
-export interface RemoteIntentRequest {
-  candidateSha: string;
-  commandId: string;
-  clientRequestId?: string;
-  stage: 'SelfChecking' | 'Testing';
-  resumePaused?: boolean;
-}
+export interface RemoteIntentRequest { candidateSha: string; commandId: string; clientRequestId?: string; stage: 'SelfChecking' | 'Testing'; resumePaused?: boolean; }
 export interface RemoteIdentity { candidateSha: string; commandId: string; clientRequestId: string }
 type IdentityEcho = Pick<RemoteIdentity, 'candidateSha' | 'clientRequestId'>;
 export type RemoteIntentObservation = IdentityEcho & (
   | { state: 'running'; jobId?: string }
   | { state: 'completed'; jobId?: string; exitCode: number; evidenceRef?: string; buildId?: string }
-  | { state: 'unknown'; reason?: string }
-  | { state: 'not_found' }
+  | { state: 'unknown'; reason?: string } | { state: 'not_found' }
 );
 export interface RemoteIntentTransport {
   launch(identity: RemoteIdentity): Promise<RemoteIntentObservation>;
@@ -200,15 +166,9 @@ export interface RemoteIntentTransport {
   cancel?(identity: RemoteIdentity, jobId?: string): Promise<boolean>;
 }
 export interface RemoteIntent extends RemoteIdentity {
-  stage: RemoteIntentRequest['stage'];
-  status: 'dispatching' | 'running' | 'completed' | 'paused';
-  remoteJobId: string | null;
-  attempts: number;
-  exitCode?: number;
-  buildId?: string;
-  evidenceRef?: string;
-  paused_from_stage?: RemoteIntentRequest['stage'];
-  reason?: string;
+  stage: RemoteIntentRequest['stage']; status: 'dispatching' | 'running' | 'completed' | 'paused';
+  remoteJobId: string | null; attempts: number; exitCode?: number; buildId?: string; evidenceRef?: string;
+  paused_from_stage?: RemoteIntentRequest['stage']; reason?: string;
 }
 
 function intentId(runId: string, request: RemoteIntentRequest): string {

@@ -33,62 +33,35 @@ export function validateContract(name: ContractName, value: unknown): void {
   if (name === 'agent-config') validateProfileReferences(value as AgentConfigReferences);
 }
 
-const profileMaps = {
-  runtime: 'runtimes',
-  agent_host: 'agent_hosts',
-  tool_profile: 'tool_profiles',
-  execution_target: 'execution_targets',
-  environment_target: 'environment_targets',
-} as const;
-
+const profileMaps = { runtime: 'runtimes', agent_host: 'agent_hosts', tool_profile: 'tool_profiles',
+  execution_target: 'execution_targets', environment_target: 'environment_targets' } as const;
 type AgentConfigReferences = Record<typeof profileMaps[keyof typeof profileMaps], Record<string, unknown>> & {
-  default_profile: string;
-  profiles: Record<string, Record<keyof typeof profileMaps, string>>;
+  default_profile: string; profiles: Record<string, Record<keyof typeof profileMaps, string>>;
 };
 
 function validateProfileReferences(config: AgentConfigReferences): void {
-  if (!Object.hasOwn(config.profiles, config.default_profile)) {
-    throw new Error('Invalid agent-config: default_profile must name a configured profile');
-  }
+  if (!Object.hasOwn(config.profiles, config.default_profile)) throw new Error('Invalid agent-config: default_profile must name a configured profile');
   const dimensions = Object.keys(profileMaps) as (keyof typeof profileMaps)[];
   for (const [id, profile] of Object.entries(config.profiles)) {
-    for (const dimension of dimensions) {
-      if (!Object.hasOwn(config[profileMaps[dimension]], profile[dimension])) {
-        throw new Error(`Invalid agent-config: profile "${id}" has an unknown ${dimension}`);
-      }
+    for (const dim of dimensions) {
+      if (!Object.hasOwn(config[profileMaps[dim]], profile[dim])) throw new Error(`Invalid agent-config: profile "${id}" has an unknown ${dim}`);
     }
   }
 }
 
 export function validateGitLabTarget(value: unknown): void {
-  const validate = ajv.getSchema(contractId('agent-config') + '#/definitions/gitlabCiTarget');
-  if (!validate?.(value)) throw new Error('Invalid GitLab CI target configuration');
+  if (!ajv.getSchema(contractId('agent-config') + '#/definitions/gitlabCiTarget')?.(value)) throw new Error('Invalid GitLab CI target configuration');
 }
-
 export function validateGitLabConfig(value: unknown): asserts value is GitLabConfig {
-  const validate = ajv.getSchema(contractId('agent-config') + '#/definitions/gitlab');
-  if (!validate?.(value)) throw new Error('Invalid GitLab task backend configuration');
+  if (!ajv.getSchema(contractId('agent-config') + '#/definitions/gitlab')?.(value)) throw new Error('Invalid GitLab task backend configuration');
 }
 
 interface AcceptanceResult {
-  status: 'passed' | 'failed' | 'blocked' | 'inconclusive';
-  tested_commit: string;
-  build_id?: string;
-  acceptance: {
-    acceptance_id: string;
-    executed: boolean;
-    status: 'passed' | 'failed' | 'skipped' | 'not_run';
-    producer: 'dev_self_check' | 'ci_fixed' | 'qa_supplement';
-    evidence_ref: string | null;
-  }[];
+  status: 'passed' | 'failed' | 'blocked' | 'inconclusive'; tested_commit: string; build_id?: string;
+  acceptance: { acceptance_id: string; executed: boolean; status: 'passed' | 'failed' | 'skipped' | 'not_run';
+    producer: 'dev_self_check' | 'ci_fixed' | 'qa_supplement'; evidence_ref: string | null; }[];
 }
-
-interface AcceptanceOptions {
-  candidateSha: string;
-  requiredAcceptanceIds: readonly string[];
-  evidenceRoot: string;
-  expectedBuildId?: string;
-}
+interface AcceptanceOptions { candidateSha: string; requiredAcceptanceIds: readonly string[]; evidenceRoot: string; expectedBuildId?: string; }
 
 function isWithin(root: string, path: string): boolean {
   const remainder = relative(root, path);

@@ -81,7 +81,7 @@ agent-workflow cancel --run RUN_ID
 
 ### 内网与 HTTPS GitLab 配置
 
-1. 在 `gitlab` 配置 `api_base_url`、`project_id`（数字或 `group/project`）与 `token_env`（环境变量名）；仅当指向公司内网 RFC1918 私网 IP（`10.*`、`172.16-31.*`、`192.168.*`）的明文 HTTP 时需显式设置 `allow_insecure_http: true`，公网明文 `http://` 仍被禁止。支持可选 `remote`、`base_branch`、`target_branch`、`auto_mr`、`remove_source_branch`、`post_merge_stage`、`close_issue_on_done`、`require_different_host`、`host_label`。
+1. 在 `gitlab` 配置 `api_base_url`、`project_id`（数字或 `group/project`）与 `token_env`（环境变量名）；仅当指向公司内网 RFC1918 私网 IP（`10.*`、`172.16-31.*`、`192.168.*`）的明文 HTTP 时需显式设置 `allow_insecure_http: true`，公网明文 `http://` 仍被禁止。支持可选 `remote`、`base_branch`、`target_branch`、`auto_mr`、`remove_source_branch`、`post_merge_stage`、`close_issue_on_done`、`require_different_host`、`host_label`。配好后可运行 `agent-workflow doctor --project /path/to/project --check-remote` 做只读全链路自检（核验 `token_env` 导出、GitLab Issues/Pipelines API 连通性与 SSH 目标免密及远端脚本可执行状态，默认不带 `--check-remote` 仍保持纯离线）。
 2. 首次接入运行 `agent-workflow gitlab bootstrap --project /path/to/project` 幂等补齐 `stage:*` / `prio:*` / `type:*` / `claimed:*` 彩色标签与看板列；`run delivery` 省略 `mrIid` 时自动推送规范短分支（`feature/<iid>-<slug>` / `bugfix/<iid>-<slug>`）并创建/更新 `Refs #<iid>` MR。
 3. 设置 `dispatcher_host`、`allowed_trigger_users`；授权用户在 GitLab Issue 单独一行评论 `/agent test` 或 `/agent test profile=qa` 后运行：
    ```bash

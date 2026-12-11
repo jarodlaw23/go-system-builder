@@ -2,43 +2,20 @@ import { posix } from 'node:path';
 import { validateAcceptance, validateContract } from '../contracts/validator.js';
 import { git, gitDiffEntries, isSha, readBlob, resolveCommit, type GitDiffEntry } from '../integrations/git.js';
 
-export interface GateResult {
-  exitCode: 0 | 1 | 2;
-  reasons: string[];
-}
-
-export interface DesignApproval {
-  specRevision: string;
-  designRef: string;
-}
-
-export interface TestDiffJustification {
-  spec_revision: string;
-  design_ref: string;
-  reason: string;
-  approved?: DesignApproval;
-}
-
+export interface GateResult { exitCode: 0 | 1 | 2; reasons: string[]; }
+export interface DesignApproval { specRevision: string; designRef: string; }
+export interface TestDiffJustification { spec_revision: string; design_ref: string; reason: string; approved?: DesignApproval; }
 export interface WriteScope {
   kind: 'development' | 'product_defect' | 'test_defect' | 'manual';
-  write_paths: readonly string[];
-  forbidden_paths?: readonly string[];
-  allowed_files?: readonly string[];
+  write_paths: readonly string[]; forbidden_paths?: readonly string[]; allowed_files?: readonly string[];
 }
 
 const shaPattern = /^[0-9a-f]{40}$/;
 const badTestName = /(issue|bug|fix|bugfix|pr|ticket)-?\d+|\d{8}/i;
-
-function requireSha(value: string, label: string): void {
-  if (typeof value !== 'string' || value.length !== 40 || !shaPattern.test(value)) {
-    throw new Error(`Invalid ${label} SHA`);
-  }
-}
+const requireSha = (value: string, label: string) => { if (typeof value !== 'string' || value.length !== 40 || !shaPattern.test(value)) throw new Error(`Invalid ${label} SHA`); };
 
 function relativePath(path: string, allowTrailingSlash = false): string {
-  if (typeof path !== 'string' || /[\\:\u0000-\u001f\u007f]/u.test(path)) {
-    throw new Error('Expected a safe repository-relative path');
-  }
+  if (typeof path !== 'string' || /[\\:\u0000-\u001f\u007f]/u.test(path)) throw new Error('Expected a safe repository-relative path');
   const trimmed = allowTrailingSlash ? path.replace(/\/$/, '') : path;
   if (trimmed.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {
     throw new Error('Expected a safe repository-relative path');
@@ -47,8 +24,7 @@ function relativePath(path: string, allowTrailingSlash = false): string {
 }
 
 function designPath(ref: string): { path: string; anchor?: string } {
-  const [pathname, anchor, extra] = ref.split('#');
-  const path = relativePath(pathname ?? '');
+  const [pathname, anchor, extra] = ref.split('#'), path = relativePath(pathname ?? '');
   if (!path.toLowerCase().endsWith('.md') || extra !== undefined || anchor === '') {
     throw new Error('Design reference must identify a Markdown document and optional heading');
   }
@@ -182,25 +158,17 @@ function inlineGuard(tokens: string[], start: number): string {
 }
 
 function protectedCalls(source: string): { assertions: string[]; suppressions: string[] } {
-  const tokens = lex(source);
-  const assertions: string[] = [];
-  const suppressions: string[] = [];
-  const scopes: string[] = [];
-  const callScopes: string[] = [];
-  const testOptions: boolean[] = [];
+  const tokens = lex(source), assertions: string[] = [], suppressions: string[] = [];
+  const scopes: string[] = [], callScopes: string[] = [], testOptions: boolean[] = [];
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index]!;
     if (token === '{') {
       scopes.push(contextBeforeBrace(tokens, index));
       testOptions.push(tokens[index - 1] === ',' && tokens[index - 3] === '(' &&
         /^["'`]/.test(tokens[index - 2] ?? '') && Boolean(callScopes.at(-1)));
-    } else if (token === '}') {
-      scopes.pop();
-      testOptions.pop();
-    }
+    } else if (token === '}') { scopes.pop(); testOptions.pop(); }
     if (token === '(') {
-      const name = tokens[index - 1] ?? '';
-      const title = tokens[index + 1] ?? '';
+      const name = tokens[index - 1] ?? '', title = tokens[index + 1] ?? '';
       callScopes.push(/^(?:test|it|describe|suite|Run)$/.test(name) && /^["'`]/.test(title) ? `${name} ${title}` : '');
     } else if (token === ')') callScopes.pop();
     const option = /^(?:skip|only|todo|'(?:skip|only|todo)'|"(?:skip|only|todo)")$/.test(token);
@@ -260,34 +228,22 @@ export async function checkTestTamperingGate(
 
 async function testChanges(repo: string, baseSha: string, headSha: string, entries: readonly GitDiffEntry[],
   rationale?: TestDiffJustification): Promise<GateResult> {
-  const redlines: string[] = [];
-  const naming: string[] = [];
+  const redlines: string[] = [], naming: string[] = [];
   let justified: boolean | undefined;
   for (const { path, status } of entries) {
     if (!isTest(path)) continue;
-    if (status === 'D' || status === 'T') {
-      redlines.push(`Removed or replaced existing test file: ${path}`);
-      continue;
-    }
+    if (status === 'D' || status === 'T') { redlines.push(`Removed or replaced existing test file: ${path}`); continue; }
     if (badTestName.test(posix.basename(path))) naming.push(`Invalid test filename: ${path}`);
-    if (status !== 'A' && status !== 'M') {
-      redlines.push(`Cannot inspect committed test change: ${path}`);
-      continue;
-    }
+    if (status !== 'A' && status !== 'M') { redlines.push(`Cannot inspect committed test change: ${path}`); continue; }
     try {
-      const [before, after] = await Promise.all([
-        status === 'A' ? '' : readBlob(repo, baseSha, path), readBlob(repo, headSha, path),
-      ]);
-      const previous = protectedCalls(before);
-      const current = protectedCalls(after);
+      const [before, after] = await Promise.all([status === 'A' ? '' : readBlob(repo, baseSha, path), readBlob(repo, headSha, path)]);
+      const previous = protectedCalls(before), current = protectedCalls(after);
       if (hasNew(current.suppressions, previous.suppressions)) redlines.push(`Added skip/only: ${path}`);
       if (hasNew(previous.assertions, current.assertions)) {
         justified ??= await isApprovedJustification(repo, headSha, rationale);
         if (!justified) redlines.push(`Removed or changed an existing assertion: ${path}`);
       }
-    } catch {
-      redlines.push(`Cannot inspect committed test file: ${path}`);
-    }
+    } catch { redlines.push(`Cannot inspect committed test file: ${path}`); }
   }
   return redlines.length ? { exitCode: 2, reasons: [...redlines, ...naming] }
     : naming.length ? { exitCode: 1, reasons: naming } : { exitCode: 0, reasons: [] };

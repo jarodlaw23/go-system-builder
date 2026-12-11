@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { defaultGlobalConfig, ensureBuiltinRuntime, localEnvironment, type AgentConfig } from '../config/loader.js';
 import { validateContract } from '../contracts/validator.js';
+import { errorCode } from '../engine/lease.js';
 
 const frameworkRoot = fileURLToPath(new URL('../../', import.meta.url));
 const runtimeRule = '/.agent-runtime/';
@@ -16,10 +17,8 @@ export interface InitOptions { mode: 'init' | 'sync'; dryRun?: boolean; minimal?
 export interface InitAction { path: string; action: 'create' | 'update' | 'append' | 'unchanged' | 'preserve'; }
 interface Operation extends InitAction { content?: Buffer; }
 
-const errorCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | undefined)?.code;
-async function inspect(path: string): Promise<Stats | undefined> {
-  try { return await lstat(path); } catch (error) { if (errorCode(error) !== 'ENOENT') throw error; }
-}
+const inspect = (path: string): Promise<Stats | undefined> =>
+  lstat(path).catch(error => { if (errorCode(error) !== 'ENOENT') throw error; return undefined; });
 
 // Canonicalize the requested root so platform aliases such as /tmp still work.
 // Inside the root, every managed component is checked without following links.
@@ -42,7 +41,7 @@ async function targetParent(root: string, relative: string, create: boolean, mod
     path = join(path, component);
     let info = await inspect(path);
     if (!info && create) {
-      try { await mkdir(path, { mode }); } catch (error) { if (errorCode(error) !== 'EEXIST') throw error; }
+      await mkdir(path, { mode }).catch(error => { if (errorCode(error) !== 'EEXIST') throw error; });
       info = await inspect(path);
     }
     if (info && !info.isDirectory()) throw new Error(`Unsafe managed directory: ${path}`);

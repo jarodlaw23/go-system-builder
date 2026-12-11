@@ -127,7 +127,7 @@ checks:
 
 | 目的 | 命令 |
 | --- | --- |
-| 项目健康体检 / 旧框架安全迁移 | `agent-workflow doctor --project .` / `agent-workflow migrate --cleanup-legacy --project . --dry-run` |
+| 项目健康体检 / 远端连通自检 / 旧框架迁移 | `agent-workflow doctor --project . [--check-remote]` / `agent-workflow migrate --cleanup-legacy --project . --dry-run` |
 | 查看最近运行列表与状态 | `agent-workflow runs --limit 10` / `agent-workflow status --run RUN_ID` |
 | 初始化 GitLab 看板与盘点分支 | `agent-workflow gitlab bootstrap` / `agent-workflow gitlab branches` |
 | 按优先级自动领单 / 免胶水交付 | `agent-workflow gitlab next [--run]` / `agent-workflow run delivery --plan-key KEY` |

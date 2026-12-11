@@ -4,21 +4,14 @@ import { lstat, mkdir, mkdtemp, open, readdir, rename, rm } from 'node:fs/promis
 import { join, resolve } from 'node:path';
 import type { TranscriptEntry } from '../adapters/interface.js';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
-import { withLease } from './lease.js';
+import { errorCode, isSafeId, withLease } from './lease.js';
 
-const noFollow = constants.O_NOFOLLOW || 0;
-const fileMode = 0o600;
-const transcriptLimit = 2 * 1024 * 1024;
+const noFollow = constants.O_NOFOLLOW || 0, fileMode = 0o600, transcriptLimit = 2 * 1024 * 1024;
 const truncation = { type: 'truncated', text: 'Transcript size limit reached' } as const;
 const capMarker = Buffer.from(JSON.stringify(truncation) + '\n');
 const transcriptWrites = new Map<string, Promise<void>>();
 export type StoredTranscript = TranscriptEntry & { time?: string };
 export interface Intervention { id: string; created_at: string; stage_hint: string; message: string; fencing_token: string }
-
-
-function errorCode(error: unknown): string | undefined {
-  return (error as NodeJS.ErrnoException | undefined)?.code;
-}
 
 function jsonLine(value: unknown): string {
   const json = JSON.stringify(value);
@@ -29,109 +22,63 @@ function jsonLine(value: unknown): string {
 async function readText(path: string): Promise<string | undefined> {
   let file;
   try {
-    const info = await lstat(path);
-    if (!info.isFile()) throw new Error(`Unsafe state file: ${path}`);
+    if (!(await lstat(path)).isFile()) throw new Error(`Unsafe state file: ${path}`);
     file = await open(path, constants.O_RDONLY | noFollow);
     if (!(await file.stat()).isFile()) throw new Error(`Unsafe state file: ${path}`);
     return await file.readFile('utf8');
-  } catch (error) {
-    if (errorCode(error) !== 'ENOENT') throw error;
-  } finally {
-    await file?.close();
-  }
+  } catch (error) { if (errorCode(error) !== 'ENOENT') throw error; }
+  finally { await file?.close(); }
 }
 
 export class FileStateStore {
   private readonly root: string;
-
-  constructor(projectRoot: string) {
-    this.root = resolve(projectRoot);
-  }
+  constructor(projectRoot: string) { this.root = resolve(projectRoot); }
 
   private async runDirectory(runId: string | undefined, create: boolean): Promise<string | undefined> {
-    if (runId !== undefined && (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(runId) ||
-        /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(runId))) {
-      throw new Error(`Invalid run ID: ${runId}`);
-    }
+    if (runId !== undefined && !isSafeId(runId)) throw new Error(`Invalid run ID: ${runId}`);
     let path = this.root;
     if (!(await lstat(path)).isDirectory()) throw new Error(`Unsafe project directory: ${path}`);
     for (const directory of ['.agent-runtime', 'runs', ...(runId === undefined ? [] : [runId])]) {
       path = join(path, directory);
-      if (create) {
-        try {
-          await mkdir(path, { mode: 0o700 });
-        } catch (error) {
-          if (errorCode(error) !== 'EEXIST') throw error;
-        }
-      }
-      try {
-        if (!(await lstat(path)).isDirectory()) throw new Error(`Unsafe run directory: ${path}`);
-      } catch (error) {
-        if (!create && errorCode(error) === 'ENOENT') return undefined;
-        throw error;
-      }
+      if (create) await mkdir(path, { mode: 0o700 }).catch(error => { if (errorCode(error) !== 'EEXIST') throw error; });
+      try { if (!(await lstat(path)).isDirectory()) throw new Error(`Unsafe run directory: ${path}`); }
+      catch (error) { if (!create && errorCode(error) === 'ENOENT') return undefined; throw error; }
     }
     return path;
   }
 
   async readState<T = unknown>(runId: string): Promise<T | undefined> {
-    const directory = await this.runDirectory(runId, false);
-    const contents = directory ? await readText(join(directory, 'state.json')) : undefined;
+    const dir = await this.runDirectory(runId, false);
+    const contents = dir ? await readText(join(dir, 'state.json')) : undefined;
     return contents === undefined ? undefined : JSON.parse(contents) as T;
   }
-
-  async writeState(runId: string, state: unknown): Promise<void> {
-    await this.writeArtifact(runId, 'state.json', jsonLine(state));
-  }
-
+  writeState(runId: string, state: unknown): Promise<void> { return this.writeArtifact(runId, 'state.json', jsonLine(state)); }
   async artifactDirectory(runId: string): Promise<string> {
-    const directory = await this.runDirectory(runId, true);
-    if (!directory) throw new Error('Unable to create run directory');
-    return directory;
+    const dir = await this.runDirectory(runId, true);
+    if (!dir) throw new Error('Unable to create run directory');
+    return dir;
   }
-
   async readArtifact(runId: string, name: string): Promise<string | undefined> {
     this.assertArtifactName(name);
-    const directory = await this.runDirectory(runId, false);
-    return directory ? readText(join(directory, name)) : undefined;
+    const dir = await this.runDirectory(runId, false);
+    return dir ? readText(join(dir, name)) : undefined;
   }
-
   private assertArtifactName(name: string): void {
-    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name) || name.endsWith('.') || name.includes('\n')) {
-      throw new Error('Invalid artifact name');
-    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name) || name.endsWith('.') || name.includes('\n')) throw new Error('Invalid artifact name');
   }
-
   async writeArtifact(runId: string, name: string, contents: string): Promise<void> {
     this.assertArtifactName(name);
-    const directory = await this.runDirectory(runId, true);
-    if (!directory) throw new Error('Unable to create run directory');
-    const scratch = await mkdtemp(join(directory, '.state-'));
+    const dir = await this.artifactDirectory(runId), scratch = await mkdtemp(join(dir, '.state-'));
     try {
-      const temporary = join(scratch, 'state.json');
-      const file = await open(temporary, 'wx', fileMode);
-      try {
-        await file.writeFile(contents);
-        await file.sync();
-      } finally {
-        await file.close();
-      }
-      await rename(temporary, join(directory, name));
-    } finally {
-      await rm(scratch, { recursive: true, force: true });
-    }
+      const temporary = join(scratch, 'state.json'), file = await open(temporary, 'wx', fileMode);
+      try { await file.writeFile(contents); await file.sync(); } finally { await file.close(); }
+      await rename(temporary, join(dir, name));
+    } finally { await rm(scratch, { recursive: true, force: true }); }
   }
-
-  async appendEvent(runId: string, event: unknown): Promise<void> {
-    await this.appendLine(runId, 'events.jsonl', Buffer.from(jsonLine(event)));
+  appendEvent(runId: string, event: unknown): Promise<void> { return this.appendLine(runId, 'events.jsonl', Buffer.from(jsonLine(event))); }
+  appendIntervention(runId: string, entry: Intervention): Promise<void> {
+    return this.appendLine(runId, 'interventions.jsonl', Buffer.from(jsonLine({ ...entry, message: redactText(entry.message, environmentSecrets()) })));
   }
-
-  async appendIntervention(runId: string, entry: Intervention): Promise<void> {
-    await this.appendLine(runId, 'interventions.jsonl', Buffer.from(jsonLine({ ...entry,
-      message: redactText(entry.message, environmentSecrets()),
-    })));
-  }
-
   async readInterventions(runId: string): Promise<Intervention[]> {
     const content = await this.readArtifact(runId, 'interventions.jsonl');
     if (!content) return [];

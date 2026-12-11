@@ -15,60 +15,36 @@ const reserved = new Set(['__proto__', 'prototype', 'constructor']);
 type RecordValue = Record<string, unknown>;
 
 export interface AgentConfig {
-  default_profile: string;
-  dispatcher_host: string;
-  gitlab?: GitLabConfig;
-  auto_fix?: boolean;
-  keep_skills?: string[];
-  allowed_trigger_users: string[];
-  profiles: Record<string, Profile>;
-  runtimes: Record<string, RuntimeSpec>;
-  agent_hosts: Record<string, AgentHost>;
-  tool_profiles: Record<string, ToolProfile>;
-  execution_targets: Record<string, ExecutionTarget>;
-  environment_targets: Record<string, EnvironmentTarget>;
+  default_profile: string; dispatcher_host: string; gitlab?: GitLabConfig; auto_fix?: boolean; keep_skills?: string[];
+  allowed_trigger_users: string[]; profiles: Record<string, Profile>; runtimes: Record<string, RuntimeSpec>;
+  agent_hosts: Record<string, AgentHost>; tool_profiles: Record<string, ToolProfile>;
+  execution_targets: Record<string, ExecutionTarget>; environment_targets: Record<string, EnvironmentTarget>;
 }
+export interface ConfigOptions { projectRoot: string; globalPath?: string; overridePath?: string; }
 
-export interface ConfigOptions {
-  projectRoot: string;
-  globalPath?: string;
-  overridePath?: string;
-}
-
-function isRecord(value: unknown): value is RecordValue {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
-    (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
-}
+const isRecord = (value: unknown): value is RecordValue =>
+  value !== null && typeof value === 'object' && !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
 
 function checkKeys(value: unknown): void {
-  if (Array.isArray(value)) {
-    for (const entry of value) checkKeys(entry);
-  } else if (isRecord(value)) {
-    for (const [key, entry] of Object.entries(value)) {
-      if (reserved.has(key)) throw new Error(`Reserved configuration key: ${key}`);
-      checkKeys(entry);
-    }
+  if (Array.isArray(value)) { for (const entry of value) checkKeys(entry); }
+  else if (isRecord(value)) for (const [key, entry] of Object.entries(value)) {
+    if (reserved.has(key)) throw new Error(`Reserved configuration key: ${key}`);
+    checkKeys(entry);
   }
 }
 
 export async function readData(path: string, optional = false): Promise<unknown> {
   let text: string;
-  try {
-    text = await readFile(path, 'utf8');
-  } catch (error) {
-    if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT') return {};
-    throw error;
+  try { text = await readFile(path, 'utf8'); }
+  catch (error) { if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT') return {}; throw error; }
+  let data: unknown;
+  if (path.endsWith('.json')) data = JSON.parse(text);
+  else {
+    const document = YAML.parseDocument(text, { merge: false, maxAliasCount: 0 });
+    if (document.errors.length > 0) throw new Error(`Invalid YAML in ${path}: ${document.errors[0]?.message}`);
+    data = document.toJSON();
   }
-  if (path.endsWith('.json')) {
-    const data: unknown = JSON.parse(text);
-    checkKeys(data);
-    return data;
-  }
-  const document = YAML.parseDocument(text, { merge: false, maxAliasCount: 0 });
-  if (document.errors.length > 0) {
-    throw new Error(`Invalid YAML in ${path}: ${document.errors[0]?.message}`);
-  }
-  const data: unknown = document.toJSON();
   checkKeys(data);
   return data;
 }

@@ -4,6 +4,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { runProcess } from '../adapters/process-tree.js';
 import { readData } from '../config/loader.js';
+import { errorCode as errCode } from '../engine/lease.js';
 import { git } from '../integrations/git.js';
 
 const safeSkillName = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -53,10 +54,7 @@ export interface MigrateApplyResult {
   removedPaths: string[]; purgedEvidence: string[]; removedScripts: string[]; refreshedReadme: boolean;
 }
 
-const errCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | undefined)?.code;
-async function statNoFollow(path: string) {
-  try { return await lstat(path); } catch (error) { if (errCode(error) !== 'ENOENT') throw error; }
-}
+const statNoFollow = (path: string) => lstat(path).catch(error => { if (errCode(error) !== 'ENOENT') throw error; return undefined; });
 
 async function listFilesRecursive(base: string, relPrefix: string): Promise<{ rel: string; isSymlink: boolean }[]> {
   const out: { rel: string; isSymlink: boolean }[] = [];
@@ -198,8 +196,12 @@ export async function inspectLegacy(projectDir: string, options: { keepSkills?: 
   if (!(await statNoFollow(root))?.isDirectory()) throw new Error(`Expected a project directory: ${projectDir}`);
   const protectedItems: ProtectedItem[] = [], safeRemovals: RemovalItem[] = [], rescueCandidates: RescueItem[] = [];
   const foundEvidence: string[] = [], legacyScripts: LegacyScriptItem[] = [];
-  if (await statNoFollow(join(root, '.agents'))) protectedItems.push({ path: '.agents/', reason: 'agent-workflow 托管与现役规范目录' });
-  if (await statNoFollow(join(root, 'CLAUDE.local.md'))) protectedItems.push({ path: 'CLAUDE.local.md', reason: '本地私有 Claude 指令文件' });
+  const protect = (path: string, reason: string) => protectedItems.push({ path, reason });
+  const remove = (path: string, kind: RemovalItem['kind'], reason: string) => safeRemovals.push({ path, kind, reason });
+  const rescue = (path: string, reason: string, suggestion = '建议先导出有效业务规范至 docs/architecture/ 或 docs/solutions/，或迁入 .agents/skills/ / 登记 keep_skills 留用') =>
+    rescueCandidates.push({ path, reason, suggestion });
+  if (await statNoFollow(join(root, '.agents'))) protect('.agents/', 'agent-workflow 托管与现役规范目录');
+  if (await statNoFollow(join(root, 'CLAUDE.local.md'))) protect('CLAUDE.local.md', '本地私有 Claude 指令文件');
 
   const claudeDir = join(root, '.claude');
   const claudeEntries = await readdir(claudeDir, { withFileTypes: true }).catch(() => []);
@@ -214,112 +216,74 @@ export async function inspectLegacy(projectDir: string, options: { keepSkills?: 
 
   for (const entry of claudeEntries.sort((a, b) => a.name.localeCompare(b.name))) {
     const rel = `.claude/${entry.name}`, full = join(claudeDir, entry.name), isIgnored = gitState.ignored.has(rel);
-    if (entry.name === 'rules') { protectedItems.push({ path: '.claude/rules/', reason: '项目工程硬规则（永久保护）' }); continue; }
+    if (entry.name === 'rules') { protect('.claude/rules/', '项目工程硬规则（永久保护）'); continue; }
     if (entry.name === 'settings.json') {
-      protectedItems.push({ path: '.claude/settings.json', reason: 'Claude Code 权限与工作区配置（永久保护）' });
+      protect('.claude/settings.json', 'Claude Code 权限与工作区配置（永久保护）');
       if (/loop-harness/.test(await readFile(full, 'utf8').catch(() => ''))) settingsHasLegacyHooks = true;
       continue;
     }
-    if (entry.name === 'README.md') {
-      if (/loop-harness|loop-orchestration/.test(await readFile(full, 'utf8').catch(() => ''))) readmeIsLegacy = true;
-      continue;
-    }
+    if (entry.name === 'README.md') { if (/loop-harness|loop-orchestration/.test(await readFile(full, 'utf8').catch(() => ''))) readmeIsLegacy = true; continue; }
     if (entry.name === 'skills') continue;
-    if (legacyRootFiles.has(rel)) {
-      hasCoreFingerprint = true;
-      safeRemovals.push({ path: rel, kind: 'file', reason: '旧版 loop-harness 状态/清单/文档残留' });
-      continue;
-    }
-    if (entry.name === 'agents' && entry.isDirectory()) {
-      hasCoreFingerprint = true;
-      safeRemovals.push({ path: '.claude/agents', kind: 'dir', reason: '旧版 loop-harness 角色定义目录' });
-      continue;
-    }
+    if (legacyRootFiles.has(rel)) { hasCoreFingerprint = true; remove(rel, 'file', '旧版 loop-harness 状态/清单/文档残留'); continue; }
+    if (entry.name === 'agents' && entry.isDirectory()) { hasCoreFingerprint = true; remove('.claude/agents', 'dir', '旧版 loop-harness 角色定义目录'); continue; }
     if (entry.name === 'bin' && entry.isDirectory()) {
       const binEntries = await readdir(full, { withFileTypes: true }).catch(() => []);
       const legacyBins = binEntries.filter(b => loopHarnessBinPattern.test(b.name));
       const customBins = binEntries.filter(b => b.name !== '.DS_Store' && !loopHarnessBinPattern.test(b.name));
       if (legacyBins.length > 0) {
         hasCoreFingerprint = true;
-        if (customBins.length === 0) safeRemovals.push({ path: '.claude/bin', kind: 'dir', reason: '旧版 loop-harness 二进制目录' });
+        if (!customBins.length) remove('.claude/bin', 'dir', '旧版 loop-harness 二进制目录');
         else {
-          for (const b of legacyBins) safeRemovals.push({ path: `.claude/bin/${b.name}`, kind: 'file', reason: '旧版 loop-harness 二进制文件' });
-          for (const b of customBins) protectedItems.push({ path: `.claude/bin/${b.name}`, reason: '非 loop-harness 自定义脚本（保留）' });
+          for (const b of legacyBins) remove(`.claude/bin/${b.name}`, 'file', '旧版 loop-harness 二进制文件');
+          for (const b of customBins) protect(`.claude/bin/${b.name}`, '非 loop-harness 自定义脚本（保留）');
         }
-      } else protectedItems.push({ path: '.claude/bin/', reason: '非 loop-harness 本地脚本目录（保留）' });
+      } else protect('.claude/bin/', '非 loop-harness 本地脚本目录（保留）');
       continue;
     }
     if (entry.name === 'docs' && entry.isDirectory() && !isIgnored) {
       const reasons = manifest ? await checkAgainstManifest(root, '.claude/docs', manifest) : [];
-      if (reasons.length > 0) {
-        rescueCandidates.push({ path: '.claude/docs', reason: reasons.slice(0, 3).join('；'),
-          suggestion: '建议先将其中定制文档迁入 docs/architecture/ 或 docs/solutions/ 后再移除' });
-      } else safeRemovals.push({ path: '.claude/docs', kind: 'dir', reason: '旧版 loop-harness 内置文档目录' });
+      if (reasons.length) rescue('.claude/docs', reasons.slice(0, 3).join('；'), '建议先将其中定制文档迁入 docs/architecture/ 或 docs/solutions/ 后再移除');
+      else remove('.claude/docs', 'dir', '旧版 loop-harness 内置文档目录');
       continue;
     }
     if (evidenceDirs.has(rel) && entry.isDirectory()) { foundEvidence.push(rel); continue; }
-    if (isIgnored || protectedTopEntries.has(entry.name) || /\.local\b/.test(entry.name) ||
-        (gitState.hasGitCommits && !hasTrackedUnder(rel))) {
-      protectedItems.push({
-        path: entry.isDirectory() ? `${rel}/` : rel,
-        reason: isIgnored ? 'Git 忽略的本地私密/临时文件（永久保护）' : '未追踪本地配置或受保护临时项（永久保护）',
-      });
+    if (isIgnored || protectedTopEntries.has(entry.name) || /\.local\b/.test(entry.name) || (gitState.hasGitCommits && !hasTrackedUnder(rel))) {
+      protect(entry.isDirectory() ? `${rel}/` : rel, isIgnored ? 'Git 忽略的本地私密/临时文件（永久保护）' : '未追踪本地配置或受保护临时项（永久保护）');
     }
   }
 
   for (const entry of skillEntries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (!entry.isDirectory()) continue;
     const rel = `.claude/skills/${entry.name}`;
-    if (managedSkillPattern.test(entry.name) || keepSkills.has(entry.name)) {
-      protectedItems.push({ path: `${rel}/`, reason: 'agent-workflow 现役/受管白名单 Skill（永久保护）' });
-      continue;
-    }
-    if (gitState.ignored.has(rel)) { protectedItems.push({ path: `${rel}/`, reason: 'Git 忽略的本地 Skill（永久保护）' }); continue; }
+    if (managedSkillPattern.test(entry.name) || keepSkills.has(entry.name)) { protect(`${rel}/`, 'agent-workflow 现役/受管白名单 Skill（永久保护）'); continue; }
+    if (gitState.ignored.has(rel)) { protect(`${rel}/`, 'Git 忽略的本地 Skill（永久保护）'); continue; }
     if (manifest) {
-      if (manifestSkills.has(entry.name)) {
-        const reasons = await checkAgainstManifest(root, rel, manifest);
-        if (reasons.length === 0) safeRemovals.push({ path: rel, kind: 'skill', reason: '与 loop-harness 安装清单 SHA-256 完全一致（无业务定制）' });
-        else rescueCandidates.push({ path: rel, reason: reasons.slice(0, 3).join('；'),
-          suggestion: '建议先导出业务参考至 docs/architecture/ 或 docs/solutions/，或确认留用后登记到 keep_skills' });
-      } else {
-        rescueCandidates.push({ path: rel, reason: '不在 loop-harness 标准发行清单中，疑似项目专属定制 Skill',
-          suggestion: '建议先人工核对并抢救业务知识至 docs/architecture/ 或 docs/solutions/，或迁入 .agents/skills/ 留用' });
-      }
+      if (!manifestSkills.has(entry.name)) { rescue(rel, '不在 loop-harness 标准发行清单中，疑似项目专属定制 Skill'); continue; }
+      const reasons = await checkAgainstManifest(root, rel, manifest);
+      if (!reasons.length) remove(rel, 'skill', '与 loop-harness 安装清单 SHA-256 完全一致（无业务定制）');
+      else rescue(rel, reasons.slice(0, 3).join('；'));
     } else if (stockLoopSkills.has(entry.name)) {
       const extras = (await listFilesRecursive(join(root, rel), rel))
         .filter(f => f.isSymlink || !isStockSkillFileAllowed(entry.name, f.rel.slice(rel.length + 1)))
         .map(f => f.isSymlink ? `${f.rel.slice(rel.length + 1)}(symlink)` : f.rel.slice(rel.length + 1));
-      if (extras.length > 0) {
-        rescueCandidates.push({ path: rel, reason: `包含额外定制/参考文件：${extras.slice(0, 3).join(', ')}`,
-          suggestion: '建议先导出额外参考文档至 docs/architecture/ 或 docs/solutions/ 后再清理' });
-      } else safeRemovals.push({ path: rel, kind: 'skill', reason: '标准 loop-harness 旧 Skill（无额外参考文件）' });
-    } else {
-      rescueCandidates.push({ path: rel, reason: '非标准 loop-harness Skill，疑似项目定制领域规范',
-        suggestion: '建议先抢救有效规范至 docs/architecture/ 或 docs/solutions/，或迁入 .agents/skills/ 登记留用' });
-    }
+      if (extras.length) rescue(rel, `包含额外定制/参考文件：${extras.slice(0, 3).join(', ')}`);
+      else remove(rel, 'skill', '标准 loop-harness 旧 Skill（无额外参考文件）');
+    } else rescue(rel, '非标准 loop-harness Skill，疑似项目定制领域规范');
   }
 
   const codeRefs = await findCodeReferences(root, safeRemovals.map(i => i.path), gitState.isGitRepo);
   for (let idx = safeRemovals.length - 1; idx >= 0; idx--) {
-    const item = safeRemovals[idx]!;
-    const hitFiles = codeRefs.get(item.path);
-    if (!hitFiles || hitFiles.length === 0) continue;
+    const item = safeRemovals[idx]!, hitFiles = codeRefs.get(item.path);
+    if (!hitFiles?.length) continue;
     safeRemovals.splice(idx, 1);
-    rescueCandidates.push({
-      path: item.path,
-      reason: `源码/测试/脚本中存在硬编码引用：${hitFiles.slice(0, 3).join(', ')}`,
-      suggestion: '请先解除代码/测试对该路径的依赖（稳定夹具请迁至 testdata/ 或 fixtures/），再清理该旧项',
-    });
+    rescue(item.path, `源码/测试/脚本中存在硬编码引用：${hitFiles.slice(0, 3).join(', ')}`,
+      '请先解除代码/测试对该路径的依赖（稳定夹具请迁至 testdata/ 或 fixtures/），再清理该旧项');
   }
-
   if (rescueCandidates.length > 0) {
     const manifestIdx = safeRemovals.findIndex(i => i.path === '.claude/framework-installation.json');
     if (manifestIdx >= 0) {
       safeRemovals.splice(manifestIdx, 1);
-      protectedItems.push({
-        path: '.claude/framework-installation.json',
-        reason: '尚存待抢救定制项，暂保留以维持 SHA-256 复检基线（定制项处理完后再清理）',
-      });
+      protect('.claude/framework-installation.json', '尚存待抢救定制项，暂保留以维持 SHA-256 复检基线（定制项处理完后再清理）');
     }
   }
 

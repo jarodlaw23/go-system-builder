@@ -2,29 +2,13 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { win32 } from 'node:path';
 
 export interface ProcessOptions {
-  binary: string;
-  args: readonly string[];
-  cwd: string;
-  stdin?: string;
-  env?: NodeJS.ProcessEnv;
-  timeoutMs: number;
-  signal?: AbortSignal;
-  stdoutLimitBytes?: number;
-  logLimitBytes?: number;
-  secretValues?: readonly string[];
-  onLine?: (stream: 'stdout' | 'stderr', line: string) => void;
-  lineLimitBytes?: number;
+  binary: string; args: readonly string[]; cwd: string; stdin?: string; env?: NodeJS.ProcessEnv; timeoutMs: number;
+  signal?: AbortSignal; stdoutLimitBytes?: number; logLimitBytes?: number; secretValues?: readonly string[];
+  onLine?: (stream: 'stdout' | 'stderr', line: string) => void; lineLimitBytes?: number;
 }
-
 export interface ProcessResult {
-  exitCode: number | null;
-  signal: NodeJS.Signals | null;
-  timedOut: boolean;
-  aborted: boolean;
-  stdout: string;
-  stderr: string;
-  truncated: boolean;
-  stdoutTruncated: boolean;
+  exitCode: number | null; signal: NodeJS.Signals | null; timedOut: boolean; aborted: boolean;
+  stdout: string; stderr: string; truncated: boolean; stdoutTruncated: boolean;
 }
 
 export const LOG_LIMIT_BYTES = 4096;

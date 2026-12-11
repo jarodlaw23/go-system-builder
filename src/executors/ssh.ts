@@ -53,26 +53,46 @@ export class SSHExecutor implements ExecutionAdapter {
     this.target = { ...target };
   }
 
+  private baseArgs(connectTimeout?: number): string[] {
+    const args = [
+      '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ClearAllForwardings=yes',
+      '-o', 'ForwardAgent=no', '-o', 'PermitLocalCommand=no', '-o', 'RequestTTY=no',
+      ...(connectTimeout ? ['-o', `ConnectTimeout=${connectTimeout}`] : []),
+    ];
+    if (this.target.port !== undefined) args.push('-p', String(this.target.port));
+    return args;
+  }
+
   private async invoke(
     path: string, request: ExecutionRequest, identity: ReturnType<typeof executionIdentity>, jobId?: string,
   ) {
-    const args = [
-      '-o', 'BatchMode=yes',
-      '-o', 'StrictHostKeyChecking=yes',
-      '-o', 'ClearAllForwardings=yes',
-      '-o', 'ForwardAgent=no',
-      '-o', 'PermitLocalCommand=no',
-      '-o', 'RequestTTY=no',
-    ];
-    if (this.target.port !== undefined) args.push('-p', String(this.target.port));
     // SSH joins remote argv internally. Only fixed safe path/SHA/ID tokens cross that boundary.
-    args.push('--', this.target.destination, path, identity.candidateSha, identity.clientRequestId);
+    const args = [...this.baseArgs(), '--', this.target.destination, path, identity.candidateSha, identity.clientRequestId];
     if (request.commandId !== undefined) args.push(request.commandId);
     if (jobId !== undefined) args.push(jobId);
     return this.runner({
       binary: this.target.binary_path, args, cwd: await realpath(request.projectRoot),
       timeoutMs: request.timeoutMs, signal: request.signal,
     });
+  }
+
+  async probe(projectRoot: string, timeoutMs = 10_000): Promise<{ ok: boolean; detail: string }> {
+    const scripts = [this.target.verify_path, this.target.status_path, ...(this.target.cancel_path ? [this.target.cancel_path] : [])];
+    const checkArgs = scripts.flatMap((p, i) => (i ? ['&&', 'test', '-x', p] : ['test', '-x', p]));
+    try {
+      const res = await this.runner({
+        binary: this.target.binary_path, args: [...this.baseArgs(8), '--', this.target.destination, ...checkArgs],
+        cwd: await realpath(projectRoot), timeoutMs,
+      });
+      if (res.exitCode === 0 && !res.timedOut) return { ok: true, detail: `ssh connected; scripts executable (${scripts.join(', ')})` };
+      const err = res.stderr.trim().split('\n')[0]?.slice(0, 160);
+      if (res.timedOut || res.exitCode === null || res.exitCode === 255) {
+        return { ok: false, detail: `SSH connection/auth/host-key failed (${res.timedOut ? 'timeout' : `exit=${res.exitCode ?? 'unknown'}`}${err ? ` | ${err}` : ''})` };
+      }
+      return { ok: false, detail: `SSH connected, but remote script is missing or not executable (${scripts.join(', ')})` };
+    } catch (error) {
+      return { ok: false, detail: error instanceof Error ? error.message : 'SSH probe failed' };
+    }
   }
 
   async execute(request: ExecutionRequest): Promise<ExecutionResult> {

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { promisify } from 'node:util';
 import { mkdtemp, mkdir, open, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
@@ -763,4 +766,112 @@ test('assembleStageContext discovers categorized 1-level docs/solutions and matc
   assert.equal(pack.compound_solutions?.length, 1);
   assert.equal(pack.compound_solutions?.[0]?.path, 'docs/solutions/runtime-errors/invoice-recurring-idempotency.md');
   assert.match(pack.compound_solutions?.[0]?.content ?? '', /billing_period/);
+});
+
+test('doctor --check-remote verifies GitLab, SSH, and GitLab CI targets read-only without leaking secrets', async t => {
+  const execAsync = promisify(execFile);
+  const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
+  const runAsync = async (homeDir: string, args: string[], env: NodeJS.ProcessEnv = {}) => {
+    try {
+      const { stdout, stderr } = await execAsync(process.execPath, [cli, ...args], {
+        encoding: 'utf8', env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir, ...env },
+      });
+      return { status: 0, stdout, stderr };
+    } catch (err) {
+      const e = err as { code?: number; stdout?: string; stderr?: string };
+      return { status: typeof e.code === 'number' ? e.code : 1, stdout: e.stdout ?? '', stderr: e.stderr ?? '' };
+    }
+  };
+  const home = await fixture(t);
+  const project = join(await fixture(t), 'remote-app');
+  await mkdir(project, { recursive: true });
+  assert.equal((await runAsync(home, ['setup'])).status, 0);
+  await initProject(project, { mode: 'init', minimal: true });
+
+  // 1) Local-only project: reports no remote targets configured and exits 0
+  const localOnly = await runAsync(home, ['doctor', '--project', project, '--check-remote']);
+  assert.equal(localOnly.status, 0, localOnly.stderr);
+  assert.match(localOnly.stdout, /Remote check: no GitLab or SSH targets configured\./);
+
+  // 2) Healthy GitLab + SSH + GitLab CI targets all return OK and exit 0
+  let gitlabStatus = 200;
+  const seenPaths: string[] = [];
+  const server = createServer((req, res) => {
+    seenPaths.push(req.url ?? '');
+    res.writeHead(gitlabStatus, { 'Content-Type': 'application/json' });
+    res.end(gitlabStatus === 200 ? '[]' : '{"message":"401 Unauthorized"}');
+  });
+  await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', () => resolveListen()));
+  t.after(() => server.close());
+  const port = (server.address() as AddressInfo).port;
+  const mockSsh = join(home, 'mock-ssh.mjs');
+  await writeFile(mockSsh, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (process.env.MOCK_SSH_MODE === 'auth-fail') { console.error('Permission denied (publickey).'); process.exit(255); }
+if (process.env.MOCK_SSH_MODE === 'missing-script') { process.exit(1); }
+const joined = args.join(' ');
+if (!joined.includes('BatchMode=yes') || !joined.includes('StrictHostKeyChecking=yes') || !joined.includes('test -x /opt/verify && test -x /opt/status')) {
+  console.error('unexpected ssh probe args: ' + joined); process.exit(2);
+}
+process.exit(0);
+`, { mode: 0o755 });
+
+  await writeFile(join(project, '.workflow/project.yaml'), `gitlab:
+  api_base_url: http://127.0.0.1:${port}/api/v4
+  project_id: 55
+  token_env: DOCTOR_TEST_GL_TOKEN
+execution_targets:
+  ssh-isolated:
+    kind: ssh
+    binary_path: ${JSON.stringify(mockSsh)}
+    destination: tester@172.16.220.215
+    verify_path: /opt/verify
+    status_path: /opt/status
+  gitlab-ci-isolated:
+    kind: gitlab-ci
+    api_base_url: http://127.0.0.1:${port}/api/v4
+    project_id: 55
+    token_env: DOCTOR_TEST_GL_TOKEN
+    ref: main
+    job_name: verify
+    artifact_paths: []
+`);
+  const secretToken = 'glpat-doctor-secret-never-leak-999';
+  const okRes = await runAsync(home, ['doctor', '--project', project, '--check-remote'], { DOCTOR_TEST_GL_TOKEN: secretToken });
+  assert.equal(okRes.status, 0, okRes.stderr + okRes.stdout);
+  assert.match(okRes.stdout, /gitlab \(http:\/\/127\.0\.0\.1:\d+\/api\/v4 · project 55\): OK \(env DOCTOR_TEST_GL_TOKEN set; issues API reachable\)/);
+  assert.match(okRes.stdout, /ssh\[ssh-isolated\] \(tester@172\.16\.220\.215\): OK \(ssh connected; scripts executable \(\/opt\/verify, \/opt\/status\)\)/);
+  assert.match(okRes.stdout, /gitlab-ci\[gitlab-ci-isolated\] \(http:\/\/127\.0\.0\.1:\d+\/api\/v4 · project 55\): OK \(env DOCTOR_TEST_GL_TOKEN set; pipelines API reachable\)/);
+  assert.ok(seenPaths.includes('/api/v4/projects/55/issues?per_page=1'));
+  assert.ok(seenPaths.includes('/api/v4/projects/55/pipelines?per_page=1'));
+  assert.ok(!okRes.stdout.includes(secretToken) && !okRes.stderr.includes(secretToken));
+
+  // 3) Unauthorized GitLab + SSH auth failure -> distinct FAIL messages, exit 1, zero secret leak
+  gitlabStatus = 401;
+  const failAuth = await runAsync(home, ['doctor', '--project', project, '--check-remote'], {
+    DOCTOR_TEST_GL_TOKEN: secretToken, MOCK_SSH_MODE: 'auth-fail',
+  });
+  assert.equal(failAuth.status, 1);
+  assert.match(failAuth.stdout, /gitlab \(.*\): FAIL \(GitLab request failed \(HTTP 401\)\)/);
+  assert.match(failAuth.stdout, /ssh\[ssh-isolated\].*: FAIL \(SSH connection\/auth\/host-key failed \(exit=255 \| Permission denied \(publickey\)\.\)\)/);
+  assert.ok(!failAuth.stdout.includes(secretToken) && !failAuth.stderr.includes(secretToken));
+
+  // 4) Missing non-loopback token_env + SSH missing script -> distinct FAIL messages without network call
+  await writeFile(join(project, '.workflow/project.yaml'), `gitlab:
+  api_base_url: http://10.0.0.5:9999/api/v4
+  project_id: 55
+  token_env: DOCTOR_MISSING_TOKEN_XYZ
+  allow_insecure_http: true
+execution_targets:
+  ssh-isolated:
+    kind: ssh
+    binary_path: ${JSON.stringify(mockSsh)}
+    destination: tester@172.16.220.215
+    verify_path: /opt/verify
+    status_path: /opt/status
+`);
+  const failEnv = await runAsync(home, ['doctor', '--project', project, '--check-remote'], { MOCK_SSH_MODE: 'missing-script' });
+  assert.equal(failEnv.status, 1);
+  assert.match(failEnv.stdout, /gitlab \(.*\): FAIL \(env DOCTOR_MISSING_TOKEN_XYZ is not set\)/);
+  assert.match(failEnv.stdout, /ssh\[ssh-isolated\].*: FAIL \(SSH connected, but remote script is missing or not executable/);
 });

@@ -65,24 +65,24 @@ function extractSessionId(raw: unknown): string | undefined {
   return /^[A-Za-z0-9][A-Za-z0-9_-]{3,127}$/.test(trimmed) ? trimmed : undefined;
 }
 
-function parseChatReply(stage: 'develop' | 'fix' | 'test', raw: string): boolean {
+export function parseJsonOutput(raw: string): { ok: true; value: unknown } | { ok: false } {
   const trimmed = raw.trim();
-  if (!trimmed) return false;
-  let body: Record<string, unknown> | undefined;
-  try {
-    body = JSON.parse(trimmed) as Record<string, unknown>;
-  } catch {
-    const blocks = [...trimmed.matchAll(/```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```/gu)];
-    if (blocks.length !== 1) return false;
-    const block = blocks[0]!;
-    const otherFence = /^ {0,3}(?:`{3,}[^`\r\n]*|~{3,}[^\r\n]*)\r?$/mu;
-    if (otherFence.test(trimmed.slice(0, block.index)) || otherFence.test(trimmed.slice(block.index + block[0].length))) return false;
-    try { body = JSON.parse(block[1]!) as Record<string, unknown>; } catch { return false; }
-  }
-  if (!body || typeof body !== 'object') return false;
-  return stage === 'test'
-    ? typeof body.status === 'string' || Array.isArray(body.supplement_commands)
-    : body.completed === true;
+  if (!trimmed) return { ok: false };
+  try { return { ok: true, value: JSON.parse(trimmed) }; } catch { /* fall through to single fence */ }
+  const blocks = [...trimmed.matchAll(/```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```/gu)];
+  const block = blocks[0];
+  const other = /^ {0,3}(?:`{3,}[^`\r\n]*|~{3,}[^\r\n]*)\r?$/mu;
+  if (!block || blocks.length !== 1 || other.test(trimmed.slice(0, block.index)) ||
+      other.test(trimmed.slice(block.index + block[0].length))) return { ok: false };
+  try { return { ok: true, value: JSON.parse(block[1]!) }; } catch { return { ok: false }; }
+}
+
+function parseChatReply(stage: 'develop' | 'fix' | 'test', raw: string): boolean {
+  const parsed = parseJsonOutput(raw);
+  const body = parsed.ok && parsed.value && typeof parsed.value === 'object' ? parsed.value as Record<string, unknown> : undefined;
+  return Boolean(body) && (stage === 'test'
+    ? typeof body!.status === 'string' || Array.isArray(body!.supplement_commands)
+    : body!.completed === true);
 }
 
 function formatChatPrompt(input: OrcaChatStageInput): string {
@@ -123,53 +123,48 @@ export class OrcaBridge {
   }
 
   private async readState(): Promise<OrcaBridgeState> {
-    try {
-      const raw = await this.options.store.readArtifact(this.options.runId, 'orca-bridge.json');
-      return raw ? JSON.parse(raw) as OrcaBridgeState : {};
-    } catch { return {}; }
+    try { const raw = await this.options.store.readArtifact(this.options.runId, 'orca-bridge.json'); return raw ? JSON.parse(raw) as OrcaBridgeState : {}; }
+    catch { return {}; }
   }
-
   private async writeState(patch: Partial<OrcaBridgeState>): Promise<OrcaBridgeState> {
     this.cached = { ...this.cached, ...patch };
-    try {
-      await this.options.store.writeArtifact(this.options.runId, 'orca-bridge.json', JSON.stringify(this.cached, null, 2));
-    } catch { /* Non-fatal UI state */ }
+    await this.options.store.writeArtifact(this.options.runId, 'orca-bridge.json', JSON.stringify(this.cached, null, 2)).catch(() => undefined);
     return this.cached;
   }
-
   private linkArgs(issueRef?: string, mrRef?: string, clearUnset = false): string[] {
     if (process.env.AGENT_WORKFLOW_ORCA_GITLAB_LINKS === '1') {
       return [...(issueRef ? ['--gitlab-issue', cleanText(issueRef, 512)] : []), ...(mrRef ? ['--gitlab-mr', cleanText(mrRef, 512)] : [])];
     }
     return clearUnset ? ['--gitlab-mr', 'null', '--gitlab-issue', 'null'] : [];
   }
-
-  private worktreeCommentArgs(comment: string, issueRef?: string, mrRef?: string, clearLinks = false): string[] {
+  private commentArgs(comment: string, issueRef?: string, mrRef?: string, clearLinks = false): string[] {
     return ['--comment', cleanText(comment), ...this.linkArgs(issueRef, mrRef, clearLinks), '--json'];
   }
+  private setWorktree(target: string, status: string, comment: string, extra: string[] = [], issueRef?: string, mrRef?: string, clearLinks = false) {
+    return callOrca(this.options.repo, ['worktree', 'set', '--worktree', `path:${target}`, '--workspace-status', status,
+      ...extra, ...this.commentArgs(comment, issueRef, mrRef, clearLinks)]);
+  }
+  private affectedWorktrees() { return new Set([this.options.repo, ...(this.cached.taskWorktreePath ? [this.cached.taskWorktreePath] : [])]); }
 
   async onRunStart(info: { devLabel: string; taskBranch?: string; baseSha: string; issueRef?: string; mrRef?: string }): Promise<void> {
     if (this.started || !(await this.ensureAvailable())) return;
     this.started = true;
-    const { repo, runId, planKey } = this.options;
-    const saved = await this.readState();
+    const { repo, runId, planKey } = this.options, saved = await this.readState();
     const taskBranch = saved.taskBranch ?? info.taskBranch ?? canonicalFallbackBranch(planKey);
     const note = `${tagPrefix(planKey, info.issueRef, info.mrRef)} 开发中 (${info.devLabel})`;
     await callOrca(repo, ['repo', 'set', '--repo', `path:${repo}`, '--external-worktree-visibility', 'show', '--json']);
-    await callOrca(repo, ['worktree', 'set', '--worktree', `path:${repo}`, '--workspace-status', 'in-progress',
-      ...this.worktreeCommentArgs(note, info.issueRef, info.mrRef, true)]);
+    await this.setWorktree(repo, 'in-progress', note, [], info.issueRef, info.mrRef, true);
     let { taskWorktreePath, taskWorktreeId } = saved;
     if (!taskWorktreePath) {
       const list = await callOrca(repo, ['worktree', 'list', '--repo', `path:${repo}`, '--json']);
       const rows = (list?.result as { worktrees?: { id?: string; path?: string; branch?: string }[] } | undefined)?.worktrees ?? [];
       const existing = rows.find(w => w.branch === `refs/heads/${taskBranch}` || w.branch === taskBranch);
-      if (existing?.path) {
-        taskWorktreePath = existing.path; taskWorktreeId = existing.id;
-      } else {
+      if (existing?.path) { taskWorktreePath = existing.path; taskWorktreeId = existing.id; }
+      else {
         const displayName = cleanText(taskBranch.replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, ''), 48) || 'task';
         const created = await callOrca(repo, ['worktree', 'create', '--repo', `path:${repo}`, '--parent-worktree', `path:${repo}`,
           '--name', displayName, '--branch', taskBranch, '--base-branch', info.baseSha, '--setup', 'skip',
-          ...this.worktreeCommentArgs(note, info.issueRef, info.mrRef, false)], 20_000);
+          ...this.commentArgs(note, info.issueRef, info.mrRef)], 20_000);
         const wt = (created?.result as { worktree?: { id?: string; path?: string } } | undefined)?.worktree;
         if (typeof wt?.path === 'string') { taskWorktreePath = wt.path; taskWorktreeId = typeof wt.id === 'string' ? wt.id : undefined; }
       }
@@ -177,46 +172,28 @@ export class OrcaBridge {
     }
     if (!saved.terminalCreated) {
       const cmd = `${shQuote(process.execPath)} ${shQuote(cliEntry)} logs --project ${shQuote(repo)} --run ${shQuote(runId)} -f`;
-      const created = await callOrca(repo, ['terminal', 'create', '--worktree', taskWorktreePath ? `path:${taskWorktreePath}` : `path:${repo}`,
-        '--title', cleanText(`Workflow · ${planKey}`, 64), '--keep-open', '--command', cmd, '--json']);
-      if (created) await this.writeState({ terminalCreated: true });
+      if (await callOrca(repo, ['terminal', 'create', '--worktree', `path:${taskWorktreePath ?? repo}`,
+        '--title', cleanText(`Workflow · ${planKey}`, 64), '--keep-open', '--command', cmd, '--json'])) {
+        await this.writeState({ terminalCreated: true });
+      }
     }
   }
-
   async syncWorktreeHead(candidateSha: string): Promise<void> {
     const wt = this.cached.taskWorktreePath, branch = this.cached.taskBranch;
     if (!wt || !branch || !(await hasGit(wt))) return;
-    try {
-      await git(wt, ['checkout', '-f', '-B', branch, candidateSha]);
-      await git(wt, ['clean', '-fd']);
-    } catch { /* Non-fatal UI sync */ }
+    await git(wt, ['checkout', '-f', '-B', branch, candidateSha]).then(() => git(wt, ['clean', '-fd'])).catch(() => undefined);
   }
-
   async onWorktreeActive(cwd: string, role: 'dev' | 'fix' | 'qa', modelLabel: string, issueRef?: string, mrRef?: string): Promise<void> {
     if (!(await this.ensureAvailable())) return;
-    const status = role === 'qa' ? 'in-review' : 'in-progress';
     const label = role === 'qa' ? '独立 QA' : role === 'fix' ? '自动返修' : '隔离开发';
-    const target = this.cached.taskWorktreePath ?? cwd;
-    const prefix = tagPrefix(this.options.planKey, issueRef, mrRef);
-    await callOrca(this.options.repo, [
-      'worktree', 'set', '--worktree', `path:${target}`,
-      '--display-name', cleanText(this.cached.taskBranch ?? `${role} · ${this.options.planKey}`, 80),
-      '--workspace-status', status,
-      ...this.worktreeCommentArgs(`${prefix} ${label} (${modelLabel})`, issueRef, mrRef),
-    ]);
+    await this.setWorktree(this.cached.taskWorktreePath ?? cwd, role === 'qa' ? 'in-review' : 'in-progress',
+      `${tagPrefix(this.options.planKey, issueRef, mrRef)} ${label} (${modelLabel})`,
+      ['--display-name', cleanText(this.cached.taskBranch ?? `${role} · ${this.options.planKey}`, 80)], issueRef, mrRef);
   }
-
   async onHandoffReady(info: { workBranch?: string; shortSha: string; qaLabel: string; issueRef?: string; mrRef?: string }): Promise<void> {
     if (!(await this.ensureAvailable())) return;
-    const prefix = tagPrefix(this.options.planKey, info.issueRef, info.mrRef);
-    const branchNote = info.workBranch ? `已推送 ${info.workBranch}` : '已提交候选';
-    const msg = `${prefix} ${branchNote} (${info.shortSha}) · QA (${info.qaLabel}) 验收中`;
-    for (const target of new Set([this.options.repo, ...(this.cached.taskWorktreePath ? [this.cached.taskWorktreePath] : [])])) {
-      await callOrca(this.options.repo, [
-        'worktree', 'set', '--worktree', `path:${target}`, '--workspace-status', 'in-review',
-        ...this.worktreeCommentArgs(msg, info.issueRef, info.mrRef),
-      ]);
-    }
+    const msg = `${tagPrefix(this.options.planKey, info.issueRef, info.mrRef)} ${info.workBranch ? `已推送 ${info.workBranch}` : '已提交候选'} (${info.shortSha}) · QA (${info.qaLabel}) 验收中`;
+    for (const target of this.affectedWorktrees()) await this.setWorktree(target, 'in-review', msg, [], info.issueRef, info.mrRef);
   }
 
   async tryRunStageInOrcaChat(input: OrcaChatStageInput): Promise<{ fileOut?: string; sessionId: string } | undefined> {
@@ -365,17 +342,10 @@ export class OrcaBridge {
 
     await this.syncWorktreeHead(info.candidateSha);
     if (info.stage === 'Paused') await this.writeState({ qaSessionId: undefined, qaSessionCandidateSha: undefined });
-    for (const target of new Set([repo, ...(this.cached.taskWorktreePath ? [this.cached.taskWorktreePath] : [])])) {
-      await callOrca(repo, [
-        'worktree', 'set', '--worktree', `path:${target}`, '--workspace-status', status,
-        '--unread', ...this.worktreeCommentArgs(summary, info.issueRef, info.mrRef),
-      ]);
-    }
-    if (info.stage !== 'AwaitingMerge') return;
-    const wt = this.cached.taskWorktreePath;
-    if (!wt) return;
+    for (const target of this.affectedWorktrees()) await this.setWorktree(target, status, summary, ['--unread'], info.issueRef, info.mrRef);
+    if (info.stage !== 'AwaitingMerge' || !this.cached.taskWorktreePath) return;
     for (const file of (info.changedFiles ?? []).slice(0, 8)) {
-      await callOrca(repo, ['file', 'open', file, '--worktree', `path:${wt}`, '--json']);
+      await callOrca(repo, ['file', 'open', file, '--worktree', `path:${this.cached.taskWorktreePath}`, '--json']);
     }
   }
 }

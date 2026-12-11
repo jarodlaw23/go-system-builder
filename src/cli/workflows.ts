@@ -20,7 +20,7 @@ import { GitLabTaskBackend, defaultHostLabel, type GitLabRouting } from '../inte
 import { SSHExecutor } from '../executors/ssh.js';
 import { LocalExecutor } from '../executors/local.js';
 import { currentBranch, git, gitDiffEntries, headSha, pushCandidateBranch, resolveCommit } from '../integrations/git.js';
-import { OrcaBridge } from '../integrations/orca.js';
+import { OrcaBridge, parseJsonOutput } from '../integrations/orca.js';
 import { LocalTaskBackend, type DesignApproval, type TaskSpec } from '../integrations/task-backend.js';
 
 export interface DeliveryRecipe { planKey: string; developProfile: string; testProfile: string; fixProfile?: string;
@@ -32,11 +32,13 @@ type StageTelemetry = { stage: 'develop' | 'fix' | 'test'; runtime: string; mode
 type CheckTelemetry = { commandId: string; commandLine: string; stage: string; exitCode: number | null; durationMs: number; tapSummary?: string; evidenceRef?: string };
 type RunTelemetry = { stages: StageTelemetry[]; checks: CheckTelemetry[] };
 
+const readJsonArtifact = async <T>(store: FileStateStore, runId: string, name: string): Promise<T | null> => {
+  try { return JSON.parse(await store.readArtifact(runId, name) ?? 'null') as T | null; } catch { return null; }
+};
 const telemetryQueue = new Map<string, Promise<void>>();
 async function recordTelemetry(store: FileStateStore, runId: string, mutate: (data: RunTelemetry) => void): Promise<void> {
   const next = (telemetryQueue.get(runId) ?? Promise.resolve()).catch(() => {}).then(async () => {
-    let data: RunTelemetry = { stages: [], checks: [] };
-    try { const raw = await store.readArtifact(runId, 'telemetry.json'); if (raw) data = JSON.parse(raw) as RunTelemetry; } catch { /* ignore */ }
+    const data = (await readJsonArtifact<RunTelemetry>(store, runId, 'telemetry.json')) ?? { stages: [], checks: [] };
     mutate(data); await store.writeArtifact(runId, 'telemetry.json', JSON.stringify(data, null, 2));
   });
   telemetryQueue.set(runId, next);
@@ -175,9 +177,11 @@ export async function publishDelivery(
   if (current?.stage !== state.stage || current.candidateSha !== state.candidateSha || current.history.length !== state.history.length) return;
   const backend = new GitLabTaskBackend(repo, config.gitlab, config.allowed_trigger_users), item = await backend.get(planKey);
   if (!item || item.stage === 'stage:done') return;
-  const saved = JSON.parse(await store.readArtifact(state.runId, 'result.json') ?? 'null');
-  const telemetry = JSON.parse(await store.readArtifact(state.runId, 'telemetry.json') ?? 'null') as RunTelemetry | null;
-  const savedRec = JSON.parse(await store.readArtifact(state.runId, 'local-recipe.json') ?? 'null') as SavedRecipe | null;
+  const [saved, telemetry, savedRec] = await Promise.all([
+    readJsonArtifact<any>(store, state.runId, 'result.json'),
+    readJsonArtifact<RunTelemetry>(store, state.runId, 'telemetry.json'),
+    readJsonArtifact<SavedRecipe>(store, state.runId, 'local-recipe.json'),
+  ]);
   const report = saved?.tested_commit === state.candidateSha && (!state.requestId || saved.request_id === state.requestId) ? saved : undefined;
   const failed = state.paused_from_stage === 'Testing' && report?.status === 'failed';
   const kind = (failed ? report.failure_kind : state.qa) ?? 'blocked';
@@ -341,21 +345,11 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       await ctx.recordSession?.(runtime.kind, output.sessionId);
     }
     if (output.exitCode !== 0 || output.timedOut || output.aborted || !output.fileOut) throw new Error(`${stage} runtime failed`);
-    const trimmed = output.fileOut.trim();
-    let body;
-    try { body = JSON.parse(trimmed); }
-    catch {
-      const blocks = [...trimmed.matchAll(/```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```/gu)];
-      const block = blocks[0]!;
-      const otherFence = /^ {0,3}(?:`{3,}[^`\r\n]*|~{3,}[^\r\n]*)\r?$/mu;
-      if (blocks.length !== 1 || otherFence.test(trimmed.slice(0, block.index)) ||
-          otherFence.test(trimmed.slice(block.index + block[0].length))) {
-        throw new Error(`${stage} File-Out requires valid JSON or exactly one JSON code fence`);
-      }
-      body = JSON.parse(block[1]!);
-    }
-    return { body, identity, sessionId: output.sessionId, surface };
+    const parsed = parseJsonOutput(output.fileOut);
+    if (!parsed.ok) throw new Error(`${stage} File-Out requires valid JSON or exactly one JSON code fence`);
+    return { body: parsed.value as any, identity, sessionId: output.sessionId, surface };
   };
+  const mrRef = () => activeMrIid ? String(activeMrIid) : undefined;
   const taskBranchForOrca = () => activeWorkBranch ?? (backend instanceof GitLabTaskBackend ? backend.canonicalWorkBranch(approved.id, approved.task) : undefined);
   const edit = async (ctx: DeliveryContext, stage: 'develop' | 'fix', profile: string, paths: readonly string[]) => {
     editedInRun = true;
@@ -366,8 +360,8 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       runtime: prof ? config.runtimes[prof.runtime]?.kind : undefined, model: prof?.model,
     });
     const bridge = getOrca(ctx.runId);
-    await bridge.onRunStart({ devLabel: modelTag, taskBranch: taskBranchForOrca(), baseSha: ctx.candidateSha, issueRef, mrRef: activeMrIid ? String(activeMrIid) : undefined });
-    await bridge.onWorktreeActive(ctx.cwd, stage === 'fix' ? 'fix' : 'dev', modelTag, issueRef, activeMrIid ? String(activeMrIid) : undefined);
+    await bridge.onRunStart({ devLabel: modelTag, taskBranch: taskBranchForOrca(), baseSha: ctx.candidateSha, issueRef, mrRef: mrRef() });
+    await bridge.onWorktreeActive(ctx.cwd, stage === 'fix' ? 'fix' : 'dev', modelTag, issueRef, mrRef());
     if (backend instanceof GitLabTaskBackend) {
       await backend.setStage(approved.id, 'stage:in-dev', { claimHost: hostTag, signal: ctx.signal });
       await backend.postReply(approved.id, stage === 'fix' ? 'claim_fix' : 'claim_dev',
@@ -407,7 +401,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         const devHost = ctx.developer?.actual_host ?? hostname();
         const devModelStr = ctx.developer ? `${ctx.developer.actual_runtime}:${ctx.developer.actual_model}` : recipe.developProfile;
         const selfCmdLine = backend.redact(formatCommandSpec(devTarget, recipe.selfCheckCommand));
-        const telemetry = JSON.parse(await store.readArtifact(ctx.runId, 'telemetry.json') ?? 'null') as RunTelemetry | null;
+        const telemetry = await readJsonArtifact<RunTelemetry>(store, ctx.runId, 'telemetry.json');
         const lastSelf = [...(telemetry?.checks ?? [])].reverse().find(c => c.commandId === recipe.selfCheckCommand);
         const mrDesc = [
           '## 关联任务', `Refs #${approved.id}`, '', '## 变更摘要',
@@ -426,12 +420,10 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
           description: mrDesc, signal: ctx.signal,
         });
         activeMrIid = mr.iid;
-        const persistedRaw = await store.readArtifact(ctx.runId, 'local-recipe.json');
-        if (persistedRaw) {
-          const persisted = JSON.parse(persistedRaw) as SavedRecipe;
+        const persisted = await readJsonArtifact<SavedRecipe>(store, ctx.runId, 'local-recipe.json');
+        if (persisted) {
           await ctx.lease.fenced(() => store.writeArtifact(ctx.runId, 'local-recipe.json', JSON.stringify({
-            ...persisted,
-            recipe: { ...persisted.recipe, baseSha, baseBranch, targetBranch, workBranch: branchName, mrIid: activeMrIid },
+            ...persisted, recipe: { ...persisted.recipe, baseSha, baseBranch, targetBranch, workBranch: branchName, mrIid: activeMrIid },
           })));
         }
         await backend.updateHandoffRouting(approved.id, {
@@ -452,7 +444,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         ].join('\n'), ctx.signal);
       }
       await store.appendTranscript(ctx.runId, { type: 'workflow', text: `[stage:ReadyForTest] ${recipe.planKey} · ${shortSha} -> QA ${qaLabel}` });
-      await getOrca(ctx.runId).onHandoffReady({ workBranch: activeWorkBranch, shortSha, qaLabel, issueRef, mrRef: activeMrIid ? String(activeMrIid) : undefined });
+      await getOrca(ctx.runId).onHandoffReady({ workBranch: activeWorkBranch, shortSha, qaLabel, issueRef, mrRef: mrRef() });
     },
     async check(ctx, command, clientId) {
       const isSelf = ctx.stage === 'SelfChecking', activeExec = isSelf ? devExecutor : qaExecutor, activeTarget = isSelf ? devTarget : qaTarget;
@@ -512,9 +504,9 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         runtime: config.runtimes[qaProfile.runtime]?.kind, model: qaProfile.model });
       const bridge = getOrca(ctx.runId);
       await bridge.onRunStart({ devLabel: `${ctx.handoff.actual_runtime}:${ctx.handoff.actual_model}`,
-        taskBranch: taskBranchForOrca(), baseSha: ctx.candidateSha, issueRef, mrRef: activeMrIid ? String(activeMrIid) : undefined });
+        taskBranch: taskBranchForOrca(), baseSha: ctx.candidateSha, issueRef, mrRef: mrRef() });
       await bridge.syncWorktreeHead(ctx.candidateSha);
-      await bridge.onWorktreeActive(ctx.cwd, 'qa', qaLabel, issueRef, activeMrIid ? String(activeMrIid) : undefined);
+      await bridge.onWorktreeActive(ctx.cwd, 'qa', qaLabel, issueRef, mrRef());
       if (backend instanceof GitLabTaskBackend) {
         await backend.setStage(approved.id, 'stage:in-test', { claimHost: hostTag, signal: ctx.signal });
         await backend.postReply(approved.id, 'claim_test', `认领｜独立测试｜${hostTag}/${qaLabel}｜核验候选 ${ctx.candidateSha}`, ctx.signal);
@@ -594,21 +586,19 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       const devLabel = state.developer ? `${state.developer.actual_runtime}:${state.developer.actual_model}` : recipe.developProfile;
       await getOrca(runId).onRunSettled({
         stage: state.stage, qa: state.qa, devLabel, qaLabel, candidateSha: state.candidateSha,
-        issueRef, mrRef: activeMrIid ? String(activeMrIid) : undefined, changedFiles: changed,
+        issueRef, mrRef: mrRef(), changedFiles: changed,
       });
       try {
-        const telemetry = JSON.parse(await store.readArtifact(runId, 'telemetry.json') ?? 'null') as RunTelemetry | null;
-        const prior = await store.readArtifact(runId, 'run-summary.md');
+        const [telemetry, prior] = await Promise.all([readJsonArtifact<RunTelemetry>(store, runId, 'telemetry.json'), store.readArtifact(runId, 'run-summary.md')]);
         if (telemetry && prior && !prior.includes('## Telemetry')) {
-          const lines = [
+          await store.writeArtifact(runId, 'run-summary.md', [
             prior.trimEnd(), '', '## Telemetry', `- Topology: ${topologySummary}`,
             ...telemetry.stages.map(s => `- Stage ${s.stage} (${s.surface}): ${s.runtime}:${s.model} in ${(s.durationMs / 1000).toFixed(1)}s${s.sessionId ? ` [${s.sessionId}]` : ''}`),
             ...telemetry.checks.map(c => `- Check ${c.commandId} (${c.stage}): exit=${c.exitCode ?? '?'} in ${(c.durationMs / 1000).toFixed(1)}s${c.tapSummary ? ` (${c.tapSummary})` : ''}`),
             ...(state.productFixes + state.testFixes > 0 && state.stage === 'AwaitingMerge'
               ? ['- Compound tip: repairs occurred; consider capturing reusable insight via `project-compound` in `docs/solutions/`.'] : []),
             '',
-          ];
-          await store.writeArtifact(runId, 'run-summary.md', lines.join('\n'));
+          ].join('\n'));
         }
       } catch { /* non-fatal summary enrichment */ }
     },

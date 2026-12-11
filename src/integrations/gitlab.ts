@@ -179,40 +179,29 @@ const local = ({ id, approval, task, stage }: Entry): LocalTask => ({ id, approv
 const stages = (issue: Issue) => issue.labels.filter(label => label.startsWith('stage:'));
 const issuePath = (iid: string | number) => 'issues/' + gitlabId(iid);
 
-const stageLabelSpecs: readonly { name: string; color: string; description: string }[] = [
-  { name: 'stage:backlog', color: '#94A3B8', description: '已登记到任务清单，暂不开工（支持批量录入）' },
-  { name: 'stage:ready-dev', color: '#3B82F6', description: '已明确目标与验收条件，可安排开发' },
-  { name: 'stage:in-dev', color: '#6366F1', description: '正在隔离工作区开发中（配合 claimed:*）' },
-  { name: 'stage:ready-test', color: '#F59E0B', description: '开发已推送候选分支与 40 位 SHA，等待独立测试' },
-  { name: 'stage:in-test', color: '#D97706', description: '正在独立只读测试验收中（配合 claimed:*）' },
-  { name: 'stage:rework', color: '#EF4444', description: '独立测试打回待返修（优先级高于普通新单）' },
-  { name: 'stage:ready-merge', color: '#10B981', description: '独立测试通过，等待维护人复核并合并' },
-  { name: 'stage:done', color: '#059669', description: '已完成合并与验收收尾' },
-  { name: 'stage:blocked', color: '#64748B', description: '设计冲突、环境阻塞或返修超限，暂停待人工处理' },
-];
-const extraLabelSpecs: readonly { name: string; color: string; description: string }[] = [
-  { name: 'prio:p0', color: '#DC2626', description: '紧急阻塞（阻断测试环境、核心主流程或交付）' },
-  { name: 'prio:p1', color: '#EA580C', description: '高优先级（当前批次必须完成）' },
-  { name: 'prio:p2', color: '#2563EB', description: '常规排期（默认）' },
-  { name: 'prio:p3', color: '#6B7280', description: '低优先级 / 顺手优化' },
-  { name: 'type:feat', color: '#7C3AED', description: '新功能需求（完整设计→开发→独立验收闭环）' },
-  { name: 'type:fix', color: '#E11D48', description: '缺陷修复（Bug 快捷流→独立复验）' },
-  { name: 'type:test-only', color: '#0D9488', description: '纯验证/排查路径' },
-  { name: 'type:chore', color: '#475569', description: '配置/文档/重构任务' },
-  { name: 'claimed:mac', color: '#14B8A6', description: '当前由 Mac 认领锁定（交接或阻塞时移除）' },
-  { name: 'claimed:win', color: '#0891B2', description: '当前由 Windows 认领锁定（交接或阻塞时移除）' },
-  { name: 'claimed:linux', color: '#0E7490', description: '当前由 Linux 认领锁定（交接或阻塞时移除）' },
-];
-
-function validOptionalBranch(value: unknown): value is string | undefined {
-  if (value === undefined) return true;
-  if (typeof value !== 'string') return false;
-  if (value === '') return true;
-  assertSafeBranchName(value);
-  return true;
-}
-
-const optStr = (value: unknown): unknown => value === '' ? undefined : value;
+const toSpecs = (rows: readonly [string, string, string][]) => rows.map(([name, color, description]) => ({ name, color, description }));
+const stageLabelSpecs = toSpecs([
+  ['stage:backlog', '#94A3B8', '已登记到任务清单，暂不开工（支持批量录入）'],
+  ['stage:ready-dev', '#3B82F6', '已明确目标与验收条件，可安排开发'],
+  ['stage:in-dev', '#6366F1', '正在隔离工作区开发中（配合 claimed:*）'],
+  ['stage:ready-test', '#F59E0B', '开发已推送候选分支与 40 位 SHA，等待独立测试'],
+  ['stage:in-test', '#D97706', '正在独立只读测试验收中（配合 claimed:*）'],
+  ['stage:rework', '#EF4444', '独立测试打回待返修（优先级高于普通新单）'],
+  ['stage:ready-merge', '#10B981', '独立测试通过，等待维护人复核并合并'],
+  ['stage:done', '#059669', '已完成合并与验收收尾'],
+  ['stage:blocked', '#64748B', '设计冲突、环境阻塞或返修超限，暂停待人工处理'],
+]);
+const extraLabelSpecs = toSpecs([
+  ['prio:p0', '#DC2626', '紧急阻塞（阻断测试环境、核心主流程或交付）'], ['prio:p1', '#EA580C', '高优先级（当前批次必须完成）'],
+  ['prio:p2', '#2563EB', '常规排期（默认）'], ['prio:p3', '#6B7280', '低优先级 / 顺手优化'],
+  ['type:feat', '#7C3AED', '新功能需求（完整设计→开发→独立验收闭环）'], ['type:fix', '#E11D48', '缺陷修复（Bug 快捷流→独立复验）'],
+  ['type:test-only', '#0D9488', '纯验证/排查路径'], ['type:chore', '#475569', '配置/文档/重构任务'],
+  ['claimed:mac', '#14B8A6', '当前由 Mac 认领锁定（交接或阻塞时移除）'],
+  ['claimed:win', '#0891B2', '当前由 Windows 认领锁定（交接或阻塞时移除）'],
+  ['claimed:linux', '#0E7490', '当前由 Linux 认领锁定（交接或阻塞时移除）'],
+]);
+const validOptionalBranch = (v: unknown): v is string | undefined =>
+  v === undefined || (typeof v === 'string' && (v === '' || (assertSafeBranchName(v), true)));
 
 export function parseIssueHandoffHeader(description: string): Record<string, unknown> | undefined {
   const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(description);
@@ -470,21 +459,15 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     return item;
   }
   async markDone(planKey: string, options?: { close?: boolean }): Promise<void> {
-    const items = [...(await this.index()).values()];
-    const done = items.find(item => item.task.plan_key === planKey && item.stage === 'stage:done');
+    const done = [...(await this.index()).values()].find(item => item.task.plan_key === planKey && item.stage === 'stage:done');
     if (done) {
       await this.assertPublished(done, done.issue);
-      if (options?.close || this.config.close_issue_on_done) {
-        await this.setStage(done.id, 'stage:done', { claimHost: null, close: true });
-      }
+      if (options?.close || this.config.close_issue_on_done) await this.setStage(done.id, 'stage:done', { claimHost: null, close: true });
       return;
     }
     const current = await this.assertReady(planKey);
-    if (!options?.close && this.config.post_merge_stage) {
-      await this.setStage(current.id, this.config.post_merge_stage, { claimHost: null });
-      return;
-    }
-    await this.setStage(current.id, 'stage:done', { claimHost: null, close: Boolean(options?.close ?? this.config.close_issue_on_done) });
+    const stage = !options?.close && this.config.post_merge_stage ? this.config.post_merge_stage : 'stage:done';
+    await this.setStage(current.id, stage, { claimHost: null, ...(stage === 'stage:done' ? { close: Boolean(options?.close ?? this.config.close_issue_on_done) } : {}) });
   }
 
   async nextBoardTask(options?: { role?: 'all' | 'dev' | 'qa'; host?: string; signal?: AbortSignal }): Promise<{
@@ -668,36 +651,28 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         name: `claimed:${hostTag}`, color: '#0891B2', description: `当前由 ${hostTag} 认领锁定（交接或阻塞时移除）`,
       }]),
     ];
-    const existing = await this.pages<Label>('labels', options?.signal);
-    const byName = new Map(existing.map(label => [label.name, label]));
-    const createdLabels: string[] = [];
-    const updatedLabels: string[] = [];
+    const byName = new Map((await this.pages<Label>('labels', options?.signal)).map(label => [label.name, label]));
+    const createdLabels: string[] = [], updatedLabels: string[] = [], addedLists: string[] = [];
     for (const spec of desiredLabels) {
       const prior = byName.get(spec.name);
       if (!prior) {
-        const created = await this.request<Label>('labels', { method: 'POST', signal: options?.signal, body: spec });
-        byName.set(spec.name, created);
+        byName.set(spec.name, await this.request<Label>('labels', { method: 'POST', signal: options?.signal, body: spec }));
         createdLabels.push(spec.name);
       } else if ((prior.color ?? '').toLowerCase() === '#6699cc' || !prior.description?.trim()) {
-        const updated = await this.request<Label>(`labels/${gitlabId(prior.id)}`, {
+        byName.set(spec.name, await this.request<Label>(`labels/${gitlabId(prior.id)}`, {
           method: 'PUT', signal: options?.signal, body: { color: spec.color, description: spec.description },
-        });
-        byName.set(spec.name, updated);
+        }));
         updatedLabels.push(spec.name);
       }
     }
     const boards = await this.pages<Board>('boards', options?.signal);
     let board = (options?.boardName ? boards.find(entry => entry.name === options.boardName) : undefined) ?? boards[0];
-    if (!board) {
-      board = await this.request<Board>('boards', { method: 'POST', signal: options?.signal, body: { name: options?.boardName ?? '研发看板' } });
-    } else if (options?.boardName && board.name !== options.boardName) {
-      try {
-        const renamed = await this.request<Board>(`boards/${gitlabId(board.id)}`, { method: 'PUT', signal: options?.signal, body: { name: options.boardName } });
-        if (renamed?.name) board.name = renamed.name;
-      } catch { /* Older GitLab CE builds may disallow board rename via REST */ }
+    if (!board) board = await this.request<Board>('boards', { method: 'POST', signal: options?.signal, body: { name: options?.boardName ?? '研发看板' } });
+    else if (options?.boardName && board.name !== options.boardName) {
+      const renamed = await this.request<Board>(`boards/${gitlabId(board.id)}`, { method: 'PUT', signal: options?.signal, body: { name: options.boardName } }).catch(() => undefined);
+      if (renamed?.name) board.name = renamed.name;
     }
     const listed = new Set((board.lists ?? []).map(list => list.label?.name).filter((name): name is string => Boolean(name)));
-    const addedLists: string[] = [];
     for (const spec of stagesOrder) {
       const label = byName.get(spec.name);
       if (listed.has(spec.name) || !label) continue;
