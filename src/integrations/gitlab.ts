@@ -14,7 +14,7 @@ export interface GitLabConfig {
   api_base_url: string; project_id: number | string; token_env: string; timeout_ms?: number; allow_insecure_http?: boolean;
   remote?: string; base_branch?: string; target_branch?: string; auto_mr?: boolean; remove_source_branch?: boolean;
   post_merge_stage?: `stage:${string}`; close_issue_on_done?: boolean; require_different_host?: boolean; host_label?: string;
-  trust_issue_authors?: boolean; auto_classify_labels?: boolean;
+  trust_issue_authors?: boolean; auto_classify_labels?: boolean; stack_on_ready_merge?: boolean;
 }
 type RequestOptions = { method?: 'GET' | 'POST' | 'PUT'; body?: unknown; signal?: AbortSignal; maxBytes?: number };
 export class GitLabHttpError extends Error {
@@ -40,7 +40,7 @@ export function defaultHostLabel(configured?: string): string {
 const gitlabConfigKeys = [
   'api_base_url', 'project_id', 'token_env', 'timeout_ms', 'allow_insecure_http', 'remote', 'base_branch',
   'target_branch', 'auto_mr', 'remove_source_branch', 'post_merge_stage', 'close_issue_on_done',
-  'require_different_host', 'host_label', 'trust_issue_authors', 'auto_classify_labels',
+  'require_different_host', 'host_label', 'trust_issue_authors', 'auto_classify_labels', 'stack_on_ready_merge',
 ] as const;
 
 export class GitLabClient {
@@ -445,18 +445,61 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     return item;
   }
   async get(planKey: string) { const item = await this.getEntry(planKey); return item ? local(item) : undefined; }
+  private isDepMerged(stage: string): boolean {
+    return stage === 'stage:done' || (this.config.stack_on_ready_merge === true && Boolean(this.config.post_merge_stage) && stage === this.config.post_merge_stage);
+  }
+  private isStackParent(entry: Entry | undefined): entry is Entry {
+    return Boolean(entry && entry.stage === 'stage:ready-merge' && entry.routing.work_branch && exact(sha, entry.routing.candidate_sha));
+  }
   async assertReady(planKey: string) {
-    const items = [...(await this.index()).values()];
+    const items = [...(await this.index()).values()], byKey = new Map(items.map(entry => [entry.task.plan_key, entry]));
     const tasks = items.map(local);
     const allowed = (stage: string) => active.has(stage) || (Boolean(this.config.post_merge_stage) && stage === this.config.post_merge_stage);
-    const item = ready(tasks, planKey, allowed);
-    const matched = items.find(entry => entry.task.plan_key === planKey)!;
+    const stacked = this.config.stack_on_ready_merge === true;
+    const depReady = stacked ? (dep: LocalTask) => {
+      const entry = byKey.get(dep.task.plan_key);
+      return this.isDepMerged(dep.stage) || this.isStackParent(entry);
+    } : undefined;
+    const item = ready(tasks, planKey, allowed, depReady);
+    const matched = byKey.get(planKey)!;
     await this.assertPublished(item, matched.issue);
+    let unmergedParents = 0;
     for (const dependency of item.task.depends_on) {
-      const depEntry = items.find(entry => entry.task.plan_key === dependency)!;
+      const depEntry = byKey.get(dependency)!;
       await this.assertPublished(local(depEntry), depEntry.issue);
+      if (stacked && !this.isDepMerged(depEntry.stage)) unmergedParents++;
     }
+    if (stacked && unmergedParents > 1) throw new Error(`Task ${planKey} cannot stack on multiple unmerged dependencies`);
     return item;
+  }
+  async resolveStackBase(planKey: string): Promise<{
+    baseBranch: string; targetBranch: string; baseSha: string; parentPlanKey: string; parentMrIid?: number;
+  } | undefined> {
+    if (this.config.stack_on_ready_merge !== true) return undefined;
+    const byKey = await this.index(), entry = byKey.get(planKey);
+    if (!entry) return undefined;
+    const unmerged = entry.task.depends_on.map(dep => byKey.get(dep)).filter((d): d is Entry => Boolean(d && !this.isDepMerged(d.stage)));
+    if (!unmerged.length) return undefined;
+    if (unmerged.length > 1) throw new Error(`Task ${planKey} cannot stack on multiple unmerged dependencies`);
+    const parent = unmerged[0]!, parentKey = parent.task.plan_key;
+    if (!this.isStackParent(parent)) throw new Error(`Task ${planKey} is waiting on ${parentKey}`);
+    await this.assertPublished(local(parent), parent.issue);
+    assertSafeBranchName(parent.routing.work_branch!);
+    return {
+      baseBranch: parent.routing.work_branch!, targetBranch: parent.routing.work_branch!,
+      baseSha: parent.routing.candidate_sha!, parentPlanKey: parent.task.plan_key,
+      ...(parent.routing.mr_iid ? { parentMrIid: parent.routing.mr_iid } : {}),
+    };
+  }
+  async assertDependenciesMerged(planKey: string): Promise<void> {
+    const byKey = await this.index(), entry = byKey.get(planKey);
+    if (!entry) throw new Error(`Unknown task: ${planKey}`);
+    for (const dep of entry.task.depends_on) {
+      const depEntry = byKey.get(dep);
+      if (!depEntry || !this.isDepMerged(depEntry.stage)) {
+        throw new Error(`Upstream dependency ${dep} must be merged before ${planKey}`);
+      }
+    }
   }
   async markDone(planKey: string, options?: { close?: boolean }): Promise<void> {
     const done = [...(await this.index()).values()].find(item => item.task.plan_key === planKey && item.stage === 'stage:done');
@@ -483,7 +526,16 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       if (entry.issue.state === 'closed' || entry.issue.labels.some(l => l.startsWith('claimed:')) || !(entry.stage in stageRank)) return false;
       if ((role === 'qa' && entry.stage !== 'stage:ready-test') || (role === 'dev' && entry.stage !== 'stage:rework' && entry.stage !== 'stage:ready-dev')) return false;
       if (this.config.require_different_host && entry.stage === 'stage:ready-test' && entry.routing.last_dev_host === hostTag) return false;
-      return entry.task.depends_on.every(dep => byKey.get(dep)?.stage === 'stage:done');
+      const deps = entry.task.depends_on.map(dep => byKey.get(dep));
+      if (this.config.stack_on_ready_merge !== true) return deps.every(d => d?.stage === 'stage:done');
+      let unmergedParents = 0;
+      for (const dep of deps) {
+        if (!dep) return false;
+        if (this.isDepMerged(dep.stage)) continue;
+        if (!this.isStackParent(dep)) return false;
+        if (++unmergedParents > 1) return false;
+      }
+      return true;
     }).sort((a, b) => (stageRank[a.stage]! - stageRank[b.stage]!) || ((prioRank[getPriority(a)] ?? 2) - (prioRank[getPriority(b)] ?? 2)) || (Number(a.id) - Number(b.id)));
     const winner = candidates[0];
     if (!winner) return undefined;
@@ -721,13 +773,21 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       body: { body: `<!-- workflow-dispatcher:reply kind=${kind} -->\n${this.redact(text)}` } });
   }
 
-  async getMergeRequestStatus(iid: string | number, signal?: AbortSignal): Promise<{ headSha: string; state: string }> {
-    const mr = await this.request<{ diff_refs?: { head_sha?: string }; sha?: string; state?: string }>(
+  async retargetMergeRequest(iid: string | number, targetBranch: string, signal?: AbortSignal): Promise<void> {
+    assertSafeBranchName(targetBranch);
+    await this.request(`merge_requests/${gitlabId(iid)}`, { method: 'PUT', signal, body: { target_branch: targetBranch } });
+  }
+
+  async getMergeRequestStatus(iid: string | number, signal?: AbortSignal): Promise<{ headSha: string; state: string; targetBranch?: string }> {
+    const mr = await this.request<{ diff_refs?: { head_sha?: string }; sha?: string; state?: string; target_branch?: string }>(
       'merge_requests/' + gitlabId(iid), { signal });
     // GitLab can populate diff_refs asynchronously after the current MR SHA changes.
     const head = mr.sha ?? mr.diff_refs?.head_sha;
     if (!exact(sha, head)) throw new Error('Invalid GitLab merge request head SHA');
-    return { headSha: head, state: exact(/^[a-z][a-z0-9_-]{0,31}$/, mr.state) ? mr.state : 'unknown' };
+    return {
+      headSha: head, state: exact(/^[a-z][a-z0-9_-]{0,31}$/, mr.state) ? mr.state : 'unknown',
+      ...(typeof mr.target_branch === 'string' && mr.target_branch ? { targetBranch: mr.target_branch } : {}),
+    };
   }
 
   async getMergeRequestHeadSha(iid: string | number, signal?: AbortSignal): Promise<string> {

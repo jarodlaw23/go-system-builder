@@ -12,6 +12,8 @@
     "default_profile": { "$ref": "#/definitions/key" },
     "dispatcher_host": { "$ref": "#/definitions/text" },
     "auto_fix": { "type": "boolean" },
+    "stage_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 7200000 },
+    "check_timeout_ms": { "type": "integer", "minimum": 5000, "maximum": 1800000 },
     "keep_skills": {
       "type": "array",
       "uniqueItems": true,
@@ -185,7 +187,8 @@
         "require_different_host": { "type": "boolean" },
         "host_label": { "type": "string", "maxLength": 32, "pattern": "^[a-z0-9][a-z0-9_-]*$(?![\\s\\S])" },
         "trust_issue_authors": { "type": "boolean" },
-        "auto_classify_labels": { "type": "boolean" }
+        "auto_classify_labels": { "type": "boolean" },
+        "stack_on_ready_merge": { "type": "boolean" }
       },
       "if": {
         "properties": { "api_base_url": { "type": "string", "pattern": "^http://(?!(?:127\\.0\\.0\\.1|localhost)(?:[:/]|$))" } }

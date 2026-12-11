@@ -19,7 +19,7 @@ import type { ExecutionRequest, ExecutionTarget, RemoteStatus } from '../executo
 import { GitLabTaskBackend, defaultHostLabel, type GitLabRouting } from '../integrations/gitlab.js';
 import { SSHExecutor } from '../executors/ssh.js';
 import { LocalExecutor } from '../executors/local.js';
-import { currentBranch, git, gitDiffEntries, headSha, pushCandidateBranch, resolveCommit } from '../integrations/git.js';
+import { currentBranch, git, gitDiffEntries, gitNetwork, headSha, pushCandidateBranch, resolveCommit } from '../integrations/git.js';
 import { OrcaBridge, parseJsonOutput } from '../integrations/orca.js';
 import { LocalTaskBackend, type DesignApproval, type TaskSpec } from '../integrations/task-backend.js';
 
@@ -31,6 +31,24 @@ export interface DeliveryRecipe { planKey: string; developProfile: string; testP
 type StageTelemetry = { stage: 'develop' | 'fix' | 'test'; runtime: string; model: string; host: string; durationMs: number; surface: 'orca-chat' | 'headless'; sessionId?: string };
 type CheckTelemetry = { commandId: string; commandLine: string; stage: string; exitCode: number | null; durationMs: number; tapSummary?: string; evidenceRef?: string };
 type RunTelemetry = { stages: StageTelemetry[]; checks: CheckTelemetry[] };
+
+export const DEFAULT_STAGE_TIMEOUT_MS = 3_600_000;
+export const DEFAULT_CHECK_TIMEOUT_MS = 300_000;
+export const MAX_QA_SUPPLEMENT_ROUNDS = 3;
+
+function resolveTimeoutMs(
+  envName: string, configured: number | undefined, fallback: number, min: number, max: number,
+): number {
+  const rawEnv = process.env[envName];
+  if (rawEnv !== undefined && rawEnv.trim() !== '') {
+    const parsed = Number(rawEnv);
+    if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+      throw new Error(`Invalid ${envName}: expected integer between ${min} and ${max}`);
+    }
+    return parsed;
+  }
+  return configured ?? fallback;
+}
 
 const readJsonArtifact = async <T>(store: FileStateStore, runId: string, name: string): Promise<T | null> => {
   try { return JSON.parse(await store.readArtifact(runId, name) ?? 'null') as T | null; } catch { return null; }
@@ -97,7 +115,10 @@ export function deriveDeliveryRecipe(
     const ids = Object.keys(qaTarget.commands).filter(id => id !== 'preflight');
     if (!ids.length) throw new Error('Zero-glue delivery requires at least one non-preflight check command');
     selfCheckCommand = pickSelf(ids[0]!);
-    fixedCheckCommands = [['fixed-e2e', 'e2e'].find(id => ids.includes(id)) ?? selfCheckCommand];
+    const declared = [...new Set((entry?.task.acceptance ?? [])
+      .map(ac => ac.command).filter((c): c is string => typeof c === 'string' && c !== 'preflight' && ids.includes(c)))];
+    const baseFixed = ['fixed-e2e', 'e2e'].find(id => ids.includes(id)) ?? selfCheckCommand;
+    fixedCheckCommands = [...new Set([baseFixed, ...declared])];
     supplementCommands = ids.filter(id => !fixedCheckCommands.includes(id));
   } else if (qaTarget.kind === 'gitlab-ci' || qaTarget.kind === 'ssh') {
     selfCheckCommand = pickSelf(qaTarget.kind === 'gitlab-ci' ? 'ci-verify' : 'self-check');
@@ -239,10 +260,20 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     throw new Error('A local mergeRef must start with refs/heads/');
   }
   const remote = config.gitlab?.remote ?? 'origin';
-  const baseRef = recipe.baseSha ?? config.gitlab?.base_branch ?? 'HEAD';
-  const baseSha = await resolveCommit(repo, baseRef).catch(error => recipe.baseSha === undefined && config.gitlab?.base_branch
-    ? resolveCommit(repo, `refs/remotes/${remote}/${config.gitlab.base_branch}`) : Promise.reject(error));
   const approved = await backend.assertReady(recipe.planKey);
+  const stack = backend instanceof GitLabTaskBackend && config.gitlab?.stack_on_ready_merge && recipe.baseSha === undefined
+    ? await backend.resolveStackBase(recipe.planKey) : undefined;
+  const baseRef = recipe.baseSha ?? stack?.baseSha ?? config.gitlab?.base_branch ?? 'HEAD';
+  const baseSha = await resolveCommit(repo, baseRef).catch(async error => {
+    if (stack) {
+      await gitNetwork(repo, ['fetch', '--no-tags', remote, stack.baseBranch]);
+      return resolveCommit(repo, stack.baseSha);
+    }
+    if (recipe.baseSha === undefined && config.gitlab?.base_branch) {
+      return resolveCommit(repo, `refs/remotes/${remote}/${config.gitlab.base_branch}`);
+    }
+    throw error;
+  });
   const issueEntry = backend instanceof GitLabTaskBackend && (recipe.mrIid === undefined || recipe.workBranch === undefined)
     ? await backend.getEntry(recipe.planKey) : undefined;
   let activeMrIid = recipe.mrIid ?? (issueEntry?.routing.mr_iid ?? undefined);
@@ -268,8 +299,14 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     (['prepare', 'verify_identity', 'reset_data', 'teardown'] as const).map(stage => [
       stage, { binary_path: environment[stage].command, args: environment[stage].args },
     ])) });
+  const checkTimeoutMs = resolveTimeoutMs(
+    'AGENT_WORKFLOW_CHECK_TIMEOUT_MS', config.check_timeout_ms, DEFAULT_CHECK_TIMEOUT_MS, 5_000, 1_800_000,
+  );
+  const stageTimeoutMs = resolveTimeoutMs(
+    'AGENT_WORKFLOW_STAGE_TIMEOUT_MS', config.stage_timeout_ms, DEFAULT_STAGE_TIMEOUT_MS, 10_000, 7_200_000,
+  );
   const connection = (ctx: DeliveryContext, commandId: string, clientRequestId: string) => ({
-    projectRoot: ctx.cwd, commandId, candidateSha: ctx.candidateSha, clientRequestId, timeoutMs: 90_000, signal: ctx.signal,
+    projectRoot: ctx.cwd, commandId, candidateSha: ctx.candidateSha, clientRequestId, timeoutMs: checkTimeoutMs, signal: ctx.signal,
   });
   const invoke = async (ctx: DeliveryContext, profileName: string, stage: 'develop' | 'fix' | 'test',
     directives: object, allowedPaths: readonly string[]) => {
@@ -319,10 +356,13 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         stage, runtimeKind: runtime.kind as 'codex' | 'claude' | 'agy', model: profile.model,
         task: ctx.task, approval: ctx.approval, candidateSha: ctx.candidateSha,
         persistSession: profile.persist_session, promptPayload: prompt, allowedPaths, targetCwd: ctx.cwd,
-        timeoutMs: 540_000, signal: ctx.signal,
+        timeoutMs: stageTimeoutMs, signal: ctx.signal,
         onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
       }) : undefined;
-      if (chatOut) {
+      if (chatOut?.timedOut) {
+        surface = 'orca-chat';
+        output = { exitCode: null, timedOut: true, aborted: false, sessionId: chatOut.sessionId };
+      } else if (chatOut) {
         surface = 'orca-chat';
         output = { exitCode: 0, timedOut: false, aborted: false, fileOut: chatOut.fileOut, sessionId: chatOut.sessionId };
       } else {
@@ -331,7 +371,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
           persistSession: profile.persist_session,
           onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
           worktreeRoot: ctx.cwd, outputPath: resolve(ctx.cwd, 'file-out.json'),
-          timeoutMs: 540_000, signal: ctx.signal,
+          timeoutMs: stageTimeoutMs, signal: ctx.signal,
         });
       }
     } finally {
@@ -344,7 +384,8 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     if (profile.persist_session && output.sessionId && !output.sessionId.startsWith('orca:')) {
       await ctx.recordSession?.(runtime.kind, output.sessionId);
     }
-    if (output.exitCode !== 0 || output.timedOut || output.aborted || !output.fileOut) throw new Error(`${stage} runtime failed`);
+    if (output.timedOut) throw new Error(`${stage} runtime timed out`);
+    if (output.exitCode !== 0 || output.aborted || !output.fileOut) throw new Error(`${stage} runtime failed`);
     const parsed = parseJsonOutput(output.fileOut);
     if (!parsed.ok) throw new Error(`${stage} File-Out requires valid JSON or exactly one JSON code fence`);
     return { body: parsed.value as any, identity, sessionId: output.sessionId, surface };
@@ -393,8 +434,8 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       const shortSha = ctx.candidateSha.slice(0, 8);
       if (backend instanceof GitLabTaskBackend && (editedInRun || (ctx.task.task_mode !== 'test_only' && !activeMrIid))) {
         const branchName = activeWorkBranch ?? backend.canonicalWorkBranch(approved.id, ctx.task);
-        const targetBranch = recipe.targetBranch ?? config.gitlab?.target_branch ?? (await currentBranch(repo)) ?? 'main';
-        const baseBranch = recipe.baseBranch ?? config.gitlab?.base_branch ?? targetBranch;
+        const targetBranch = stack?.targetBranch ?? recipe.targetBranch ?? config.gitlab?.target_branch ?? (await currentBranch(repo)) ?? 'main';
+        const baseBranch = stack?.baseBranch ?? recipe.baseBranch ?? config.gitlab?.base_branch ?? targetBranch;
         await pushCandidateBranch(repo, { remote, candidateSha: ctx.candidateSha, branch: branchName, signal: ctx.signal });
         activeWorkBranch = branchName;
         const changedFiles = (await gitDiffEntries(repo, baseSha, ctx.candidateSha).catch(() => [])).map(entry => entry.path);
@@ -407,6 +448,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
           '## 关联任务', `Refs #${approved.id}`, '', '## 变更摘要',
           `- **计划键**：\`${ctx.task.plan_key}\`（设计基线 \`${ctx.approval.designRef}\` @ \`${ctx.approval.specRevision.slice(0, 8)}\`）`,
           `- **工作分支 → 目标分支**：\`${branchName}\` → \`${targetBranch}\``, `- **最新完整 SHA**：\`${ctx.candidateSha}\``,
+          ...(stack ? [`- **堆叠上游**：\`${stack.parentPlanKey}\`${stack.parentMrIid ? ` (!${stack.parentMrIid})` : ''} · \`${stack.baseBranch}\`（须先合并上游 MR 再合本单）`] : []),
           `- **开发端**：\`${hostTag}\` (${devHost}) / \`${devModelStr}\``,
           ...(changedFiles.length ? ['- **变更文件**：', ...changedFiles.slice(0, 20).map(file => `  - \`${file}\``)] : []),
           '', '## 自测与检查', `- 自测命令 \`${recipe.selfCheckCommand}\` (\`${selfCmdLine}\`) → \`PASS\``,
@@ -544,7 +586,10 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
             'For each passing AC copy producer and evidence_ref verbatim from its receipt. Omit failure_kind on a pass. ' +
             'Use JSON booleans for executed. For an unexecuted AC use skipped or not_run and a null evidence_ref.' +
             (allowSupplement && route.supplementCommandIds.length
-              ? ' If any required AC declares a command not yet present in directives.evidence[*].command_id (or more evidence is needed), return ONLY {"supplement_commands":[...]} with configured IDs first so the engine seals it.' : ''),
+              ? ' If any required AC declares a command not yet present in directives.evidence[*].command_id (or more evidence is needed), return ONLY {"supplement_commands":[...]} with configured IDs first so the engine seals it.'
+              : route.supplementCommandIds.length
+                ? ' Supplement rounds are exhausted; do NOT return {"supplement_commands":...}. You MUST return the final QA verdict JSON matching directives.required_result_shape now.'
+                : ''),
           required_result_shape: {
             request_id: ctx.requestId, tested_commit: ctx.candidateSha, build_id: ctx.buildId,
             status: '<passed | failed | blocked | inconclusive>',
@@ -563,13 +608,21 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
           route, build_id: ctx.buildId, session_id: ctx.sessionId, evidence: [...proofs, ...evidence],
         }, []);
       };
-      let reply = await report(ctx.fixedEvidence, true);
-      if (Array.isArray(reply.body?.supplement_commands)) {
+      const supplementProofs = new Map<string, Awaited<ReturnType<typeof ctx.supplement>>>();
+      let allowSupplement = MAX_QA_SUPPLEMENT_ROUNDS > 0 && route.supplementCommandIds.length > 0;
+      let reply = await report(ctx.fixedEvidence, allowSupplement);
+      for (let round = 0; allowSupplement && round < MAX_QA_SUPPLEMENT_ROUNDS && Array.isArray(reply.body?.supplement_commands); round++) {
         const ids = reply.body.supplement_commands as unknown[];
         if (!ids.length || ids.some(id => typeof id !== 'string') || ids.length > 16) throw new Error('Invalid supplement request');
-        const proofs = [];
-        for (const id of [...new Set(ids as string[])]) proofs.push(await ctx.supplement(id, ctx.candidateSha));
-        reply = await report([...ctx.fixedEvidence, ...proofs], false);
+        const uniqueIds = [...new Set(ids as string[])];
+        const totalAfter = new Set([...supplementProofs.keys(), ...uniqueIds]).size;
+        if (totalAfter > 16) throw new Error('Invalid supplement request');
+        for (const id of uniqueIds) {
+          if (!supplementProofs.has(id)) supplementProofs.set(id, await ctx.supplement(id, ctx.candidateSha));
+        }
+        allowSupplement = round + 1 < MAX_QA_SUPPLEMENT_ROUNDS &&
+          route.supplementCommandIds.some(id => !supplementProofs.has(id));
+        reply = await report([...ctx.fixedEvidence, ...supplementProofs.values()], allowSupplement);
       }
       return { ...reply.body, ...reply.identity };
     },
@@ -578,8 +631,11 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
   };
   const input: DeliveryInput = { ...recipe, baseSha, repo, backend, task: approved.task, approval: approved.approval,
     expectedBuildId: environment.expected_build_id };
+  const resolvedRecipe: DeliveryRecipe = {
+    ...recipe, baseSha, ...(stack ? { baseBranch: stack.baseBranch, targetBranch: stack.targetBranch } : {}),
+  };
   return {
-    input, actions,
+    input, actions, resolvedRecipe,
     async settleOrca(runId: string, state: DeliveryState) {
       const changed = state.stage === 'AwaitingMerge'
         ? (await gitDiffEntries(repo, baseSha, state.candidateSha).catch(() => [])).map(entry => entry.path) : [];
@@ -685,9 +741,9 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
 
 export async function beginDelivery(repo: string, config: AgentConfig, configHash: string, recipe: DeliveryRecipe,
   execution: { runId?: string; requestId?: string; signal?: AbortSignal; recoverUnstarted?: boolean } = {}) {
-  const { input, actions, settleOrca } = await deliveryRecipe(repo, config, recipe);
+  const { input, actions, resolvedRecipe, settleOrca } = await deliveryRecipe(repo, config, recipe);
   const runId = execution.runId ?? randomUUID();
-  const state = await runDelivery({ ...input, ...execution, runId, configHash, recipe: { ...recipe, baseSha: input.baseSha } }, actions);
+  const state = await runDelivery({ ...input, ...execution, runId, configHash, recipe: resolvedRecipe }, actions);
   await publishDelivery(repo, config, recipe.planKey, state);
   await settleOrca(runId, state);
   return state;

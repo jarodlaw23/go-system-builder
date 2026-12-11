@@ -161,8 +161,19 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       const live = mr?.headSha ?? (backend instanceof GitLabTaskBackend && approved?.task.task_mode === 'test_only'
         ? state.candidateSha : await delivery!.actions.mergeHead(state.candidateSha, runId));
       const stage = mergeHeadGate(live, state.passedQaSha).status === 'passed' ? 'Done' : 'StaticGating';
+      if (stage === 'Done' && backend instanceof GitLabTaskBackend) {
+        await backend.assertDependenciesMerged(saved.recipe.planKey);
+      }
       if (stage === 'Done' && mr && mr.state !== 'merged') {
+        let retargetedTo: string | undefined;
+        const finalTarget = config.gitlab?.target_branch;
+        if (backend instanceof GitLabTaskBackend && config.gitlab?.stack_on_ready_merge && saved.recipe.mrIid &&
+            finalTarget && mr.targetBranch && mr.targetBranch !== finalTarget) {
+          await backend.retargetMergeRequest(saved.recipe.mrIid, finalTarget);
+          retargetedTo = finalTarget;
+        }
         console.log(JSON.stringify({ ...state, merge_check: 'ready_to_merge', mr_state: mr.state,
+          ...(retargetedTo ? { retargeted_to: retargetedTo } : {}),
           message: 'Confirm the run again after the MR is merged in GitLab.' }));
         return 0;
       }

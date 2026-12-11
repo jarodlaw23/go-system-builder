@@ -30,7 +30,7 @@ agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME
 agent-workflow init DIR [--dry-run] [--minimal]
 agent-workflow sync DIR [--dry-run]
 agent-workflow migrate --cleanup-legacy [--project DIR] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]
-agent-workflow gitlab bootstrap|next|branches|close [--project DIR]
+agent-workflow gitlab bootstrap|next|branches|close [--project DIR] [--run [--drain]]
 agent-workflow approve [--request FILE] | --merge --run ID [--close]
 agent-workflow submit --run ID --commit SHA
 agent-workflow dispatch --once [--plan-key KEY | --recipe FILE] [--notes FILE] [--project DIR]

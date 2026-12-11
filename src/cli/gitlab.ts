@@ -11,7 +11,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
   if (!subcommand || subcommand === '--help') {
     console.log([
       'agent-workflow gitlab bootstrap [--project DIR] [--board NAME] [--global FILE] [--override FILE]',
-      'agent-workflow gitlab next [--role all|dev|qa] [--run] [--project DIR] [--global FILE] [--override FILE]',
+      'agent-workflow gitlab next [--role all|dev|qa] [--run [--drain [--max-tasks N]]] [--project DIR] [--global FILE] [--override FILE]',
       'agent-workflow gitlab branches [--project DIR] [--remote NAME] [--targets CSV] [--protect CSV] [--stale-days N] [--fetch] [--delete-merged] [--confirm] [--json]',
       'agent-workflow gitlab close --plan-key KEY [--project DIR] [--global FILE] [--override FILE]',
     ].join('\n'));
@@ -20,6 +20,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
   const { values } = parseArgs({ args: rest, options: {
     project: { type: 'string' }, global: { type: 'string' }, override: { type: 'string' },
     board: { type: 'string' }, role: { type: 'string' }, run: { type: 'boolean' },
+    drain: { type: 'boolean' }, 'max-tasks': { type: 'string' },
     remote: { type: 'string' }, targets: { type: 'string' }, protect: { type: 'string' },
     'stale-days': { type: 'string' }, fetch: { type: 'boolean' },
     'delete-merged': { type: 'boolean' }, confirm: { type: 'boolean' }, json: { type: 'boolean' },
@@ -40,20 +41,38 @@ export async function gitlabCli(argv: string[]): Promise<number> {
     if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml');
     const role = (values.role ?? 'all') as 'all' | 'dev' | 'qa';
     if (!['all', 'dev', 'qa'].includes(role)) throw new Error('gitlab next --role must be all, dev, or qa');
-    const next = await new GitLabTaskBackend(repo, gitlab, actors).nextBoardTask({ role });
-    if (!next) {
-      console.log('null');
-      return 0;
+    if (values.drain && !values.run) throw new Error('gitlab next --drain requires --run');
+    const backend = new GitLabTaskBackend(repo, gitlab, actors);
+    if (!values.drain) {
+      const next = await backend.nextBoardTask({ role });
+      if (!next) { console.log('null'); return 0; }
+      if (!values.run) { console.log(JSON.stringify(next, null, 2)); return 0; }
+      const { config, config_hash } = await loadConfig(opts);
+      const state = await beginDelivery(repo, config, config_hash, deriveDeliveryRecipe(config, next.task.plan_key, next));
+      console.log(JSON.stringify(state, null, 2));
+      return state.exitCode;
     }
-    if (!values.run) {
-      console.log(JSON.stringify(next, null, 2));
-      return 0;
+    const maxTasks = values['max-tasks'] !== undefined ? Number(values['max-tasks']) : 10;
+    if (!Number.isSafeInteger(maxTasks) || maxTasks < 1 || maxTasks > 50) throw new Error('gitlab next --max-tasks must be an integer between 1 and 50');
+    const runs: { planKey: string; issueId: string; runId: string; stage: string; qa?: string; exitCode: number }[] = [];
+    const seen = new Set<string>();
+    let stoppedReason = 'queue_empty';
+    for (let i = 0; i < maxTasks; i++) {
+      const next = await backend.nextBoardTask({ role });
+      if (!next) { stoppedReason = 'queue_empty'; break; }
+      if (seen.has(next.task.plan_key)) { stoppedReason = 'repeated_task'; break; }
+      seen.add(next.task.plan_key);
+      const { config, config_hash } = await loadConfig(opts);
+      const state = await beginDelivery(repo, config, config_hash, deriveDeliveryRecipe(config, next.task.plan_key, next));
+      runs.push({ planKey: next.task.plan_key, issueId: next.id, runId: state.runId, stage: state.stage, qa: state.qa, exitCode: state.exitCode });
+      if (state.exitCode !== 0 || (state.stage !== 'AwaitingMerge' && state.stage !== 'Done')) {
+        console.log(JSON.stringify({ drained: runs.length, stoppedReason: `stopped_${state.stage.toLowerCase()}`, runs }, null, 2));
+        return state.exitCode || 1;
+      }
+      if (i + 1 === maxTasks) stoppedReason = 'max_tasks_reached';
     }
-    const { config, config_hash } = await loadConfig(opts);
-    const recipe = deriveDeliveryRecipe(config, next.task.plan_key, next);
-    const state = await beginDelivery(repo, config, config_hash, recipe);
-    console.log(JSON.stringify(state, null, 2));
-    return state.exitCode;
+    console.log(JSON.stringify({ drained: runs.length, stoppedReason, runs }, null, 2));
+    return 0;
   }
   if (subcommand === 'close') {
     if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml');

@@ -8,7 +8,7 @@ import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import YAML from 'yaml';
-import { formatExecutionTopology, formatTopologySummary, type DeliveryRecipe } from '../dist/cli/workflows.js';
+import { formatExecutionTopology, formatTopologySummary, MAX_QA_SUPPLEMENT_ROUNDS, type DeliveryRecipe } from '../dist/cli/workflows.js';
 import { validateContract } from '../dist/contracts/validator.js';
 import type { DeliveryState } from '../dist/engine/runner-delivery.js';
 import { FileStateStore } from '../dist/engine/store.js';
@@ -576,4 +576,119 @@ test('mixed dev local and qa ssh profiles split executors across self-check, QA,
   assert.equal(events3.at(-1)?.kind, 'local');
   const localTel = JSON.parse((await f.store.readArtifact(localState.runId, 'telemetry.json'))!);
   assert.ok(localTel.checks.every((c: { commandLine: string }) => !c.commandLine.startsWith('ssh ')));
+});
+
+async function setupSupplementRoundFixture(t: TestContext, mode: 'multi-pass' | 'exhausted') {
+  const f = await fixture(t);
+  const promptsLog = join(f.root, 'qa-prompts.jsonl');
+  const qaRuntime = join(f.root, 'qa-multi.mjs');
+  const noopCmd = { binary_path: process.execPath, args: ['-e', 'process.exit(0)'] };
+  await writeFile(f.configPath, JSON.stringify({
+    ...f.config,
+    runtimes: {
+      ...f.config.runtimes,
+      claude: { ...f.config.runtimes.claude, node_script_path: qaRuntime },
+    },
+    execution_targets: {
+      local: {
+        kind: 'local',
+        commands: {
+          ...f.config.execution_targets.local.commands,
+          extra: noopCmd,
+          s1: noopCmd,
+          s2: noopCmd,
+          s3: noopCmd,
+          s4: noopCmd,
+        },
+      },
+    },
+  }));
+  await writeFile(f.recipePath, JSON.stringify({
+    ...f.recipe,
+    fixedCheckCommands: [],
+    supplementCommands: mode === 'multi-pass' ? ['receipt', 'extra'] : ['s1', 's2', 's3', 's4'],
+  }));
+  await writeFile(qaRuntime, `const mode = ${JSON.stringify(mode)};\nconst promptsLog = ${JSON.stringify(promptsLog)};\n` + [
+    "import { appendFileSync, existsSync, readFileSync } from 'node:fs';",
+    "const calls = existsSync(promptsLog) ? readFileSync(promptsLog, 'utf8').trim().split('\\n').filter(Boolean).length : 0;",
+    "const prompt = JSON.parse(readFileSync(0, 'utf8'));",
+    "appendFileSync(promptsLog, JSON.stringify(prompt) + '\\n');",
+    "const emit = value => console.log(JSON.stringify({ type: 'result', is_error: false, result: value }));",
+    "const proofs = prompt.directives.evidence.filter(entry => Object.hasOwn(entry, 'exit_code'));",
+    "if (mode === 'exhausted') {",
+    "  const nextCmd = ['s1', 's2', 's3', 's4'][calls] ?? 's4';",
+    "  emit(JSON.stringify({ supplement_commands: [nextCmd] }));",
+    "  process.exit(0);",
+    "}",
+    "if (calls === 0) {",
+    "  if (proofs.length !== 0) throw new Error('Expected empty proofs on initial QA call');",
+    "  emit(JSON.stringify({ supplement_commands: ['receipt'] }));",
+    "  process.exit(0);",
+    "}",
+    "if (calls === 1) {",
+    "  if (!proofs.some(p => p.command_id === 'receipt') || proofs.some(p => p.command_id === 'extra')) {",
+    "    throw new Error('Expected only receipt proof on second QA call');",
+    "  }",
+    "  emit(JSON.stringify({ supplement_commands: ['extra'] }));",
+    "  process.exit(0);",
+    "}",
+    "const receiptProof = proofs.find(p => p.command_id === 'receipt');",
+    "const extraProof = proofs.find(p => p.command_id === 'extra');",
+    "if (!receiptProof || !extraProof) throw new Error('Expected both receipt and extra proofs on final QA call');",
+    "const { actual_runtime, actual_model, actual_host: runner_host } = prompt.identity;",
+    "const result = {",
+    "  request_id: prompt.request_id, tested_commit: prompt.candidate_sha, build_id: prompt.directives.build_id,",
+    "  status: 'passed', summary: 'Multi-round supplement verified.', actual_runtime, actual_model, actual_host: runner_host,",
+    "  acceptance: [{",
+    "    acceptance_id: 'AC-1', executed: true, status: 'passed', producer: receiptProof.producer,",
+    "    evidence_ref: receiptProof.evidence_ref, runner_host, actual_runtime, actual_model,",
+    "  }],",
+    "};",
+    "const delimiter = String.fromCharCode(96).repeat(3);",
+    "emit('Multi-round QA complete.\\r\\n' + delimiter + 'json\\r\\n' + JSON.stringify(result) + '\\r\\n' + delimiter);",
+  ].join('\n'));
+  return { f, promptsLog };
+}
+
+test('multi-round QA supplement_commands accumulates receipts across rounds and passes', async t => {
+  const { f, promptsLog } = await setupSupplementRoundFixture(t, 'multi-pass');
+  await f.approve();
+  const delivery = await f.run('run', 'delivery');
+  assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'AwaitingMerge');
+  assert.equal(state.qa, 'passed');
+
+  const prompts = (await readFile(promptsLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[0].directives.instructions, /return ONLY \{"supplement_commands":\[\.\.\.\]\}/);
+  assert.match(prompts[1].directives.instructions, /return ONLY \{"supplement_commands":\[\.\.\.\]\}/);
+  assert.match(prompts[2].directives.instructions, /Supplement rounds are exhausted; do NOT return \{"supplement_commands":\.\.\.\}\./);
+
+  const tel = JSON.parse((await f.store.readArtifact(state.runId, 'telemetry.json'))!);
+  const qaChecks = tel.checks.filter((c: { stage: string }) => c.stage === 'Testing').map((c: { commandId: string }) => c.commandId);
+  assert.deepEqual(qaChecks, ['receipt', 'extra']);
+});
+
+test('QA supplement rounds cap at MAX_QA_SUPPLEMENT_ROUNDS (3) and enforce final verdict prompt', async t => {
+  assert.equal(MAX_QA_SUPPLEMENT_ROUNDS, 3);
+  const { f, promptsLog } = await setupSupplementRoundFixture(t, 'exhausted');
+  await f.approve();
+  const delivery = await f.run('run', 'delivery');
+  assert.equal(delivery.code, 1, delivery.stderr || delivery.stdout);
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'Paused');
+  assert.equal(state.paused_from_stage, 'Testing');
+  assert.equal(state.qa, 'inconclusive');
+
+  const prompts = (await readFile(promptsLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(prompts.length, 4);
+  for (let i = 0; i < 3; i++) {
+    assert.match(prompts[i].directives.instructions, /return ONLY \{"supplement_commands":\[\.\.\.\]\}/);
+  }
+  assert.match(prompts[3].directives.instructions, /Supplement rounds are exhausted; do NOT return \{"supplement_commands":\.\.\.\}\./);
+
+  const tel = JSON.parse((await f.store.readArtifact(state.runId, 'telemetry.json'))!);
+  const qaChecks = tel.checks.filter((c: { stage: string }) => c.stage === 'Testing').map((c: { commandId: string }) => c.commandId);
+  assert.deepEqual(qaChecks, ['s1', 's2', 's3']);
 });

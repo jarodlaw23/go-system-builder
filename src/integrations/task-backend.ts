@@ -38,11 +38,15 @@ export function checkGraph(tasks: Map<string, LocalTask>): void {
   for (const key of tasks.keys()) visit(key);
 }
 
-export function ready(tasks: LocalTask[], planKey: string, allowed: (stage: string) => boolean = stage => stage === 'stage:ready-dev'): LocalTask {
+export function ready(
+  tasks: LocalTask[], planKey: string,
+  allowed: (stage: string) => boolean = stage => stage === 'stage:ready-dev',
+  depReady: (dep: LocalTask) => boolean = dep => dep.stage === 'stage:done',
+): LocalTask {
   const item = tasks.find(entry => entry.task.plan_key === planKey);
   if (!item || !allowed(item.stage)) throw new Error(`Task is not ready: ${planKey}`);
   for (const dep of item.task.depends_on) {
-    if (!tasks.some(entry => entry.task.plan_key === dep && entry.stage === 'stage:done')) throw new Error(`Task ${planKey} is waiting on ${dep}`);
+    if (!tasks.some(entry => entry.task.plan_key === dep && depReady(entry))) throw new Error(`Task ${planKey} is waiting on ${dep}`);
   }
   return item;
 }

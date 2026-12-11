@@ -16,6 +16,7 @@ type RecordValue = Record<string, unknown>;
 
 export interface AgentConfig {
   default_profile: string; dispatcher_host: string; gitlab?: GitLabConfig; auto_fix?: boolean; keep_skills?: string[];
+  stage_timeout_ms?: number; check_timeout_ms?: number;
   allowed_trigger_users: string[]; profiles: Record<string, Profile>; runtimes: Record<string, RuntimeSpec>;
   agent_hosts: Record<string, AgentHost>; tool_profiles: Record<string, ToolProfile>;
   execution_targets: Record<string, ExecutionTarget>; environment_targets: Record<string, EnvironmentTarget>;

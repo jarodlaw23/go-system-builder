@@ -196,7 +196,7 @@ export class OrcaBridge {
     for (const target of this.affectedWorktrees()) await this.setWorktree(target, 'in-review', msg, [], info.issueRef, info.mrRef);
   }
 
-  async tryRunStageInOrcaChat(input: OrcaChatStageInput): Promise<{ fileOut?: string; sessionId: string } | undefined> {
+  async tryRunStageInOrcaChat(input: OrcaChatStageInput): Promise<{ fileOut?: string; sessionId: string; timedOut?: boolean } | undefined> {
     if (process.env.AGENT_WORKFLOW_ORCA_MODE === 'bridge') return undefined;
     if (!(await this.ensureAvailable())) return undefined;
     const wt = this.cached.taskWorktreePath;
@@ -268,9 +268,36 @@ export class OrcaBridge {
         sendObj.receipt?.requestId ?? sendObj.mutation?.requestId;
       if (!requestId || typeof requestId !== 'string') throw new Error('Orca agent send did not return requestId');
 
-      const waitSecs = Math.min(600, Math.max(10, Math.ceil(input.timeoutMs / 1000)));
-      const waitRes = await callOrcaRaw(wt, ['agent', 'wait', requestId, '--timeout', String(waitSecs), '--json'],
-        (waitSecs + 15) * 1000, input.signal);
+      const totalMs = Math.max(1_000, input.timeoutMs);
+      const deadline = Date.now() + totalMs;
+      const maxWaitAttempts = Math.max(10, Math.ceil(totalMs / 600_000) + 10);
+      let waitRes: { exitCode: number | null; parsed?: Record<string, unknown> } = { exitCode: null };
+      let timedOut = false;
+      for (let attempt = 0; attempt < maxWaitAttempts; attempt++) {
+        if (input.signal?.aborted) throw new Error('Orca agent turn aborted');
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) { timedOut = true; break; }
+        const waitSecs = Math.min(600, Math.max(1, Math.ceil(remainingMs / 1000)));
+        waitRes = await callOrcaRaw(wt, ['agent', 'wait', requestId, '--timeout', String(waitSecs), '--json'],
+          (waitSecs + 15) * 1000, input.signal);
+        const waitState = (waitRes.parsed?.result as { state?: string } | undefined)?.state;
+        const chunkTimedOut = waitRes.exitCode === 2 || waitState === 'timed_out';
+        if (chunkTimedOut) {
+          if (Date.now() < deadline && !input.signal?.aborted && attempt + 1 < maxWaitAttempts) continue;
+          timedOut = true;
+          break;
+        }
+        break;
+      }
+      if (timedOut) {
+        await rollbackWt();
+        await this.writeState({
+          lastFallbackReason: 'Orca agent turn timed out',
+          ...(input.stage === 'test' ? { qaSessionId: undefined, qaSessionCandidateSha: undefined } : {}),
+        });
+        input.onTranscript?.({ type: 'workflow', text: '[orca-chat] stage timeout reached; pausing without headless fallback' });
+        return { timedOut: true, sessionId: `orca:${sessionId}` };
+      }
       const outcome = (waitRes.parsed?.result as { outcome?: string } | undefined)?.outcome;
       if (waitRes.exitCode !== 0 || !waitRes.parsed || (outcome && outcome !== 'success')) {
         throw new Error('Orca agent turn did not finish cleanly');

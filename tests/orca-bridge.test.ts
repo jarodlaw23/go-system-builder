@@ -353,3 +353,132 @@ if (args[0] === 'worktree' && args[1] === 'show') {
   assert.equal(transcripts.filter(x => x.startsWith('step-')).length, 20);
   assert.equal(await readFile(join(target, 'src', 'app.txt'), 'utf8'), 'fixed-in-rolling-window\n');
 });
+
+async function setupWaitLoopFixture(t: TestContext, waitScriptBody: string) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'orca-wait-loop-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  const target = join(root, 'sandbox');
+  const taskWt = join(root, 'task-wt');
+  await mkdir(join(repo, 'src'), { recursive: true });
+  const g = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  g(repo, 'init', '-q', '--initial-branch=main');
+  await writeFile(join(repo, 'src', 'app.txt'), 'v1\n');
+  g(repo, 'add', '.');
+  g(repo, ...gitAuthor, 'commit', '-qm', 'init');
+  const sha = g(repo, 'rev-parse', 'HEAD');
+  g(repo, 'worktree', 'add', '-q', '-B', 'workflow/wait', taskWt, sha);
+  g(repo, 'worktree', 'add', '-q', '--detach', target, sha);
+
+  const statePath = join(root, 'wait-state.json');
+  await writeFile(statePath, JSON.stringify({ agents: [], waitTimeouts: [], entries: [] }));
+  const mockOrca = join(root, 'mock-wait-orca.mjs');
+  await writeFile(mockOrca, `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const opt = flag => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
+const s = JSON.parse(readFileSync(${JSON.stringify(statePath)}, 'utf8'));
+const save = () => writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(s));
+if (args[0] === 'worktree' && args[1] === 'show') {
+  console.log(JSON.stringify({ ok: true, result: { worktree: { path: ${JSON.stringify(repo)} } } }));
+} else if (args[0] === 'agent' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { agents: s.agents } }));
+} else if (args[0] === 'agent' && args[1] === 'launch') {
+  const id = 'sess-wait-' + (s.agents.length + 1);
+  s.agents.push({ orcaSessionId: id, kind: 'chat', agent: opt('--agent') });
+  save();
+  console.log(JSON.stringify({ ok: true, result: { outcome: { kind: 'structured', sessionId: id, handle: 'structured-agent-session-' + id } } }));
+} else if (args[0] === 'agent' && args[1] === 'show') {
+  console.log(JSON.stringify({ ok: true, result: { orcaSessionId: 'sess-wait-1', state: 'done' } }));
+} else if (args[0] === 'agent' && args[1] === 'send') {
+  writeFileSync(${JSON.stringify(join(taskWt, 'src', 'app.txt'))}, 'updated-after-wait-loop\\n');
+  s.entries.push({ kind: 'message', role: 'assistant', text: ${JSON.stringify('完成。\n\n```json\n{"completed":true}\n```')} });
+  save();
+  console.log(JSON.stringify({ ok: true, result: { requestId: 'req-wait-1' } }));
+} else if (args[0] === 'agent' && args[1] === 'wait') {
+  s.waitTimeouts.push(Number(opt('--timeout') || '0'));
+  save();
+  ${waitScriptBody}
+} else if (args[0] === 'agent' && args[1] === 'read') {
+  console.log(JSON.stringify({ ok: true, result: { entries: s.entries } }));
+} else {
+  console.log(JSON.stringify({ ok: true, result: {} }));
+}
+`, { mode: 0o755 });
+
+  const prev = {
+    enabled: process.env.AGENT_WORKFLOW_ORCA,
+    bin: process.env.AGENT_WORKFLOW_ORCA_BIN,
+    mode: process.env.AGENT_WORKFLOW_ORCA_MODE,
+  };
+  process.env.AGENT_WORKFLOW_ORCA = '1';
+  process.env.AGENT_WORKFLOW_ORCA_BIN = mockOrca;
+  delete process.env.AGENT_WORKFLOW_ORCA_MODE;
+  t.after(() => {
+    if (prev.enabled === undefined) delete process.env.AGENT_WORKFLOW_ORCA; else process.env.AGENT_WORKFLOW_ORCA = prev.enabled;
+    if (prev.bin === undefined) delete process.env.AGENT_WORKFLOW_ORCA_BIN; else process.env.AGENT_WORKFLOW_ORCA_BIN = prev.bin;
+    if (prev.mode === undefined) delete process.env.AGENT_WORKFLOW_ORCA_MODE; else process.env.AGENT_WORKFLOW_ORCA_MODE = prev.mode;
+  });
+
+  const runDir = join(repo, '.agent-runtime', 'runs', 'run-wait');
+  await mkdir(runDir, { recursive: true });
+  await writeFile(join(runDir, 'orca-bridge.json'), JSON.stringify({
+    taskWorktreePath: taskWt, taskBranch: 'workflow/wait',
+  }));
+  const bridge = new OrcaBridge({ repo, runId: 'run-wait', planKey: 'ORCA-WAIT-01', store: new FileStateStore(repo) });
+  Object.assign(bridge as unknown as { cached: Record<string, unknown> }, {
+    cached: { taskWorktreePath: taskWt, taskBranch: 'workflow/wait' },
+  });
+  const transcripts: string[] = [];
+  const runStage = (timeoutMs: number) => bridge.tryRunStageInOrcaChat({
+    stage: 'develop', runtimeKind: 'codex', model: 'gpt-6.2-sol', candidateSha: sha,
+    approval: { designRef: 'design.md', specRevision: sha },
+    targetCwd: target, allowedPaths: ['src/app.txt'], promptPayload: '{"stage":"develop"}',
+    timeoutMs, persistSession: true,
+    task: {
+      id: 'local:1', plan_key: 'ORCA-WAIT-01', title: 'Wait chunk loop', depth: 'feature',
+      risks: [], depends_on: [], write_paths: ['src/app.txt'],
+      acceptance: [{ id: 'AC-1', required: true, description: 'Loop wait cleanly.' }],
+    },
+    onTranscript: e => { if (e.text) transcripts.push(e.text); },
+  });
+  return { target, taskWt, statePath, runDir, transcripts, runStage };
+}
+
+test('Orca chat loops agent wait across 600s chunks when exit code is 2 without rollback or fallback', async t => {
+  const f = await setupWaitLoopFixture(t, `
+    if (s.waitTimeouts.length < 3) {
+      console.log(JSON.stringify({ ok: true, result: { state: 'timed_out' } }));
+      process.exit(2);
+    }
+    console.log(JSON.stringify({ ok: true, result: { state: 'done', outcome: 'success' } }));
+    process.exit(0);
+  `);
+  const res = await f.runStage(1_800_000);
+  assert.ok(res && !res.timedOut, 'Expected wait loop to complete without timing out');
+  assert.equal(res.sessionId, 'orca:sess-wait-1');
+  const waitState = JSON.parse(await readFile(f.statePath, 'utf8')) as { waitTimeouts: number[] };
+  assert.equal(waitState.waitTimeouts.length, 3);
+  assert.ok(waitState.waitTimeouts.every(secs => secs > 0 && secs <= 600));
+  assert.equal(await readFile(join(f.target, 'src', 'app.txt'), 'utf8'), 'updated-after-wait-loop\n');
+  assert.ok(!f.transcripts.some(text => text.includes('fallback')));
+});
+
+test('Orca chat reports timedOut after exhausting total timeout budget without headless fallback', async t => {
+  const f = await setupWaitLoopFixture(t, `
+    await new Promise(resolve => setTimeout(resolve, 300));
+    console.log(JSON.stringify({ ok: true, result: { state: 'timed_out' } }));
+    process.exit(2);
+  `);
+  const res = await f.runStage(1_100);
+  assert.ok(res?.timedOut === true, 'Expected timedOut receipt when budget is exhausted');
+  assert.equal(res.sessionId, 'orca:sess-wait-1');
+  const waitState = JSON.parse(await readFile(f.statePath, 'utf8')) as { waitTimeouts: number[] };
+  assert.ok(waitState.waitTimeouts.length >= 2);
+  const bridgeState = JSON.parse(await readFile(join(f.runDir, 'orca-bridge.json'), 'utf8')) as { lastFallbackReason?: string };
+  assert.equal(bridgeState.lastFallbackReason, 'Orca agent turn timed out');
+  assert.equal(await readFile(join(f.target, 'src', 'app.txt'), 'utf8'), 'v1\n');
+  assert.equal(await readFile(join(f.taskWt, 'src', 'app.txt'), 'utf8'), 'v1\n');
+  assert.ok(f.transcripts.some(text => text.includes('pausing without headless fallback')));
+  assert.ok(!f.transcripts.some(text => text.includes('fallback to headless sandbox')));
+});

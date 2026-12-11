@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import yaml from 'yaml';
 import { gitlabCli } from '../dist/cli/gitlab.js';
+import { deriveDeliveryRecipe } from '../dist/cli/workflows.js';
 import type { DeliveryState } from '../dist/engine/runner-delivery.js';
 import { isProtectedBranch, pushCandidateBranch } from '../dist/integrations/git.js';
 import { GitLabTaskBackend, parseIssueHandoffHeader } from '../dist/integrations/gitlab.js';
@@ -17,7 +18,9 @@ const exec = promisify(execFile);
 const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
 const gitAuthor = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false'];
 
-async function harness(t: TestContext, options: { preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean } = {}) {
+async function harness(t: TestContext, options: {
+  preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean; stackOnReadyMerge?: boolean;
+} = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'gitlab-automr-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const remoteDir = join(root, 'remote.git');
@@ -151,6 +154,7 @@ async function harness(t: TestContext, options: { preSeedBoard?: boolean; postMe
         Object.assign(mr, {
           ...(input.title !== undefined ? { title: input.title } : {}),
           ...(input.description !== undefined ? { description: input.description } : {}),
+          ...(input.target_branch !== undefined ? { target_branch: input.target_branch } : {}),
           ...(input.remove_source_branch !== undefined ? { remove_source_branch: Boolean(input.remove_source_branch) } : {}),
         });
         return json(mr);
@@ -172,6 +176,7 @@ async function harness(t: TestContext, options: { preSeedBoard?: boolean; postMe
     host_label: 'mac',
     ...(options.postMergeStage ? { post_merge_stage: options.postMergeStage as `stage:${string}` } : {}),
     ...(options.requireDiffHost ? { require_different_host: true } : {}),
+    ...(options.stackOnReadyMerge ? { stack_on_ready_merge: true } : {}),
   };
 
   const agentScript = join(root, 'agent.mjs');
@@ -496,4 +501,140 @@ test('GitLab design --approve and dev_handoff accurately reflect split dev local
   const qaNote = noteBodies.find(b => /### \[独立测试报告\] Round 1/.test(b)) ?? '';
   assert.match(qaNote, /- \*\*测试执行环境\*\*：`ssh` · 远端测试主机 qa@215\.invalid（\/opt\/workflow\/bin\/verify）/);
   assert.match(qaNote, /ssh qa@215\.invalid \/opt\/workflow\/bin\/verify \(fixed-e2e\)/);
+});
+
+test('deriveDeliveryRecipe auto-preloads declared local AC commands into fixedCheckCommands', async t => {
+  const h = await harness(t);
+  const cfg = JSON.parse(await readFile(h.configPath, 'utf8'));
+  const noop = { binary_path: process.execPath, args: ['--version'] };
+  cfg.execution_targets.local.commands = {
+    preflight: noop, self: noop, e2e: noop, 'go-model-test': noop, 'go-build': noop, extra: noop,
+  };
+  const recipe = deriveDeliveryRecipe(cfg, 'AC-PRE-01', {
+    task: {
+      plan_key: 'AC-PRE-01', depth: 'feature', risks: [], depends_on: [], write_paths: ['src/app.txt'],
+      acceptance: [
+        { id: 'AC-1', description: 'Model check', required: true, command: 'go-model-test' },
+        { id: 'AC-2', description: 'Build check', required: true, command: 'go-build' },
+        { id: 'AC-3', description: 'Skip preflight/unknown', required: false, command: 'preflight' },
+      ],
+    },
+  });
+  assert.deepEqual(recipe.fixedCheckCommands, ['e2e', 'go-model-test', 'go-build']);
+  assert.deepEqual(recipe.supplementCommands, ['self', 'extra']);
+});
+
+test('stack_on_ready_merge drains stacked MRs end-to-end, enforces sequential merge order, retargets children, and rejects diamond stacks', async t => {
+  const h = await harness(t, { stackOnReadyMerge: true, postMergeStage: 'stage:verify-105' });
+  // Replace agent script so each slice writes only its own write_paths[0], verifies stacked parent file exists, and passes cleanly.
+  const cfg = JSON.parse(await readFile(h.configPath, 'utf8'));
+  const agentPath = cfg.runtimes.codex.node_script_path as string;
+  await writeFile(agentPath, `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+const prompt = JSON.parse(readFileSync(0, 'utf8'));
+const emit = v => console.log(JSON.stringify({ type: 'result', is_error: false, result: v }));
+if (prompt.stage === 'develop' || prompt.stage === 'fix') {
+  if (prompt.task.plan_key === 'STK-02' && !existsSync('src/part1.txt')) throw new Error('Expected STK-01 file in stacked base');
+  if (prompt.task.plan_key === 'STK-03' && !existsSync('src/part2.txt')) throw new Error('Expected STK-02 file in stacked base');
+  writeFileSync(prompt.task.write_paths[0], prompt.task.plan_key + '\\n');
+  writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], JSON.stringify({ completed: true }));
+} else {
+  const proof = prompt.directives.evidence.find(e => Object.hasOwn(e, 'exit_code') && e.command_id === 'ac-check')
+    ?? prompt.directives.evidence.find(e => Object.hasOwn(e, 'exit_code'));
+  const out = {
+    request_id: prompt.request_id, tested_commit: prompt.candidate_sha, build_id: prompt.directives.build_id,
+    status: 'passed', summary: '① 回执核对：通过；② 边界与逻辑审计：仅改本单文件；③ 测试断言质量：充分。',
+    acceptance: [{ acceptance_id: 'AC-1', executed: true, status: 'passed',
+      producer: proof.producer, evidence_ref: proof.evidence_ref, runner_host: prompt.identity.actual_host,
+      actual_runtime: prompt.identity.actual_runtime, actual_model: prompt.identity.actual_model }],
+  };
+  emit(JSON.stringify(out));
+}`);
+  cfg.execution_targets.local.commands['ac-check'] = { binary_path: process.execPath, args: ['--version'] };
+  cfg.execution_targets.local.commands.e2e = { binary_path: process.execPath, args: ['--version'] };
+  await writeFile(h.configPath, JSON.stringify(cfg));
+
+  await writeFile(join(h.repo, '.workflow', 'design.json'), JSON.stringify({
+    approval: { designRef: 'design.md', specRevision: h.baseSha },
+    tasks: [
+      { plan_key: 'STK-01', title: 'Part 1', depth: 'feature', priority: 'p1', risks: [], depends_on: [],
+        write_paths: ['src/part1.txt'], acceptance: [{ id: 'AC-1', description: 'Check 1', required: true, command: 'ac-check' }] },
+      { plan_key: 'STK-02', title: 'Part 2', depth: 'feature', priority: 'p1', risks: [], depends_on: ['STK-01'],
+        write_paths: ['src/part2.txt'], acceptance: [{ id: 'AC-1', description: 'Check 2', required: true, command: 'ac-check' }] },
+      { plan_key: 'STK-03', title: 'Part 3', depth: 'feature', priority: 'p1', risks: [], depends_on: ['STK-02'],
+        write_paths: ['src/part3.txt'], acceptance: [{ id: 'AC-1', description: 'Check 3', required: true, command: 'ac-check' }] },
+    ],
+  }));
+  const app = await h.runCli('approve');
+  assert.equal(app.code, 0, app.stderr);
+
+  // --drain without --run fails closed
+  const badDrain = await h.runCli('gitlab', 'next', '--drain');
+  assert.equal(badDrain.code, 1);
+  assert.match(badDrain.stderr, /--drain requires --run/);
+
+  // Single --run --drain command completes STK-01 -> STK-02 -> STK-03 as stacked MRs
+  const drained = await h.runCli('gitlab', 'next', '--run', '--drain');
+  assert.equal(drained.code, 0, drained.stderr || drained.stdout);
+  const summary = JSON.parse(drained.stdout);
+  assert.equal(summary.drained, 3);
+  assert.equal(summary.stoppedReason, 'queue_empty');
+  assert.deepEqual(summary.runs.map((r: { planKey: string }) => r.planKey), ['STK-01', 'STK-02', 'STK-03']);
+  assert.equal(h.mrs.length, 3);
+  assert.equal(h.mrs[0].source_branch, 'feature/1-stk-01');
+  assert.equal(h.mrs[0].target_branch, 'feature/test6');
+  assert.equal(h.mrs[1].source_branch, 'feature/2-stk-02');
+  assert.equal(h.mrs[1].target_branch, 'feature/1-stk-01');
+  assert.match(h.mrs[1].description, /堆叠上游.*STK-01/);
+  assert.equal(h.mrs[2].source_branch, 'feature/3-stk-03');
+  assert.equal(h.mrs[2].target_branch, 'feature/2-stk-02');
+
+  // Out-of-order merge on STK-02 BEFORE STK-01 is merged must fail closed
+  const run1 = summary.runs[0].runId as string;
+  const run2 = summary.runs[1].runId as string;
+  const premature = await h.runCli('approve', '--merge', '--run', run2);
+  assert.equal(premature.code, 1);
+  assert.match(premature.stderr, /Upstream dependency STK-01 must be merged before STK-02/);
+
+  // Merge STK-01 (enters stage:verify-105, which counts as merged in stack_on_ready_merge mode)
+  h.mrs[0].state = 'merged';
+  const merged1 = await h.runCli('approve', '--merge', '--run', run1);
+  assert.equal(merged1.code, 0, merged1.stderr);
+  assert.equal(JSON.parse(merged1.stdout).stage, 'Done');
+  assert.deepEqual(h.issues[0].labels.filter(l => l.startsWith('stage:')), ['stage:verify-105']);
+
+  // Pre-merge check on STK-02 now succeeds AND auto-retargets !2 to feature/test6
+  const ready2 = await h.runCli('approve', '--merge', '--run', run2);
+  assert.equal(ready2.code, 0, ready2.stderr);
+  const ready2Out = JSON.parse(ready2.stdout);
+  assert.equal(ready2Out.merge_check, 'ready_to_merge');
+  assert.equal(ready2Out.retargeted_to, 'feature/test6');
+  assert.equal(h.mrs[1].target_branch, 'feature/test6');
+
+  // Merge STK-02 cleanly
+  h.mrs[1].state = 'merged';
+  const merged2 = await h.runCli('approve', '--merge', '--close', '--run', run2);
+  assert.equal(merged2.code, 0, merged2.stderr);
+  assert.equal(JSON.parse(merged2.stdout).stage, 'Done');
+
+  // Diamond unmerged dependencies (2 unmerged stage:ready-merge parents) must fail closed
+  await writeFile(join(h.repo, '.workflow', 'design.json'), JSON.stringify({
+    approval: { designRef: 'design.md', specRevision: h.baseSha },
+    tasks: [
+      { plan_key: 'DIA-A', title: 'Branch A', depth: 'feature', risks: [], depends_on: [], write_paths: ['src/a.txt'],
+        acceptance: [{ id: 'AC-1', description: 'A', required: true }] },
+      { plan_key: 'DIA-B', title: 'Branch B', depth: 'feature', risks: [], depends_on: [], write_paths: ['src/b.txt'],
+        acceptance: [{ id: 'AC-1', description: 'B', required: true }] },
+      { plan_key: 'DIA-JOIN', title: 'Join', depth: 'feature', risks: [], depends_on: ['DIA-A', 'DIA-B'], write_paths: ['src/j.txt'],
+        acceptance: [{ id: 'AC-1', description: 'J', required: true }] },
+    ],
+  }));
+  assert.equal((await h.runCli('approve')).code, 0);
+  // Drain DIA-A and DIA-B into stage:ready-merge; DIA-JOIN must NOT be picked while both parents are unmerged
+  const diaDrain = await h.runCli('gitlab', 'next', '--run', '--drain');
+  assert.equal(diaDrain.code, 0, diaDrain.stderr || diaDrain.stdout);
+  const diaSummary = JSON.parse(diaDrain.stdout);
+  assert.deepEqual(diaSummary.runs.map((r: { planKey: string }) => r.planKey).sort(), ['DIA-A', 'DIA-B']);
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  await assert.rejects(backend.assertReady('DIA-JOIN'), /cannot stack on multiple unmerged dependencies/);
+  await assert.rejects(backend.resolveStackBase('DIA-JOIN'), /cannot stack on multiple unmerged dependencies/);
 });

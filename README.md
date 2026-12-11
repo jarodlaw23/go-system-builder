@@ -96,6 +96,7 @@ checks:
 #   base_branch: main           # 可选：功能短分支基线与目标分支（如 feature/test6）
 #   target_branch: main         # 可选：MR 目标分支；未写 mrIid 时自动推分支并建 MR
 #   post_merge_stage: stage:verify-105  # 可选：MR 合入后先停在部署验证列，验收后 gitlab close
+#   stack_on_ready_merge: true          # 可选：允许基于上游 stage:ready-merge 分支堆叠交付多单 MR（按顺序合前防越序）
 ```
 
 > 也可以在项目里显式写 `dev: { runtime: codex, model: gpt-6.2-sol, where: local }`、`fix: { ... }`（不写则继承 `dev`）或 `qa: { runtime: claude, model: sonnet, where: ssh }` 按项目独立覆写。
@@ -138,7 +139,7 @@ checks:
 | 项目健康体检 / 远端连通自检 / 旧框架迁移 | `agent-workflow doctor --project . [--check-remote]` / `agent-workflow migrate --cleanup-legacy --project . --dry-run` |
 | 查看最近运行列表与状态 | `agent-workflow runs --limit 10` / `agent-workflow status --run RUN_ID` |
 | 初始化 GitLab 看板与盘点分支 | `agent-workflow gitlab bootstrap` / `agent-workflow gitlab branches` |
-| 按优先级自动领单 / 免胶水交付 | `agent-workflow gitlab next [--run]` / `agent-workflow run delivery --plan-key KEY` |
+| 按优先级自动领单 / 堆叠连跑 / 免胶水交付 | `agent-workflow gitlab next [--run [--drain]]` / `agent-workflow run delivery --plan-key KEY` |
 | 实时查看脱敏运行日志 | `agent-workflow logs --run RUN_ID -f` |
 | 暂停 / 插话纠偏 / 续跑 | `agent-workflow pause --run RUN_ID` → `steer --run RUN_ID --message TEXT` → `resume --run RUN_ID` |
 | 取消运行或合前确认 | `agent-workflow cancel --run RUN_ID` / `agent-workflow approve --merge --run RUN_ID` |
