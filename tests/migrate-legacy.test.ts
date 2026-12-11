@@ -413,3 +413,72 @@ test('AC-5 & Layer 3: clean project is idempotent, init warns on legacy remnants
   assert.notEqual(runCli(home, ['migrate', '--cleanup-legacy', '--project', cleanRepo, '--dry-run', '--apply']).status, 0);
   assert.notEqual(runCli(home, ['migrate', '--cleanup-legacy', '--project', cleanRepo, '--keep-skill', '../evil']).status, 0);
 });
+
+test('code/test reference protection shields referenced legacy paths while docs hygiene flags only tracked logs, reports, and screenshot piles', async t => {
+  const base = await makeTempDir(t);
+  const home = join(base, 'home');
+  const repo = join(base, 'repo');
+  await mkdir(home);
+  await mkdir(repo);
+  assert.equal(runCli(home, ['setup']).status, 0);
+  await initProject(repo, { mode: 'init', minimal: true });
+
+  const files: Record<string, string> = {
+    'AGENTS.md': 'Old prose mentions .claude/loop.md only as documentation.\n',
+    '.claude/loop.md': '# old loop doc\n',
+    '.claude/docs/old-report.md': '# legacy doc referenced by test\n',
+    '.claude/skills/gin/SKILL.md': '# stock gin\n',
+    '.claude/skills/bug-resolution/SKILL.md': '# stock bug\n',
+    'tests/legacy-contract.spec.ts': 'const a = ".claude/docs/old-report.md"; const b = ".claude/skills/gin/SKILL.md";\n',
+    'docs/design/prototypes/ui-v2/index.html': '<!doctype html>\n',
+    'docs/design/prototypes/ui-v2/shot-1.png': 'png',
+    'docs/design/prototypes/ui-v2/shot-2.png': 'png',
+    'docs/design/prototypes/ui-v2/shot-3.png': 'png',
+  };
+  await writeTree(repo, files);
+  gitSync(repo, ['init']);
+  gitSync(repo, ['add', '.']);
+  gitSync(repo, ['commit', '-m', 'seed ref guard and clean docs']);
+
+  // Normal prototype HTML + 3 images must NOT trigger docs hygiene advisory
+  const doc1 = runCli(home, ['doctor', '--project', repo]);
+  assert.equal(doc1.status, 0, doc1.stderr);
+  assert.doesNotMatch(doc1.stdout, /Docs hygiene advisory/);
+
+  // Referenced .claude/docs and .claude/skills/gin are shielded as rescue items; unreferenced .claude/loop.md & bug-resolution are removed
+  const apply1 = runCli(home, ['migrate', '--cleanup-legacy', '--project', repo, '--apply']);
+  assert.equal(apply1.status, 0, apply1.stderr);
+  assert.match(apply1.stdout, /源码\/测试\/脚本中存在硬编码引用：tests\/legacy-contract\.spec\.ts/);
+  assert.equal(await exists(join(repo, '.claude/docs/old-report.md')), true);
+  assert.equal(await exists(join(repo, '.claude/skills/gin/SKILL.md')), true);
+  assert.equal(await exists(join(repo, '.claude/loop.md')), false);
+  assert.equal(await exists(join(repo, '.claude/skills/bug-resolution')), false);
+
+  // After migrating fixture out of legacy paths, second --apply cleans them cleanly
+  await writeFile(join(repo, 'tests/legacy-contract.spec.ts'), 'const fixture = "testdata/report.md";\n', 'utf8');
+  gitSync(repo, ['add', 'tests/legacy-contract.spec.ts']);
+  gitSync(repo, ['commit', '-m', 'migrate test fixture to testdata']);
+  const apply2 = runCli(home, ['migrate', '--cleanup-legacy', '--project', repo, '--apply']);
+  assert.equal(apply2.status, 0, apply2.stderr);
+  assert.equal(await exists(join(repo, '.claude/docs')), false);
+  assert.equal(await exists(join(repo, '.claude/skills/gin')), false);
+
+  // Add tracked runtime logs, playwright-report, and a 16-screenshot pile under docs/ -> doctor flags Docs hygiene advisory
+  const polluted: Record<string, string> = {
+    'docs/reports/qa-run.log': 'run log\n',
+    'docs/reports/playwright-report/index.html': '<html></html>\n',
+  };
+  for (let i = 1; i <= 16; i++) polluted[`docs/reports/shots/s${i}.png`] = 'png';
+  await writeTree(repo, polluted);
+  gitSync(repo, ['add', 'docs']);
+  gitSync(repo, ['commit', '-m', 'add transient evidence to docs']);
+
+  const doc2 = runCli(home, ['doctor', '--project', repo]);
+  assert.equal(doc2.status, 0, doc2.stderr);
+  assert.match(doc2.stdout, /Legacy check: clean/);
+  assert.match(doc2.stdout, /Docs hygiene advisory/);
+  assert.match(doc2.stdout, /docs\/reports\/qa-run\.log/);
+  assert.match(doc2.stdout, /docs\/reports\/playwright-report\//);
+  assert.match(doc2.stdout, /docs\/reports\/shots\/（堆叠 16 张截图\/图片）/);
+  assert.match(doc2.stdout, /\.agent-runtime\//);
+});

@@ -8,8 +8,8 @@
 
 ## 一、三层防线总览（从硬到软）
 
-1. **Layer 1（硬检查）**：`agent-workflow doctor --project <DIR>` 自动探测旧框架残留指纹（`.claude/bin/loop-harness*`、`.claude/loop-state.json` / `loop-events.jsonl` / `loop.md` / `framework-installation.json` / `.claude/agents/`、非受管旧 `.claude/skills/`、`package.json` 失效 `loop*` 脚本），并给出下一步命令。
-2. **Layer 2（安全迁移工具）**：`agent-workflow migrate --cleanup-legacy [--project DIR] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]`，**默认强制 `--dry-run`（零删除）**，永久保护业务规则/私密文件/现役 Skill，并通过 `framework-installation.json` SHA-256 与非标文件扫描把定制资产单独归类为 **`[需先抢救/确认去向]`**（绝不自动静默删除）。
+1. **Layer 1（硬检查）**：`agent-workflow doctor --project <DIR>` 自动探测旧框架残留指纹（`.claude/bin/loop-harness*`、`.claude/loop-state.json` / `loop-events.jsonl` / `loop.md` / `framework-installation.json` / `.claude/agents/`、非受管旧 `.claude/skills/`、`package.json` 失效 `loop*` 脚本），并给出下一步命令；同时对 `docs/` 下被追踪的运行日志（`.log`/`.jsonl`/`.tap`）、`playwright-report`/`test-results` 或单目录堆叠 `≥ 15` 张过程截图给出仓库卫生提示（过程证据应留在 gitignored 的 `.agent-runtime/` 或 GitLab Issue / CI Artifacts）。
+2. **Layer 2（安全迁移工具）**：`agent-workflow migrate --cleanup-legacy [--project DIR] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]`，**默认强制 `--dry-run`（零删除）**，永久保护业务规则/私密文件/现役 Skill，先通过 `git grep` 扫描源码/测试/脚本中的硬编码路径引用并结合 `framework-installation.json` SHA-256 与非标文件扫描把定制/受引用项单独归类为 **`[需先抢救/确认去向]`**（绝不自动静默删除）。
 3. **Layer 3（初始化与总控联动）**：`agent-workflow init` 与 `project-orchestrator` 在老项目首次接入时自动探测并提示先跑 `--dry-run`，经人工确认后再执行 `--apply`。
 
 ---
@@ -49,7 +49,8 @@ agent-workflow migrate --cleanup-legacy --project . --dry-run
 - [ ] **`[受保护保留]`**：确认 `.claude/rules/`、`.claude/settings.json`、`.claude/glm.json` 等私密文件与受管 Skill 均在保护列；
 - [ ] **`[需先抢救/确认去向]`**：逐个检查标出的定制 Skill / `references/` 文件，将有价值的领域文档（如 Word 字段手册、业务口径）迁入 `docs/architecture/` 或 `docs/solutions/`；需要继续作为现役 Skill 留用的，迁入 `.agents/skills/` 或登记到 `.workflow/project.yaml` 的 `keep_skills`；
 - [ ] **Git 历史核查提示**：若报告提示近期提交曾删除 `.claude/skills/` 且怀疑误删，先用 `git show <sha> --stat` / `git checkout <sha>^ -- <路径>` 核查恢复；
-- [ ] **`[手工提示]`**：若 `.claude/settings.json` 仍含旧 `loop-harness` `hooks` 区块，请手工删去 `hooks` 段（保留 `permissions.deny` 与 `worktree` 配置），防止拦截 Claude Code 只读 QA。
+- [ ] **`[手工提示]`**：若 `.claude/settings.json` 仍含旧 `loop-harness` `hooks` 区块，请手工删去 `hooks` 段（保留 `permissions.deny` 与 `worktree` 配置），防止拦截 Claude Code 只读 QA；
+- [ ] **仓库 `docs/` 文档治理边界**：框架只强制约束自身消费的 `docs/plans/` 与 `docs/solutions/`（其他业务文档目录如 `architecture/`、`design/prototypes/` 由项目按需自建，不预建空目录）；若需手工清理仓库根 `docs/` 中的旧报告/归档，**删前务必先执行 `git grep -F "<待删路径>" -- ':!docs/**' ':!*.md'` 核查源码/测试/脚本是否硬编码引用**，且运行日志、QA/E2E 截图堆与临时过程证据统一留在 `.agent-runtime/` 或 GitLab Issue / CI Artifacts，不提交进 Git `docs/`。
 
 ### Step 4：人工确认后执行安全清理
 ```bash

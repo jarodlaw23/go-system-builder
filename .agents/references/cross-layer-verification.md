@@ -28,3 +28,4 @@
 - 同一候选 SHA 的开发自查可供独立 QA 对照。QA 从新会话核实漏测与证据归属。
 - 拟补测时核对候选 SHA、Build ID、已注册命令和环境隔离，详见 [黑盒治理](blackbox-test-governance.md)。
 - 界面反馈、接口输出和数据状态互相矛盾时，保留实际证据并从最早失配的边界定位。
+- 运行日志、QA/E2E 截图堆与临时过程证据留在 `.agent-runtime/` 或 GitLab Issue / CI Artifacts，不提交进 Git `docs/`；单元/E2E 测试勿硬编码读取临时原型、历史报告或归档目录，稳定夹具放专用 `testdata/` / `fixtures/`。

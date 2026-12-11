@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { runProcess } from '../adapters/process-tree.js';
 import { readData } from '../config/loader.js';
@@ -44,6 +44,7 @@ export interface LegacyScriptItem { name: string; command: string }
 export interface LegacyReport {
   projectDir: string; hasLegacy: boolean; protectedItems: ProtectedItem[]; safeRemovals: RemovalItem[];
   rescueCandidates: RescueItem[]; evidenceDirs: string[]; legacyScripts: LegacyScriptItem[];
+  docsHygieneIssues: string[];
   settingsHasLegacyHooks: boolean; readmeNeedsRefresh: boolean; gitDeletedSkillHints: string[];
   isGitRepo: boolean; hasGitCommits: boolean;
 }
@@ -141,6 +142,53 @@ async function checkAgainstManifest(root: string, dirRel: string, manifest: Reco
     if (sha !== expected) reasons.push(`相对标准清单已修改 ${rel}`);
   }
   return reasons;
+}
+
+const docsPollutionExt = /\.(?:log|jsonl|tap)$/i;
+const docsPollutionDir = /(?:^|\/)(?:playwright-report|test-results)\//i;
+const docsImageExt = /\.(?:png|jpe?g|webp|gif)$/i;
+
+async function findCodeReferences(root: string, targets: string[], isGitRepo: boolean): Promise<Map<string, string[]>> {
+  const refs = new Map<string, string[]>();
+  if (!isGitRepo || targets.length === 0) return refs;
+  const grepArgs = ['grep', '-F', '-l', ...targets.flatMap(t => ['-e', t]), '--', ':!.claude/**', ':!docs/**', ':!*.md', ':!package.json', ':!package-lock.json'];
+  const res = await gitQuery(root, grepArgs);
+  if (!res.ok || !res.stdout.trim()) return refs;
+  for (const file of res.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean).slice(0, 64)) {
+    const info = await statNoFollow(join(root, file));
+    if (!info?.isFile() || info.size > 512_000) continue;
+    const text = await readFile(join(root, file), 'utf8').catch(() => '');
+    for (const target of targets) {
+      if (text.includes(target)) refs.set(target, [...(refs.get(target) ?? []), file]);
+    }
+  }
+  return refs;
+}
+
+async function inspectDocsHygiene(root: string, isGitRepo: boolean): Promise<string[]> {
+  const docsDir = join(root, 'docs');
+  if (!(await statNoFollow(docsDir))?.isDirectory()) return [];
+  const files = isGitRepo
+    ? (await gitQuery(root, ['ls-files', '-z', '--', 'docs'])).stdout.split('\0').filter(Boolean)
+    : (await listFilesRecursive(docsDir, 'docs')).filter(f => !f.isSymlink).map(f => f.rel);
+  const issues: string[] = [];
+  const pollutedDirs = new Set<string>();
+  const imagesByDir = new Map<string, number>();
+  for (const rel of files) {
+    if (docsPollutionDir.test(rel)) {
+      const m = /^(.+?\/(?:playwright-report|test-results))\//i.exec(rel);
+      if (m && !pollutedDirs.has(m[1]!)) { pollutedDirs.add(m[1]!); issues.push(`${m[1]}/（测试报告/临时产物目录）`); }
+    } else if (docsPollutionExt.test(rel)) {
+      if (issues.length < 12) issues.push(`${rel}（运行日志/过程产物）`);
+    } else if (docsImageExt.test(rel)) {
+      const dir = dirname(rel);
+      imagesByDir.set(dir, (imagesByDir.get(dir) ?? 0) + 1);
+    }
+  }
+  for (const [dir, count] of [...imagesByDir.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (count >= 15) issues.push(`${dir}/（堆叠 ${count} 张截图/图片）`);
+  }
+  return issues;
 }
 
 export async function inspectLegacy(projectDir: string, options: { keepSkills?: string[] } = {}): Promise<LegacyReport> {
@@ -249,6 +297,19 @@ export async function inspectLegacy(projectDir: string, options: { keepSkills?: 
     }
   }
 
+  const codeRefs = await findCodeReferences(root, safeRemovals.map(i => i.path), gitState.isGitRepo);
+  for (let idx = safeRemovals.length - 1; idx >= 0; idx--) {
+    const item = safeRemovals[idx]!;
+    const hitFiles = codeRefs.get(item.path);
+    if (!hitFiles || hitFiles.length === 0) continue;
+    safeRemovals.splice(idx, 1);
+    rescueCandidates.push({
+      path: item.path,
+      reason: `源码/测试/脚本中存在硬编码引用：${hitFiles.slice(0, 3).join(', ')}`,
+      suggestion: '请先解除代码/测试对该路径的依赖（稳定夹具请迁至 testdata/ 或 fixtures/），再清理该旧项',
+    });
+  }
+
   if (rescueCandidates.length > 0) {
     const manifestIdx = safeRemovals.findIndex(i => i.path === '.claude/framework-installation.json');
     if (manifestIdx >= 0) {
@@ -270,9 +331,10 @@ export async function inspectLegacy(projectDir: string, options: { keepSkills?: 
   const hasNonManagedSkills = safeRemovals.some(i => i.kind === 'skill') || rescueCandidates.some(i => i.path.startsWith('.claude/skills/'));
   const hasLegacy = hasCoreFingerprint || hasNonManagedSkills || legacyScripts.length > 0;
   const readmeNeedsRefresh = Boolean(await statNoFollow(claudeDir)) && (hasLegacy || readmeIsLegacy);
+  const docsHygieneIssues = await inspectDocsHygiene(root, gitState.isGitRepo);
   return {
     projectDir: root, hasLegacy, protectedItems, safeRemovals, rescueCandidates, evidenceDirs: foundEvidence,
-    legacyScripts, settingsHasLegacyHooks, readmeNeedsRefresh, gitDeletedSkillHints: gitState.deletedSkillHints,
+    legacyScripts, docsHygieneIssues, settingsHasLegacyHooks, readmeNeedsRefresh, gitDeletedSkillHints: gitState.deletedSkillHints,
     isGitRepo: gitState.isGitRepo, hasGitCommits: gitState.hasGitCommits,
   };
 }
@@ -319,10 +381,15 @@ export async function migrateLegacy(
 }
 
 export function formatLegacyDoctorWarning(report: LegacyReport, projectArg?: string): string[] {
+  const hygiene = report.docsHygieneIssues.length
+    ? ['Docs hygiene advisory (docs/ contains tracked logs/reports/screenshot piles; keep transient evidence in .agent-runtime/ or GitLab Issue / CI Artifacts):',
+      ...report.docsHygieneIssues.map(i => `  - ${i}`)]
+    : [];
   if (!report.hasLegacy) {
     return [
       'Legacy check: clean (no loop-harness remnants detected)',
       ...(report.settingsHasLegacyHooks ? ['Advisory: .claude/settings.json (protected) still references loop-harness hooks; remove the hooks block manually.'] : []),
+      ...hygiene,
     ];
   }
   const target = projectArg ?? report.projectDir;
@@ -333,6 +400,7 @@ export function formatLegacyDoctorWarning(report: LegacyReport, projectArg?: str
     ...report.legacyScripts.map(s => `  - [package.json script] "${s.name}": ${s.command}`),
     ...(report.settingsHasLegacyHooks ? ['  - [advisory] .claude/settings.json still contains loop-harness hooks (protected; edit manually)'] : []),
     `Next: agent-workflow migrate --cleanup-legacy --project ${target} --dry-run`,
+    ...hygiene,
   ];
 }
 
@@ -362,6 +430,10 @@ export function formatMigrateReport(report: LegacyReport, applied?: MigrateApply
           ...(!report.hasGitCommits ? ['  提示：当前目录未检测到已提交 Git 历史，请自行确认旧基线已备份。'] : [])]
         : [...report.evidenceDirs.map(d => `  - ${d}/（默认保留）`), '  提示：确认旧基线分支已在 Git 历史留存后，可追加 --purge-evidence 一并清理。']),
   ];
+  if (report.docsHygieneIssues.length > 0) {
+    lines.push('\n[仓库卫生提示（docs/）] 运行日志、QA/E2E 截图堆与过程证据建议留在 .agent-runtime/ 或 GitLab Issue / CI Artifacts，不提交进 Git docs/：',
+      ...report.docsHygieneIssues.map(i => `  - ${i}`));
+  }
   if (report.settingsHasLegacyHooks) lines.push('\n[手工提示] .claude/settings.json（永久受保护未自动修改）仍含 loop-harness hooks，请手工移除 hooks 段。');
   if (!applied && (report.safeRemovals.length || report.legacyScripts.length || report.evidenceDirs.length || report.readmeNeedsRefresh)) {
     lines.push(`\n下一步确认执行：agent-workflow migrate --cleanup-legacy --project ${target} --apply`);
