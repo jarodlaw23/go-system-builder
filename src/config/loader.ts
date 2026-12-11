@@ -19,6 +19,7 @@ export interface AgentConfig {
   dispatcher_host: string;
   gitlab?: GitLabConfig;
   auto_fix?: boolean;
+  keep_skills?: string[];
   allowed_trigger_users: string[];
   profiles: Record<string, Profile>;
   runtimes: Record<string, RuntimeSpec>;

@@ -1,108 +1,77 @@
-# 老项目清理旧框架并迁移实操手册
+# 老项目清理旧框架（`loop-harness`）并迁移实操手册
 
-本手册面向**此前已接入旧版工作流**（例如存在 `.claude/settings.json` 旧 hook、`.claude/bin/` 包装器、大量历史非 `project-*` skills、超长旧版 `AGENTS.md` 或旧证据目录）的现有业务项目。
+本手册面向**此前已接入旧版 `loop-harness` 工作流**（存在 `.claude/bin/loop-harness*`、`.claude/agents/`、40+ 旧 `.claude/skills/`、`package.json` 失效 `loop*` 脚本或历史 `.claude/evidence/`）的现有业务项目。
 
-> **核心原则**：**只清理旧框架胶水，绝不触碰业务代码、部署脚本和生产环境**；在独立 Git 分支上操作，未核对干净前不要合并回主分支。
+> **核心原则**：**先硬检测、默认预览、白名单永久保护、定制资产先抢救后清理、绝不触碰业务代码与发布链路**；始终在独立迁移分支上操作，核对干净后再合并。
 
 ---
 
-## 1. 清理与保留对照表
+## 一、三层防线总览（从硬到软）
 
-在开始删除任何文件前，先对照下面三列盘点项目现有目录：
+1. **Layer 1（硬检查）**：`agent-workflow doctor --project <DIR>` 自动探测旧框架残留指纹（`.claude/bin/loop-harness*`、`.claude/loop-state.json` / `loop-events.jsonl` / `loop.md` / `framework-installation.json` / `.claude/agents/`、非受管旧 `.claude/skills/`、`package.json` 失效 `loop*` 脚本），并给出下一步命令。
+2. **Layer 2（安全迁移工具）**：`agent-workflow migrate --cleanup-legacy [--project DIR] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]`，**默认强制 `--dry-run`（零删除）**，永久保护业务规则/私密文件/现役 Skill，并通过 `framework-installation.json` SHA-256 与非标文件扫描把定制资产单独归类为 **`[需先抢救/确认去向]`**（绝不自动静默删除）。
+3. **Layer 3（初始化与总控联动）**：`agent-workflow init` 与 `project-orchestrator` 在老项目首次接入时自动探测并提示先跑 `--dry-run`，经人工确认后再执行 `--apply`。
 
-| 分类 | 常见文件 / 目录示例 | 处理方式 |
+---
+
+## 二、清理与保留边界对照表
+
+| 分类 | 路径 / 项 | 处理策略 |
 | --- | --- | --- |
-| **必须保留（严禁误删）** | 业务源码（Go / Vue / TS）、数据库迁移、`tests/`、`Makefile`、`Dockerfile`、`.gitlab-ci.yml`（先评估再复用）、项目架构设计文档、`.env.example` | **原封不动** |
-| **需要人工合并** | 旧版 `AGENTS.md`、`CLAUDE.md` 中描述**业务域规范、架构边界、公共接口/权限/发布约束**的段落 | **先备份摘出**，再并入新生成的 `AGENTS.md` |
-| **可安全清理的旧框架残留** | 旧 `.claude/settings.json` 中的旧 hook 配置、`.claude/bin/`、非 `project-*` 的旧工作流 skills、旧版独立证据目录（如 `.evidence/` / 旧 `runs` 临时日志，非业务数据） | **确认无业务依赖后移除** |
-
-> 之所以不提供“一键自动删除旧目录 CLI”，是因为各业务仓库常把自定义脚本或项目特化规则混放在这些路径里；按对照表在独立分支上人工确认删除更安全。
+| **永久保护白名单**（任何模式绝对不触碰） | `.claude/rules/`、`.claude/settings.json`、`CLAUDE.local.md`、`.agents/`、现役受管 `.claude/skills/`（8 个 `project-*` + `ui-prototyping` + `.agents/skills/` 同步项 + `.workflow/project.yaml` 中 `keep_skills`）、所有 `git check-ignore` 命中或未追踪本地私密/临时文件（如 `.claude/glm.json`、`minimax.json`、`.claude/tmp/`、`.DS_Store`） | **原样保留** |
+| **需先抢救 / 确认去向**（禁止静默删除） | 不在 `loop-harness` 标准清单中的项目定制 Skill、相对 `framework-installation.json` SHA-256 发生过业务修改的旧 Skill/文档、含额外 `references/` 资料的旧 Skill | **单独列出提示**；请先导出有效知识至 `docs/architecture/` 或 `docs/solutions/`（或迁入 `.agents/skills/` / 登记 `keep_skills` 留用） |
+| **可安全清理的旧框架残留** | 未经修改的标准 `loop-harness` 旧 Skill、`.claude/agents/`、`.claude/bin/loop-harness*`（若目录内仅有该二进制则删目录，保留非 `loop-harness` 自定义脚本）、`.claude/loop.md`、`.claude/loop-state.json`、`.claude/loop-events.jsonl`、`.claude/framework-installation.json`、标准 `.claude/docs/`、`package.json` 中指向 `.claude/bin/loop-harness` 的 `loop*` 脚本 | **`--apply` 精准移除**，并同步刷新精简版 `.claude/README.md` |
+| **历史只读证据目录** | `.claude/evidence/`、`.claude/assignments/`、`.claude/decisions/`、`.claude/workgroups/`、`.claude/review/` | **默认保留提示**；仅当确认旧基线分支已在 Git 历史留存后显式追加 `--purge-evidence` 才一并清理 |
 
 ---
 
-## 2. 六步安全迁移流程
+## 三、同事按步迁出核对清单（6 步闭环）
 
-### Step 1：切出干净的迁移分支并备份旧规则
-
+### Step 1：切出独立迁移分支（保留旧基线）
 ```bash
 cd /path/to/your-legacy-project
-git status                         # 确保当前工作区干净或已妥善保存手头改动
+git status                                  # 确认当前工作区干净或已妥善保存
 git checkout -b chore/migrate-agent-workflow
-
-# 若旧版 AGENTS.md 体积较大、混有业务规则，先做一份临时备份对照（合完再删）
-cp AGENTS.md AGENTS.legacy.bak.md 2>/dev/null || true
 ```
+*(若希望保留一条旧框架完整基线分支，建议基于旧主干切出新集成分支如 `feature/test7`，旧分支冻结不动。)*
 
-### Step 2：清理旧框架残留（只清非业务项）
-
-先检查旧配置文件里哪些确实属于旧框架包装器：
-
+### Step 2：接入新版 `agent-workflow`
 ```bash
-# 查看旧 Claude / Agent 目录内容，逐项核实后再删
-ls -la .claude .agents 2>/dev/null || true
-```
-
-确认无自定义业务脚本后，清理旧框架胶水文件（保留项目自己的自定义规则与测试）：
-
-```bash
-# 示例：清理旧钩子二进制与旧工作流 skills（按实际清单精准删除，不要通配盲删）
-rm -rf .claude/bin .claude/hooks
-rm -f .claude/settings.json        # 若里面还有项目自己的非框架设置，请手工编辑移除 hooks 段即可
-```
-
-> 如果你的项目里原本没有任何重要业务规则在旧 `.claude/skills/` 里，也可先只移除与新版 `project-*` 同名或废弃的旧 skill 目录，再用 `git status` 逐项复核。
-
-### Step 3：接入新版轻量工作流
-
-假设本机已经做过 `agent-workflow setup --dev ... --qa ... --auto-fix`：
-
-```bash
-# 若刚才备份并准备用新版精简 AGENTS.md 替换旧超长版本，可先移走旧 AGENTS.md 让 init 生成新基线
-mv AGENTS.md AGENTS.legacy.bak.md 2>/dev/null || true
-
 agent-workflow init . --minimal
 ```
+`init` 写入 `.agents/`、`templates/implementation-plan.md`、8 个双宿主 `project-*` Skill 并保留既有 `AGENTS.md` / `CLAUDE.md`；若探测到旧 `loop-harness` 残留，会直接提示下一步预览命令。
 
-这一步会自动放入：
-- 新版 [AGENTS.md](../AGENTS.md)（自动路由总控编排）与 `CLAUDE.md`；
-- 8 套双宿主 Skill（含 `project-orchestrator`、`project-design`、`project-dev`、`project-fix`、`project-test`、`project-review`、`project-compound`、`project-ops`）与 9 份短参考；
-- 在 `.gitignore` 补入 `/.agent-runtime/`。
-
-### Step 4：把业务专属规范并回 `AGENTS.md`
-
-对照 `AGENTS.legacy.bak.md`，只把**真正属于这个业务项目**的约定（例如：服务端口号、数据库隔离约束、前端构建环境变量注意点、严禁触碰的发布分支）补充到新的 `AGENTS.md` 底部，**不要**把旧框架的长篇工作流说教再抄回来。完成后删除备份文件：
-
+### Step 3：只读预览与业务资产抢救（**必做**）
 ```bash
-rm -f AGENTS.legacy.bak.md
+agent-workflow migrate --cleanup-legacy --project . --dry-run
 ```
+逐项核对输出报告中的四个区块：
+- [ ] **`[受保护保留]`**：确认 `.claude/rules/`、`.claude/settings.json`、`.claude/glm.json` 等私密文件与受管 Skill 均在保护列；
+- [ ] **`[需先抢救/确认去向]`**：逐个检查标出的定制 Skill / `references/` 文件，将有价值的领域文档（如 Word 字段手册、业务口径）迁入 `docs/architecture/` 或 `docs/solutions/`；需要继续作为现役 Skill 留用的，迁入 `.agents/skills/` 或登记到 `.workflow/project.yaml` 的 `keep_skills`；
+- [ ] **Git 历史核查提示**：若报告提示近期提交曾删除 `.claude/skills/` 且怀疑误删，先用 `git show <sha> --stat` / `git checkout <sha>^ -- <路径>` 核查恢复；
+- [ ] **`[手工提示]`**：若 `.claude/settings.json` 仍含旧 `loop-harness` `hooks` 区块，请手工删去 `hooks` 段（保留 `permissions.deny` 与 `worktree` 配置），防止拦截 Claude Code 只读 QA。
 
-### Step 5：写入 10 行项目配置（`.workflow/project.yaml`）
+### Step 4：人工确认后执行安全清理
+```bash
+# 仅清理旧框架技能/角色/二进制与 package.json 失效 loop* 脚本（保留历史证据目录）
+agent-workflow migrate --cleanup-legacy --project . --apply
 
-根据项目的测试命令（如 `go test ./...` / `npm test` / 远端 `215` 脚本）更新 `.workflow/project.yaml`：
-
-```yaml
-dev: { runtime: codex,  model: gpt-6.2-sol, where: local }
-qa:  { runtime: claude, model: sonnet,      where: local }
-auto_fix: true
-
-checks:
-  self-check: ["go", "test", "./..."]
-  fixed-e2e:  ["npm", "run", "test:e2e"]
-
-# 若需联动公司内网 GitLab Issue / MR 看板再启用：
-# gitlab:
-#   api_base_url: http://172.16.0.10:9999/api/v4
-#   project_id: group/your-project
-#   token_env: WORKFLOW_GITLAB_TOKEN
-#   allow_insecure_http: true
+# 若已确认旧基线分支完整留存在 Git 历史中，可追加 --purge-evidence 一并清理历史只读证据目录
+agent-workflow migrate --cleanup-legacy --project . --apply --purge-evidence
 ```
+完成后，手工移除已抢救完毕的旧定制 Skill 目录（若无需再留）。
 
-### Step 6：验证与提交
+### Step 5：对齐 `AGENTS.md`、`CLAUDE.md` 与 `.workflow/project.yaml`
+- 将旧版 `AGENTS.md` 中**真正属于业务项目的规范**（技术栈、端口、`.claude/rules/` 入口、验证命令、禁止触碰的发布分支）精简并入新版 [AGENTS.md](../AGENTS.md) 底部，`CLAUDE.md` 指向 `@AGENTS.md`；
+- 按项目实际命令补全 `.workflow/project.yaml`（绝不写入明文 Token，一律用 `token_env`）。
 
+### Step 6：最终硬校验与提交
 ```bash
 agent-workflow doctor --project .
 git status
 git diff --stat
 ```
-
-确认只删掉了预期内的旧框架胶水、`.workflow/project.yaml` 不含任何明文 Token 或密码，即可提交本次迁移分支并在 T3 Code / Orca 中先拿一个小改动试跑一轮。
+核对项：
+- [ ] `agent-workflow doctor --project .` 显示 `Legacy check: clean (no loop-harness remnants detected)`；
+- [ ] `.claude/rules/`、`.claude/settings.json`、本地 gitignored 私密文件、业务源码与测试 100% 完好；
+- [ ] 项目构建与单测通过后提交迁移分支并提 MR 审核。

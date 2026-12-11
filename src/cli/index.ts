@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { readFile, realpath, writeFile } from 'node:fs/promises';
+import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createAgentAdapter, probeRuntime } from '../adapters/index.js';
 import { environmentSecrets, redactText, runProcess } from '../adapters/process-tree.js';
-import { assertAgentHost, exampleAgentsPath, loadConfig, readData } from '../config/loader.js';
+import { assertAgentHost, defaultGlobalConfig, exampleAgentsPath, loadConfig, readData } from '../config/loader.js';
 import { type ContractName, validateContract } from '../contracts/validator.js';
 import { buildPrompt } from '../engine/prompt-builder.js';
 import { FileStateStore, transcriptSink } from '../engine/store.js';
@@ -17,6 +17,7 @@ import { GitLabCIExecutor } from '../executors/gitlab-ci.js';
 import { SSHExecutor } from '../executors/ssh.js';
 import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js';
 import { initProject, setupGlobal, syncOrcaBotSoul } from './init.js';
+import { formatLegacyDoctorWarning, inspectLegacy, migrateCli } from './migrate.js';
 import { remoteCheck, runWorkflowCommand } from './workflows.js';
 import { gitlabCli } from './gitlab.js';
 import { lifecycle } from './lifecycle.js';
@@ -27,6 +28,7 @@ agent-workflow validate CONTRACT FILE
 agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix] [--orca-bot NAME]
 agent-workflow init DIR [--dry-run] [--minimal]
 agent-workflow sync DIR [--dry-run]
+agent-workflow migrate --cleanup-legacy [--project DIR] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]
 agent-workflow gitlab bootstrap|next|branches|close [--project DIR]
 agent-workflow approve [--request FILE] | --merge --run ID [--close]
 agent-workflow submit --run ID --commit SHA
@@ -59,10 +61,20 @@ async function doctor(argv: string[]): Promise<number> {
   const { values } = parseArgs({ args: argv, options: configOptions });
   const cwd = resolve(values.project ?? '.');
   let runtimes: Record<string, RuntimeSpec>;
+  let keepSkills: string[] | undefined;
   if (values.project || values.global || values.override) {
-    ({ config: { runtimes } } = await loadConfig({
-      projectRoot: cwd, globalPath: values.global, overridePath: values.override,
-    }));
+    try {
+      ({ config: { runtimes, keep_skills: keepSkills } } = await loadConfig({
+        projectRoot: cwd, globalPath: values.global, overridePath: values.override,
+      }));
+    } catch (error) {
+      const hasGlobal = await lstat(defaultGlobalConfig().path).then(() => true, () => false);
+      const hasAgents = await lstat(join(cwd, '.workflow/agents.yaml')).then(() => true, () => false);
+      if (values.global || values.override || hasGlobal || hasAgents || !(error instanceof Error) || !error.message.startsWith('Invalid agent-config:')) {
+        throw error;
+      }
+      ({ runtimes } = await readData(exampleAgentsPath) as { runtimes: Record<string, RuntimeSpec> });
+    }
   } else {
     // The shipped sample provides a probe list without consulting project credentials.
     ({ runtimes } = await readData(exampleAgentsPath) as { runtimes: Record<string, RuntimeSpec> });
@@ -76,6 +88,10 @@ async function doctor(argv: string[]): Promise<number> {
     console.log(`${name}: ${label} (${result.detail})`);
   }
   console.log('Help/version checks do not verify sign-in, model access, or File-Out.');
+  if (values.project) {
+    const legacy = await inspectLegacy(cwd, { keepSkills });
+    for (const line of formatLegacyDoctorWarning(legacy, values.project)) console.log(line);
+  }
   return 0;
 }
 
@@ -215,6 +231,7 @@ async function main([command, ...argv]: string[]): Promise<number> {
   }
   if (command === 'run' && argv[0] === 'test') return lifecycle('test', argv.slice(1));
   if (command === 'doctor') return doctor(argv);
+  if (command === 'migrate') return migrateCli(argv);
   if (command === 'run' && (argv[0] === 'design' || argv[0] === 'delivery')) {
     return runWorkflowCommand(argv[0], argv.slice(1));
   }
@@ -252,6 +269,12 @@ async function main([command, ...argv]: string[]): Promise<number> {
       mode: command, dryRun: values['dry-run'] === true, minimal: values.minimal === true,
     });
     for (const action of actions) console.log(`${action.action} ${action.path}`);
+    if (command === 'init' && await lstat(resolve(positionals[0]!)).then(s => s.isDirectory(), () => false)) {
+      const legacy = await inspectLegacy(positionals[0]!);
+      if (legacy.hasLegacy) {
+        console.log(`Warning: detected legacy loop-harness remnants. Run: agent-workflow migrate --cleanup-legacy --project ${positionals[0]} --dry-run (review before --apply).`);
+      }
+    }
     return 0;
   }
   throw new Error(`Unknown command ${command}. Use --help.`);

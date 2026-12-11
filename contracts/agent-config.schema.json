@@ -12,6 +12,12 @@
     "default_profile": { "$ref": "#/definitions/key" },
     "dispatcher_host": { "$ref": "#/definitions/text" },
     "auto_fix": { "type": "boolean" },
+    "keep_skills": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 64,
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$" }
+    },
     "gitlab": { "$ref": "#/definitions/gitlab" },
     "allowed_trigger_users": {
       "type": "array",
