@@ -72,16 +72,16 @@ agent-workflow doctor --project /path/to/your-project
 
 ---
 
-## 3. 项目配置（0～10 行简写模板）
+## 3. 项目配置（0～10 行简写模板，免重复写模型）
 
-如果全局已跑过 `agent-workflow setup --dev ... --qa ...`，新 Go / Node 项目在 `init --minimal` 后 **可以 0 编辑直接运行**。
+如果全局已跑过 `agent-workflow setup --dev ... --qa ... --auto-fix`，新 Go / Node 项目在 `init --minimal` 后 **可以 0 编辑直接运行**。
 
-需要自定义测试命令、切换本地/远程测试或接入内网 GitLab 时，在 `.workflow/project.yaml` 写下面 10 行以内简写即可（引擎会自动展开为完整六维契约并做严格安全校验）：
+需要自定义本项目专属测试命令、切换本地/远程测试或接入内网 GitLab 时，`.workflow/project.yaml` **无需重复写开发/QA 模型**（自动继承全局 `runtime` 与 `model`；单次临时换模型用 `--override` 覆盖即可）：
 
 ```yaml
-dev: { runtime: codex,  model: gpt-6.2-sol, where: local }
-qa:  { runtime: claude, model: sonnet,      where: local }  # 切远端时改为 where: ssh 或 gitlab-ci
-auto_fix: true
+# 已配全局 setup 时，可省略 runtime/model，仅按需覆盖执行位置 where（local / ssh / gitlab-ci）
+dev: { where: local }
+qa:  { where: local }   # 切远程算力机时改为 where: ssh 或 gitlab-ci
 
 checks:
   self-check: ["npm", "test"]
@@ -98,7 +98,7 @@ checks:
 #   post_merge_stage: stage:verify-105  # 可选：MR 合入后先停在部署验证列，验收后 gitlab close
 ```
 
-> 全局配置过 `dev`/`qa` 时，项目里只覆盖单一字段（例如只写 `qa: { where: ssh }`）也会自动继承全局的 `runtime` 与 `model`。
+> 也可以在项目里显式写 `dev: { runtime: codex, model: gpt-6.2-sol, where: local }`、`fix: { ... }`（不写则继承 `dev`）或 `qa: { runtime: claude, model: sonnet, where: ssh }` 按项目独立覆写。
 
 ---
 
@@ -121,7 +121,15 @@ checks:
 - **做新功能**：*“帮我给收款接口增加防重校验，先和我对齐方案和改动边界再开始。”* → 对话确认后说 *“方案确认了，开干”* → 自动隔离开发、过静态删测门禁、独立异构验收、停在合并前汇报给你拍板。
 - **修 Bug**：*“收款金额传负数时报错不清晰，按 bug 修复并独立测试，先和我说清楚拟改范围。”* → 确认后直接走 `bug_fix` 快捷流完成修复与复验。
 - **显式调用单一阶段**：也可以按需直接点名 `$project-orchestrator`（或 `/project-orchestrator`）以及其余单阶段入口（`project-design`、`project-dev`、`project-fix`、`project-test`、`project-review`、`project-ops`、`project-compound`）。
-- **通过 Orca Bot 跨项目总控**：执行一次 `agent-workflow setup --orca-bot <bot名>` 注入托管说明书（[templates/orca/bot-soul.md](templates/orca/bot-soul.md)）后，即可直接在 Orca Bot 中按项目简称或动态发现的仓库启动四点对齐与确定性交付。
+- **通过 Orca Bot 总控（支持多项目隔离与设计期原型混合接力）**：执行 `agent-workflow setup --orca-bot <bot名>` 无损注入托管说明书（[templates/orca/bot-soul.md](templates/orca/bot-soul.md)）。
+  - **多项目隔离**：1～2 个关联仓可共用 1 个 Bot；多个独立主力业务推荐 **一项目一 Bot**（顶部自定义区仅绑定该仓路径，防串台与记忆污染），统一用 `--orca-bot` 升级托管区块。
+  - **设计期原型混合接力**：先由擅长架构推理的模型在 Bot 定稿 `docs/plans/<topic>.md`；确认后由 Bot 按三级优先级（当次点名 > `SOUL.md` 顶部自定义偏好 > 4 点确认单询问）执行 `orca agent launch --surface chat --focus` 拉起擅长 UI 的独立可见会话仅在原型草稿目录高频微调（零传话、不碰正式代码）；定稿后回 Bot 比对差异并回填唯一设计基线锁 SHA，再交由 `agent-workflow` 确定性引擎完成开发、防删测门禁、异构独立 QA 与 MR 交付。
+  - 顶部自定义保留区示例（`~/.orca/bots/<bot名>/SOUL.md`，托管块升级绝不覆盖）：
+    ```markdown
+    ## 受管项目与设计期原型偏好（自定义保留区）
+    - 主管项目：`my-app` → `/path/to/my-app`
+    - 默认 UI 原型模型：`--agent <如 claude / gemini>`，`--model <可选模型ID>`（留空则按次指定）
+    ```
 
 常用底层查询与控制命令速查：
 

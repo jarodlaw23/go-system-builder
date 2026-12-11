@@ -21,11 +21,11 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 
 1. 若全局或项目尚未接入，经用户确认后执行 `agent-workflow setup --dev <runtime:model> --qa <runtime:model> --auto-fix || true`（一次性写入全局默认，已有时可用 `--force` 更新）与 `agent-workflow init . --minimal`。若 `init` 或 `doctor` 探测到旧版 `loop-harness` 残留，只用一句话提示用户先运行 `agent-workflow migrate --cleanup-legacy --project . --dry-run` 核对待清理与待抢救业务资产清单，**经人工确认后再执行 `--apply`**（仅在确认旧基线分支已在 Git 历史留存时才追加 `--purge-evidence`），详见 [老项目迁移手册](../../../docs/migration-from-legacy.md)。
 2. 与用户只确认关心的选型（其余由引擎自动展开）：
-   - `dev` / `qa` 的 `runtime`（如 `codex` / `claude`）与 `model`（如 `gpt-6.2-sol` / `sonnet`）；
+   - `dev` / `qa` 的 `runtime` 与 `model`（若已在全局 `~/.config/agent-workflow/config.yaml` 配好默认模型，项目 `.workflow/project.yaml` **可免写模型**，单次临时换模型用 `--override`）；
    - 执行位置 `where`：`local`（本地 `project-local`）、`ssh`（如 215 `ssh-isolated`）、`gitlab-ci`（`gitlab-ci-isolated`）或已定义的执行目标名；
    - 测试命令 `checks`（如 `self-check`、`fixed-e2e`）及是否启用自动返修 `auto_fix`。
 3. 如用户要调整选型，只写最小简写 `.workflow/project.yaml`（GitLab 可选，包含 `api_base_url`、`project_id`、`token_env`，按需加 `allow_insecure_http: true`、`base_branch`、`target_branch`、`post_merge_stage`、`require_different_host`），再用 `agent-workflow doctor --project .` 核验工具可用；启用 GitLab 时运行一次 `agent-workflow gitlab bootstrap --project .` 幂等补齐彩色阶段标签与看板列。
-4. 若用户需要在 Orca 常驻 Bot 中跨项目调度，可执行一次 `agent-workflow setup --orca-bot <bot名>` 将通用总控说明书（`templates/orca/bot-soul.md`）按托管标记块无损注入 `~/.orca/bots/<name>/SOUL.md`，保留 Bot 既有自定义人设与项目别名。
+4. 若用户在 Orca 中使用常驻 Bot 调度（多个独立主力业务项目推荐**一项目一 Bot** 防串台与记忆污染），可执行一次 `agent-workflow setup --orca-bot <bot名>` 将通用总控说明书（`templates/orca/bot-soul.md`）按托管标记块无损注入 `~/.orca/bots/<name>/SOUL.md`，保留顶部自定义项目绑定、默认 UI 原型模型偏好与人设。
 
 ## 2. 面向用户的纯人话汇报规则
 
@@ -43,7 +43,7 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 
 1. **新功能 / Brainstorm 路径**：
    - 先做现状只读核对，起草含四态标注、`risks`、`write_paths`、`forbidden_paths` 与 Given/When/Then AC 的设计草案，运行 `agent-workflow run design --project .` 获取 `Design Router` 深度、DDD 档位与命中的架构规范，逐项核对用户场景与约束后再按第 2 节格式向用户对齐拍板；
-   - 待用户明确确认（及所有 `open` 项拍板）后，落盘或更新设计基线文档（`docs/plans/<topic>.md` 或既有基线），提交并锁定设计基线 Git SHA，写入带完整 `specRevision` 的 `.workflow/design.json`；
+   - 待用户明确确认（及所有 `open` 项拍板）后，先将方案落盘至设计文档（`docs/plans/<topic>.md` 或既有基线）；若需先画交互 UI 原型，允许按“方案定稿 → 独立 UI 模型可见会话在原型草稿目录高频微调（不碰正式代码与测试）→ 定稿后将原型变更回填至唯一设计基线”完成混合接力，随后提交并锁定设计基线完整 Git SHA，写入带 `specRevision` 的 `.workflow/design.json`；
    - 调用 `agent-workflow approve --project .`（自动清理 `.workflow/design.json` 保持工作区干净；GitLab 模式下按标准 YAML Frontmatter + 四段中文模板发布 Issue 并自动归类 `prio:*`/`type:*` 标签），随后调用 `agent-workflow run delivery --plan-key <KEY>`（或 `agent-workflow gitlab next --run`）免 `delivery.json` 直跑闭环：在 Orca 规范分支子工作区拉起可见开发对话、过静态与禁改红线、跑开发自测、自动推送短分支并创建/更新 `Refs #<id>` MR、启动全新只读异构 QA 对抗验收；若失败且为 `product_defect`/`test_defect` 则自动注 `failure_dossier` 同分支同 MR 闭环返修，若为 `design_defect` 则写 4 行冲突评论暂停回流设计，终停待合并态并用 4 点人话汇报。
 2. **修 Bug 快捷路径**：
    - 当用户提出“这里有个 bug / XX 报错”时，先只读定位根因与最小修复范围；若未命中金额/权限/并发等高风险词，**跳过重型设计仪式**，用 4 点人话说明“根因 + 允许写入/物理禁改范围 + 复现用例 + 拟用模型/环境”并请用户确认；

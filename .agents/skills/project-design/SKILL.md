@@ -7,7 +7,7 @@ description: 显式调用以澄清需求、确定设计分线并形成可独立�
 
 1. 核对现状。沿实际入口查看相关界面、接口、权限、持久化与历史数据。先核实可由代码和证据回答的问题；存在真实取舍时，提出带推荐和代价的选项。需求、假设、未决项、排除范围分别标为 `confirmed`、`assumed`、`open`、`out_of_scope`。
 2. 用 [Design Router](../../references/design-router-and-tracks.md) 选择 **System / Module / Feature / Architecture / Quick Change / Bug Fix**。已明确且低风险的缺陷可转 [修复](../project-fix/SKILL.md)，局部快改写清 AC 后可转 [开发](../project-dev/SKILL.md)。金额、库存、权限、租户、并发或迁移触发设计升级。按范围多选 A（对象、角色与字段）、B（事件与状态）、C（路径与交互）；架构 Profile 在 `simple`、`lightweight-ddd`、`advanced` 中选择。
-3. 对照 [领域建模](../../references/domain-modeling.md)、[状态与事件](../../references/state-machine-and-events.md)、[数据库变更](../../references/database-change.md)、[安全审查](../../references/security-review.md) 按风险核对设计。需要原型时读取 [原型接缝](../../references/ui-prototype-seam.md)，标清模拟范围及真实接口、写入作用域、刷新重读和历史数据映射。设计默认只产方案与必要原型。
+3. 对照 [领域建模](../../references/domain-modeling.md)、[状态与事件](../../references/state-machine-and-events.md)、[数据库变更](../../references/database-change.md)、[安全审查](../../references/security-review.md) 按风险核对设计。需要原型时读取 [原型接缝](../../references/ui-prototype-seam.md)，标清模拟范围及真实接口、写入作用域、刷新重读和历史数据映射；交互原型可交由独立 UI 模型会话仅在原型草稿目录高频迭代（不碰正式源码与测试），定稿后须先将差异回填至唯一设计基线再锁 SHA。设计默认只产方案与必要原型。
 4. 将结论写到同一 Issue 或 [实施计划](../../../templates/implementation-plan.md)。Design-to-Test 将权限、状态转换与不变量转成编号稳定、可观察的 AC，逐条给出入口、条件、动作、结果与需要的测试层级。涉及公共接口、权限、迁移或历史数据时，写清兼容与恢复要求。
 5. 核对方案引用、必填项、跨模块冲突和迁移恢复。人工 `approve` 后锁定设计文档完整 Git SHA。经授权，按稳定 `plan_key` 幂等同步可执行任务，并校验 `depends_on` 无环。批准前草稿如已登记，只能处于 `stage:backlog`；批准基线变化时先重新确认。见 [GitLab 与远程 CI](../../references/gitlab-and-remote-ci.md)。
 6. 交付设计路径和版本、已确认与待确认事项、AC、风险、依赖与下一步。宿主若尚未提供审批或发布能力，记录待执行项及其前置条件。
