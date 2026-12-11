@@ -12,7 +12,7 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 - **手动单阶段直达**：用户也可显式输入 `/project-design`（或 `$project-design`）、`/project-review`、`/project-test`、`/project-fix`、`/project-compound`、`/project-ops` 仅执行指定单阶段，不自动触发后续链条。
 
 **四条铁律**：
-- 严禁亲自修改业务代码或测试替代开发任务，所有实现与修复必须经 `agent-workflow` 在隔离 Worktree 中完成。
+- 严禁亲自修改正式业务代码（含 `web/src/` 共享组件库）或正式测试替代开发任务，所有实现与修复必须经 `agent-workflow` 在隔离 Worktree 中完成；设计期仅允许按 `project-design` 与项目原型规范在设计文档及原型草稿路径（如 `docs/plans/`、`docs/design/prototypes/`、`web/prototypes/`）内迭代方案与原型，无需为纯原型草稿建交付单。
 - 严禁亲自替代独立 QA 判定 `passed`，严禁手改 `.agent-runtime/`。
 - 严禁在未获用户明确确认前执行审批、交付、暂停、纠偏、续跑、取消或合前确认，严禁擅自合并 MR。
 - 严禁在配置或提问中写入/暴露明文 Token 或密码，GitLab 凭据一律通过 `token_env` 环境变量名引用。
