@@ -585,7 +585,26 @@ test('setup --orca-bot safely creates, appends, updates idempotently, combines w
   assert.equal(await readFile(cfgPath, 'utf8'), 'existing-sentinel\n');
   const createdSoul = await readFile(join(home, '.orca/bots/helper-bot/SOUL.md'), 'utf8');
   assert.match(createdSoul, /^# helper-bot\n/);
+  assert.match(createdSoul, /## 受管项目与设计期原型偏好（自定义保留区）/);
   assert(createdSoul.includes(template.trim()));
+
+  // 1b) --orca-bot with --project scaffolds a dedicated single-project header and stays idempotent
+  const projDir = join(home, 'demo-erp');
+  await mkdir(projDir, { recursive: true });
+  const scopedBot = configCli(home, ['setup', '--orca-bot', 'erp-bot', '--project', projDir]);
+  assert.equal(scopedBot.status, 0, scopedBot.stderr);
+  assert.match(scopedBot.stdout, /^create /);
+  assert.equal(await readFile(cfgPath, 'utf8'), 'existing-sentinel\n');
+  const scopedSoul = await readFile(join(home, '.orca/bots/erp-bot/SOUL.md'), 'utf8');
+  assert.match(scopedSoul, /^# erp-bot\n/);
+  assert.match(scopedSoul, /## 唯一受管项目（自定义保留区）/);
+  assert(scopedSoul.includes(`\`demo-erp\` → \`${projDir}\``));
+  assert.match(scopedSoul, /## 设计期原型偏好（自定义保留区）/);
+  assert(scopedSoul.includes(template.trim()));
+  const scopedAgain = configCli(home, ['setup', '--orca-bot', 'erp-bot', '--project', join(home, 'other-ignored')]);
+  assert.equal(scopedAgain.status, 0, scopedAgain.stderr);
+  assert.match(scopedAgain.stdout, /^unchanged /);
+  assert.equal(await readFile(join(home, '.orca/bots/erp-bot/SOUL.md'), 'utf8'), scopedSoul);
 
   // 2) Append preserves existing custom SOUL.md text and is idempotent on subsequent runs
   const customSoulPath = join(home, '.orca/bots/custom-bot/SOUL.md');
@@ -624,7 +643,15 @@ test('setup --orca-bot safely creates, appends, updates idempotently, combines w
   assert(await readData(comboCfg));
   assert((await readFile(join(home, '.orca/bots/combo-bot/SOUL.md'), 'utf8')).includes(template.trim()));
 
-  // 5) Security & malformed marker rejections
+  // 5) Security, flag pairing & malformed marker rejections
+  const projectOnly = configCli(home, ['setup', '--project', projDir]);
+  assert.equal(projectOnly.status, 1);
+  assert.match(projectOnly.stderr, /--project requires --orca-bot/);
+  for (const badProj of ['', '   ', '/tmp/a\nb', '/tmp/`bad`']) {
+    const r = configCli(home, ['setup', '--orca-bot', 'bad-proj-bot', '--project', badProj]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /Invalid Orca bot project path/);
+  }
   for (const badName of ['../escape', 'a/b', '']) {
     const r = configCli(home, ['setup', '--orca-bot', badName]);
     assert.equal(r.status, 1);

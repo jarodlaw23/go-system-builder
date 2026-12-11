@@ -47,9 +47,9 @@ agent-workflow doctor
 ```bash
 agent-workflow setup --dev codex:gpt-6.2-sol --qa claude:sonnet --auto-fix
 
-# 可选：若你在 Orca 中使用独立 Bot 充当跨项目总控，可同步/升级通用操作说明书
-# （仅更新托管标记块，保留你自己编写的 Bot 人设与项目简称表，绝不覆盖自定义区）
-agent-workflow setup --orca-bot <bot名>
+# 可选：为 Orca 独立 Bot 初始化或升级通用总控说明书（加 --project 时自动生成单项目专管骨架；
+# 已有 SOUL.md 时仅刷新托管标记块，保留你自己编写的人设、项目绑定与原型偏好）
+agent-workflow setup --orca-bot <bot名> [--project /path/to/your-project]
 ```
 
 > 已有全局配置需要更新时加 `--force`。CLI 凭据只通过本机客户端登录态或受控环境变量注入，**严禁**将 Token 或 API Key 写入配置文件。
@@ -121,8 +121,8 @@ checks:
 - **做新功能**：*“帮我给收款接口增加防重校验，先和我对齐方案和改动边界再开始。”* → 对话确认后说 *“方案确认了，开干”* → 自动隔离开发、过静态删测门禁、独立异构验收、停在合并前汇报给你拍板。
 - **修 Bug**：*“收款金额传负数时报错不清晰，按 bug 修复并独立测试，先和我说清楚拟改范围。”* → 确认后直接走 `bug_fix` 快捷流完成修复与复验。
 - **显式调用单一阶段**：也可以按需直接点名 `$project-orchestrator`（或 `/project-orchestrator`）以及其余单阶段入口（`project-design`、`project-dev`、`project-fix`、`project-test`、`project-review`、`project-ops`、`project-compound`）。
-- **通过 Orca Bot 总控（支持多项目隔离与设计期原型混合接力）**：执行 `agent-workflow setup --orca-bot <bot名>` 无损注入托管说明书（[templates/orca/bot-soul.md](templates/orca/bot-soul.md)）。
-  - **多项目隔离**：1～2 个关联仓可共用 1 个 Bot；多个独立主力业务推荐 **一项目一 Bot**（顶部自定义区仅绑定该仓路径，防串台与记忆污染），统一用 `--orca-bot` 升级托管区块。
+- **通过 Orca Bot 总控（支持多项目隔离与设计期原型混合接力）**：执行 `agent-workflow setup --orca-bot <bot名> [--project /path/to/your-project]` 无损生成/升级托管说明书（[templates/orca/bot-soul.md](templates/orca/bot-soul.md)）。
+  - **多项目隔离**：1～2 个关联仓可共用 1 个 Bot；多个独立主力业务推荐 **一项目一 Bot**——加 `--project <目录>` 首次创建时自动生成单项目专管顶部骨架（防串台与记忆污染，也方便在 Orca 直接整仓挂载该项目 Skill），后续统一用 `--orca-bot` 升级托管区块。
   - **设计期原型混合接力**：先由擅长架构推理的模型在 Bot 定稿 `docs/plans/<topic>.md`；确认后由 Bot 按三级优先级（当次点名 > `SOUL.md` 顶部自定义偏好 > 4 点确认单询问）执行 `orca agent launch --surface chat --focus` 拉起擅长 UI 的独立可见会话仅在原型草稿目录高频微调（零传话、不碰正式代码）；定稿后回 Bot 比对差异并回填唯一设计基线锁 SHA，再交由 `agent-workflow` 确定性引擎完成开发、防删测门禁、异构独立 QA 与 MR 交付。
   - 顶部自定义保留区示例（`~/.orca/bots/<bot名>/SOUL.md`，托管块升级绝不覆盖）：
     ```markdown

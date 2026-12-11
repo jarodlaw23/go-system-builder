@@ -25,7 +25,7 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
    - 执行位置 `where`：`local`（本地 `project-local`）、`ssh`（如 215 `ssh-isolated`）、`gitlab-ci`（`gitlab-ci-isolated`）或已定义的执行目标名；
    - 测试命令 `checks`（如 `self-check`、`fixed-e2e`）及是否启用自动返修 `auto_fix`。
 3. 如用户要调整选型，只写最小简写 `.workflow/project.yaml`（GitLab 可选，包含 `api_base_url`、`project_id`、`token_env`，按需加 `allow_insecure_http: true`、`base_branch`、`target_branch`、`post_merge_stage`、`require_different_host`），再用 `agent-workflow doctor --project .` 核验工具可用；启用 GitLab 时运行一次 `agent-workflow gitlab bootstrap --project .` 幂等补齐彩色阶段标签与看板列。
-4. 若用户在 Orca 中使用常驻 Bot 调度（多个独立主力业务项目推荐**一项目一 Bot** 防串台与记忆污染），可执行一次 `agent-workflow setup --orca-bot <bot名>` 将通用总控说明书（`templates/orca/bot-soul.md`）按托管标记块无损注入 `~/.orca/bots/<name>/SOUL.md`，保留顶部自定义项目绑定、默认 UI 原型模型偏好与人设。
+4. 若用户在 Orca 中使用常驻 Bot 调度（多个独立主力业务项目推荐**一项目一 Bot** 防串台与记忆污染），可执行 `agent-workflow setup --orca-bot <bot名> [--project <项目目录>]` 首次生成单项目专管骨架或按托管标记块无损刷新 `~/.orca/bots/<name>/SOUL.md`（保留顶部自定义项目绑定、默认 UI 原型模型偏好与人设）。
 
 ## 2. 面向用户的纯人话汇报规则
 

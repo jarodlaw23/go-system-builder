@@ -26,7 +26,7 @@ import { ops } from './ops.js';
 
 const usage = `agent-workflow doctor [--project DIR] [--global FILE] [--override FILE] [--check-remote]
 agent-workflow validate CONTRACT FILE
-agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix] [--orca-bot NAME]
+agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix] [--orca-bot NAME [--project DIR]]
 agent-workflow init DIR [--dry-run] [--minimal]
 agent-workflow sync DIR [--dry-run]
 agent-workflow migrate --cleanup-legacy [--project DIR] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]
@@ -282,10 +282,11 @@ async function main([command, ...argv]: string[]): Promise<number> {
   }
   if (command === 'setup') {
     const { values } = parseArgs({ args: argv, options: {
-      force: { type: 'boolean' }, path: { type: 'string' }, 'orca-bot': { type: 'string' },
+      force: { type: 'boolean' }, path: { type: 'string' }, 'orca-bot': { type: 'string' }, project: { type: 'string' },
       dev: { type: 'string' }, qa: { type: 'string' }, 'auto-fix': { type: 'boolean' },
     } });
     const bot = values['orca-bot'];
+    if (values.project !== undefined && bot === undefined) throw new Error('--project requires --orca-bot');
     if (bot === undefined || values.force !== undefined || values.path !== undefined ||
         values.dev !== undefined || values.qa !== undefined || values['auto-fix'] !== undefined) {
       const created = await setupGlobal(values.path, values.force, {
@@ -293,7 +294,10 @@ async function main([command, ...argv]: string[]): Promise<number> {
       });
       console.log(`Created ${created}\nNext: agent-workflow init <dir> --minimal`);
     }
-    if (bot !== undefined) { const res = await syncOrcaBotSoul(bot); console.log(`${res.action} ${res.path}`); }
+    if (bot !== undefined) {
+      const res = await syncOrcaBotSoul(bot, { project: values.project });
+      console.log(`${res.action} ${res.path}`);
+    }
     return 0;
   }
   if (command === 'init' || command === 'sync') {

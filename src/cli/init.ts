@@ -297,10 +297,34 @@ export async function setupGlobal(pathOption?: string, force = false, options: S
 const botMarkerStart = '<!-- agent-workflow:orca-bot:start -->';
 const botMarkerEnd = '<!-- agent-workflow:orca-bot:end -->';
 
+function orcaBotHeader(botName: string, rawProject?: string): string {
+  if (rawProject === undefined) {
+    return [
+      `# ${botName}`, '', '## 受管项目与设计期原型偏好（自定义保留区）', '',
+      '- 受管项目：留空则通过 `orca worktree list --json` 动态发现（主力独立业务建议改为仅绑定 1 个目标项目路径）',
+      '- 默认 UI 原型执行器：暂留空（确认方案后由主人当次指定 `--agent` / `--model`；确定常用组合后可写在此处）',
+    ].join('\n');
+  }
+  const trimmed = rawProject.trim();
+  if (!trimmed || /[\r\n\x00-\x1f\x7f`]/.test(trimmed)) throw new Error(`Invalid Orca bot project path: ${rawProject}`);
+  const projectPath = resolve(trimmed), alias = basename(projectPath) || botName;
+  return [
+    `# ${botName}`, '',
+    `你是主人的 \`${alias}\` 专属研发总控管家（单项目专管 Orchestrator），仅负责该项目的设计对齐、原型交接与 \`agent-workflow\` 确定性交付，不主动跨仓操作其他项目。`, '',
+    '## 唯一受管项目（自定义保留区）', '',
+    `- \`${alias}\` → \`${projectPath}\`（严守单仓边界，保持上下文与 \`MEMORY.md\` 纯净）`, '',
+    '## 设计期原型偏好（自定义保留区）', '',
+    '- 默认 UI 原型执行器：暂留空（确认方案后由主人当次指定 `--agent` / `--model`；确定常用组合后可写在此处，如 `--agent codex --model <model>`）',
+  ].join('\n');
+}
+
 /** Safely create or idempotently refresh the framework-managed block inside ~/.orca/bots/<name>/SOUL.md. */
-export async function syncOrcaBotSoul(botName: string, homeOverride?: string): Promise<{ path: string; action: 'create' | 'update' | 'append' | 'unchanged' }> {
+export async function syncOrcaBotSoul(
+  botName: string, options: { homeOverride?: string; project?: string } = {},
+): Promise<{ path: string; action: 'create' | 'update' | 'append' | 'unchanged' }> {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(botName)) throw new Error(`Invalid Orca bot name: ${botName}`);
-  const homeDir = homeOverride ?? defaultGlobalConfig().home;
+  const header = orcaBotHeader(botName, options.project);
+  const homeDir = options.homeOverride ?? defaultGlobalConfig().home;
   const { path, root, managed, target } = await resolveManagedTarget(join(homeDir, '.orca', 'bots', botName, 'SOUL.md'), homeDir);
   const exists = await inspect(target);
   if (exists && !exists.isFile()) throw new Error(`Expected an ordinary file: ${path}`);
@@ -309,7 +333,7 @@ export async function syncOrcaBotSoul(botName: string, homeOverride?: string): P
   let action: 'create' | 'update' | 'append' | 'unchanged', next: string;
   if (!exists) {
     action = 'create';
-    next = `# ${botName}\n\n${block}\n`;
+    next = `${header}\n\n${block}\n`;
   } else {
     const current = (await readRegular(target))!.toString('utf8');
     const start = current.indexOf(botMarkerStart), end = current.indexOf(botMarkerEnd);

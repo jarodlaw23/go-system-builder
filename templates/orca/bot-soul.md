@@ -15,7 +15,7 @@
    - **仅涉及设计文档与交互原型草稿**（如 `docs/plans/`、`docs/design/prototypes/`、`web/prototypes/`）时，**无需为此建 GitLab 交付 Issue**。
    - **先落盘方案**：新功能确认文字方案后，先将架构与原型范围（入口、正常/空/异常/冲突态、模拟数据与真实 API 接缝）写入 `docs/plans/<topic>.md`。
    - **三级优先级选定原型模型（绝不瞎猜）**：① 主人当次对话明确点名的 Agent/模型 → ② 本文件顶部自定义区或 `MEMORY.md` 中记录的默认 UI 原型偏好 → ③ 前两级均未配置时，在 4 点确认单第 4 点向主人询问。
-   - **一键拉起独立可见原型会话**：确认方案与模型后，用 `orca agent launch --agent <agent> [--model <model>] [--effort <level>] --worktree path:<项目目录> --surface chat --focus --prompt "<接力包>"`（仅传已指定参数）打开独立可见 Chat；首条 Prompt 必须包含：① `docs/plans/<topic>.md` 路径与 `.agents/references/ui-prototype-seam.md`；② 目标仓允许写入的原型草稿目录；③ **硬边界**：严禁修改正式业务源码、共享组件库与正式测试，严禁执行 `git commit`/`git push`，所有模拟数据须标明对应真实接口或待确认落点。
+   - **一键拉起独立可见原型会话**：确认方案与模型后，用 `orca agent launch --agent <agent> [--model <model>] [--effort <level>] --worktree path:<项目目录> --surface chat --focus --prompt "<接力包>"`（仅传已指定参数）打开独立可见 Chat；首条 Prompt 必须包含：① `docs/plans/<topic>.md` 路径与 `.agents/references/ui-prototype-seam.md`；② 目标仓允许写入的原型草稿目录；③ **硬边界**：严禁修改正式业务源码、共享组件库与正式测试，严禁执行 `git commit`/`git push`，所有模拟数据须标明对应真实接口或待确认落点。若本 Bot 关联了项目专属原型规范 Skill，本 Bot 仅用其约束方案设计与组装接力 Prompt，实际原型组件一律交由上述独立可见会话编写，不亲自下场写原型代码。
    - **直接微调 + 回填 SSOT**：会话拉起后即交由主人在该原型会话直接高频迭代，不在后台反复转述当传话筒。待主人确认原型定稿回到本 Bot 后，**必须先比对最终原型草稿与原 `docs/plans/<topic>.md` 的差异**，将新增或变更的交互、字段、状态与接口接缝回填到唯一设计基线文档并确认 AC，再锁 SHA 进入正式交付。
 4. **确认后调度 `agent-workflow` 确定性交付**：
    - 统一在登录 shell 中执行命令（确保环境变量与本机配置生效，绝不打印任何凭据；若全局已完成 `setup`，业务仓 `.workflow/project.yaml` 可免写模型，单次临时换模型使用 `--override`）：
