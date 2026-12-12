@@ -167,7 +167,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       if (stage === 'Done' && mr && mr.state !== 'merged') {
         let retargetedTo: string | undefined;
         const finalTarget = config.gitlab?.target_branch;
-        if (backend instanceof GitLabTaskBackend && config.gitlab?.stack_on_ready_merge && saved.recipe.mrIid &&
+        if (backend instanceof GitLabTaskBackend && config.gitlab?.stack_on_ready_merge !== false && saved.recipe.mrIid &&
             finalTarget && mr.targetBranch && mr.targetBranch !== finalTarget) {
           await backend.retargetMergeRequest(saved.recipe.mrIid, finalTarget);
           retargetedTo = finalTarget;

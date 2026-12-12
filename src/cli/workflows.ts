@@ -261,7 +261,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
   }
   const remote = config.gitlab?.remote ?? 'origin';
   const approved = await backend.assertReady(recipe.planKey);
-  const stack = backend instanceof GitLabTaskBackend && config.gitlab?.stack_on_ready_merge && recipe.baseSha === undefined
+  const stack = backend instanceof GitLabTaskBackend && config.gitlab?.stack_on_ready_merge !== false && recipe.baseSha === undefined
     ? await backend.resolveStackBase(recipe.planKey) : undefined;
   const baseRef = recipe.baseSha ?? stack?.baseSha ?? config.gitlab?.base_branch ?? 'HEAD';
   const baseSha = await resolveCommit(repo, baseRef).catch(async error => {

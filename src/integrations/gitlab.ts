@@ -445,8 +445,9 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     return item;
   }
   async get(planKey: string) { const item = await this.getEntry(planKey); return item ? local(item) : undefined; }
+  private stackEnabled(): boolean { return this.config.stack_on_ready_merge !== false; }
   private isDepMerged(stage: string): boolean {
-    return stage === 'stage:done' || (this.config.stack_on_ready_merge === true && Boolean(this.config.post_merge_stage) && stage === this.config.post_merge_stage);
+    return stage === 'stage:done' || (this.stackEnabled() && Boolean(this.config.post_merge_stage) && stage === this.config.post_merge_stage);
   }
   private isStackParent(entry: Entry | undefined): entry is Entry {
     return Boolean(entry && entry.stage === 'stage:ready-merge' && entry.routing.work_branch && exact(sha, entry.routing.candidate_sha));
@@ -455,7 +456,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     const items = [...(await this.index()).values()], byKey = new Map(items.map(entry => [entry.task.plan_key, entry]));
     const tasks = items.map(local);
     const allowed = (stage: string) => active.has(stage) || (Boolean(this.config.post_merge_stage) && stage === this.config.post_merge_stage);
-    const stacked = this.config.stack_on_ready_merge === true;
+    const stacked = this.stackEnabled();
     const depReady = stacked ? (dep: LocalTask) => {
       const entry = byKey.get(dep.task.plan_key);
       return this.isDepMerged(dep.stage) || this.isStackParent(entry);
@@ -475,7 +476,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   async resolveStackBase(planKey: string): Promise<{
     baseBranch: string; targetBranch: string; baseSha: string; parentPlanKey: string; parentMrIid?: number;
   } | undefined> {
-    if (this.config.stack_on_ready_merge !== true) return undefined;
+    if (!this.stackEnabled()) return undefined;
     const byKey = await this.index(), entry = byKey.get(planKey);
     if (!entry) return undefined;
     const unmerged = entry.task.depends_on.map(dep => byKey.get(dep)).filter((d): d is Entry => Boolean(d && !this.isDepMerged(d.stage)));
@@ -527,7 +528,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       if ((role === 'qa' && entry.stage !== 'stage:ready-test') || (role === 'dev' && entry.stage !== 'stage:rework' && entry.stage !== 'stage:ready-dev')) return false;
       if (this.config.require_different_host && entry.stage === 'stage:ready-test' && entry.routing.last_dev_host === hostTag) return false;
       const deps = entry.task.depends_on.map(dep => byKey.get(dep));
-      if (this.config.stack_on_ready_merge !== true) return deps.every(d => d?.stage === 'stage:done');
+      if (!this.stackEnabled()) return deps.every(d => d?.stage === 'stage:done');
       let unmergedParents = 0;
       for (const dep of deps) {
         if (!dep) return false;

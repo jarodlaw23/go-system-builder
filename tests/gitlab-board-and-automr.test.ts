@@ -176,7 +176,7 @@ async function harness(t: TestContext, options: {
     host_label: 'mac',
     ...(options.postMergeStage ? { post_merge_stage: options.postMergeStage as `stage:${string}` } : {}),
     ...(options.requireDiffHost ? { require_different_host: true } : {}),
-    ...(options.stackOnReadyMerge ? { stack_on_ready_merge: true } : {}),
+    ...(options.stackOnReadyMerge !== undefined ? { stack_on_ready_merge: options.stackOnReadyMerge } : {}),
   };
 
   const agentScript = join(root, 'agent.mjs');
@@ -279,7 +279,7 @@ test('gitlab bootstrap creates color labels, upgrades bare #6699cc labels, popul
 });
 
 test('GitLab delivery without mrIid auto-pushes branch, creates Refs MR, handles rework on same MR, supports post_merge_stage & close', async t => {
-  const h = await harness(t, { postMergeStage: 'stage:verify-105' });
+  const h = await harness(t, { postMergeStage: 'stage:verify-105', stackOnReadyMerge: false });
   const t1 = {
     plan_key: 'FIN-01', title: 'Receipt check', depth: 'feature', risks: [], depends_on: [],
     write_paths: ['src/app.txt'], acceptance: [{ id: 'AC-1', description: 'Output is ok', required: true }],
@@ -524,8 +524,8 @@ test('deriveDeliveryRecipe auto-preloads declared local AC commands into fixedCh
   assert.deepEqual(recipe.supplementCommands, ['self', 'extra']);
 });
 
-test('stack_on_ready_merge drains stacked MRs end-to-end, enforces sequential merge order, retargets children, and rejects diamond stacks', async t => {
-  const h = await harness(t, { stackOnReadyMerge: true, postMergeStage: 'stage:verify-105' });
+test('stacked MR mode is enabled by default, drains stacked MRs end-to-end, enforces sequential merge order, retargets children, and rejects diamond stacks', async t => {
+  const h = await harness(t, { postMergeStage: 'stage:verify-105' });
   // Replace agent script so each slice writes only its own write_paths[0], verifies stacked parent file exists, and passes cleanly.
   const cfg = JSON.parse(await readFile(h.configPath, 'utf8'));
   const agentPath = cfg.runtimes.codex.node_script_path as string;

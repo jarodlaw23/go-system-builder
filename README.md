@@ -96,7 +96,7 @@ checks:
 #   base_branch: main           # 可选：功能短分支基线与目标分支（如 feature/test6）
 #   target_branch: main         # 可选：MR 目标分支；未写 mrIid 时自动推分支并建 MR
 #   post_merge_stage: stage:verify-105  # 可选：MR 合入后先停在部署验证列，验收后 gitlab close
-#   stack_on_ready_merge: true          # 可选：允许基于上游 stage:ready-merge 分支堆叠交付多单 MR（按顺序合前防越序）
+#   stack_on_ready_merge: false         # 可选：默认开启堆叠 MR（上游 ready-merge 自动叠单并防越序）；设为 false 可强制合并关单后才解锁下游
 ```
 
 > 也可以在项目里显式写 `dev: { runtime: codex, model: gpt-6.2-sol, where: local }`、`fix: { ... }`（不写则继承 `dev`）或 `qa: { runtime: claude, model: sonnet, where: ssh }` 按项目独立覆写。

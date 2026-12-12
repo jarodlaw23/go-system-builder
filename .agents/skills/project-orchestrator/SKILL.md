@@ -49,7 +49,7 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
    - 当用户提出“这里有个 bug / XX 报错”时，先只读定位根因与最小修复范围；若未命中金额/权限/并发等高风险词，**跳过重型设计仪式**，用 4 点人话说明“根因 + 允许写入/物理禁改范围 + 复现用例 + 拟用模型/环境”并请用户确认；
    - 获确认后登记 `depth: "bug_fix"` 的 `.workflow/design.json`（无需另写 `delivery.json`），执行 `agent-workflow approve` 与 `agent-workflow run delivery --plan-key <KEY>` 完成隔离修复与独立复验并汇报。
 3. **异步派单与运行介入**：
-   - 通过 GitLab Issue `/agent test` 异步触发独立验收时，直接执行 `agent-workflow dispatch --once --plan-key <KEY>`（免手写 `delivery.json`）；按看板列与优先级自动领取待返修/待测/待开发工单时，使用 `agent-workflow gitlab next [--role dev|qa] [--run [--drain]]`（启用 `gitlab.stack_on_ready_merge: true` 时 `--run --drain` 可连续交付多单堆叠 MR，合前由 `approve --merge` 强制按上游到下游顺序校验合并与自动 retarget）；
+   - 通过 GitLab Issue `/agent test` 异步触发独立验收时，直接执行 `agent-workflow dispatch --once --plan-key <KEY>`（免手写 `delivery.json`）；按看板列与优先级自动领取待返修/待测/待开发工单时，使用 `agent-workflow gitlab next [--role dev|qa] [--run [--drain]]`（默认支持基于上游 `stage:ready-merge` 分支连续交付堆叠 MR，合前由 `approve --merge` 强制按上游到下游顺序校验合并与自动 retarget，需要禁止叠单时可在 `gitlab` 下设 `stack_on_ready_merge: false`）；
    - 用户询问进度、要求暂停、插话改思路、续跑或取消时，转译调用 `agent-workflow runs` / `status` / `logs -f` / `pause` / `steer` / `resume` / `cancel`（参照 [运行操作](../project-ops/SKILL.md)，变更状态前先一句话确认）。
 4. **合前确认与收尾**：
    - 只读核对 `status`、`run-summary.md` 与 `git diff --stat` 并向用户按 4 点汇报；

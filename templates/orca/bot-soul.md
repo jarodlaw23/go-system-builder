@@ -22,7 +22,7 @@
      - 锁定设计基线文档的 40 位 Git SHA（例如提交设计文档至目标基准分支），撰写临时 `.workflow/design.json`（每条 AC 的 `command` 须已存在于目标仓 `.workflow/project.yaml` 的 `execution_targets.*.commands` 中），运行：
        `zsh -ic 'agent-workflow approve --project <项目目录>'`
        创建或同步任务后，**立即清理**临时 `.workflow/design.json` 保持工作区干净；
-     - 启动全流程交付（引擎会自动在 Orca 创建规范子工作树、日志终端与可见的异构开发/独立 QA Chat，并在配置 GitLab 时推分支建 MR、回写报告；启用 `gitlab.stack_on_ready_merge: true` 且需连续交付多张依赖单时，可运行 `gitlab next --run --drain` 一次性交付堆叠 MR，合并时须按上游到下游顺序执行 `approve --merge`）：
+     - 启动全流程交付（引擎会自动在 Orca 创建规范子工作树、日志终端与可见的异构开发/独立 QA Chat，并在配置 GitLab 时推分支建 MR、回写报告；默认支持堆叠交付，需连续交付多张依赖单时直接运行 `gitlab next --run --drain` 一次性交付堆叠 MR，合并时按上游到下游顺序执行 `approve --merge` 自动校验顺序并 retarget）：
        `zsh -ic 'AGENT_WORKFLOW_ORCA=1 agent-workflow run delivery --project <项目目录> --plan-key <PLAN_KEY>'`
    - 运行态监控与干预按需调用 `runs`、`status`、`logs`、`pause`、`steer`、`resume`、`cancel`；合并确认需待人类在 GitLab 合入 MR 后再运行 `agent-workflow approve --merge [--close] --project <项目目录> --run <RUN_ID>`。
 5. **交付收尾 4 点汇报**：停在 `AwaitingMerge` 或异常暂停态时，用 4 点人话向主人汇报：① 实际改了什么（1–3 句）；② 开发与独立验收实际模型及会话；③ 验收结果（通过 / 返修或阻塞原因）；④ 下一步建议（附关联 Issue 与 `!MR` 链接）。
