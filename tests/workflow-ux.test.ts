@@ -8,7 +8,7 @@ import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import YAML from 'yaml';
-import { formatExecutionTopology, formatTopologySummary, MAX_QA_SUPPLEMENT_ROUNDS, type DeliveryRecipe } from '../dist/cli/workflows.js';
+import { deliveryRecipe, formatExecutionTopology, formatTopologySummary, MAX_QA_SUPPLEMENT_ROUNDS, type DeliveryRecipe } from '../dist/cli/workflows.js';
 import { validateContract } from '../dist/contracts/validator.js';
 import type { DeliveryState } from '../dist/engine/runner-delivery.js';
 import { FileStateStore } from '../dist/engine/store.js';
@@ -578,7 +578,31 @@ test('mixed dev local and qa ssh profiles split executors across self-check, QA,
   assert.ok(localTel.checks.every((c: { commandLine: string }) => !c.commandLine.startsWith('ssh ')));
 });
 
-async function setupSupplementRoundFixture(t: TestContext, mode: 'multi-pass' | 'exhausted') {
+test('only the trusted GitLab CI target can authorize parallel checks', async t => {
+  const f = await fixture(t);
+  await f.approve();
+  const ids = ['unit', 'build'];
+  const ci = { kind: 'gitlab-ci', api_base_url: 'https://gitlab.example.invalid/api/v4', token_env: 'CI_FIXTURE_TOKEN',
+    project_id: 1, ref: 'qa', job_name: 'verify', artifact_paths: [], parallel_checks: ids };
+  const config = { ...f.config, execution_targets: { ...f.config.execution_targets, ci } };
+  const validate = (target: object) => validateContract('agent-config', { ...config,
+    execution_targets: { ...config.execution_targets, ci: target } });
+  validate(ci);
+  for (const parallel_checks of [true, [], ['build'], ['unit', 'unit'], ['unit', 'preflight'], ['unit', 'bad;cmd'], ['unit', 'build\n']]) {
+    assert.throws(() => validate({ ...ci, parallel_checks }), /Invalid agent-config/);
+  }
+  const ssh = { kind: 'ssh', binary_path: 'ssh', destination: 'test', verify_path: '/check', status_path: '/status' };
+  validate(ssh);
+  for (const target of [ssh, config.execution_targets.local]) {
+    assert.throws(() => validate({ ...target, parallel_checks: ids }), /Invalid agent-config/);
+  }
+  const recipe = { ...f.recipe, parallelChecks: ['forged', 'build'], parallel_checks: ['forged', 'build'] };
+  assert.equal((await deliveryRecipe(f.repo, config, recipe)).actions.parallelChecks, undefined);
+  config.profiles.qa.execution_target = 'ci';
+  assert.deepEqual((await deliveryRecipe(f.repo, config, recipe)).actions.parallelChecks, ids);
+});
+
+async function setupSupplementRoundFixture(t: TestContext, mode: 'multi-pass' | 'exhausted' | 'repeat') {
   const f = await fixture(t);
   const promptsLog = join(f.root, 'qa-prompts.jsonl');
   const qaRuntime = join(f.root, 'qa-multi.mjs');
@@ -615,8 +639,8 @@ async function setupSupplementRoundFixture(t: TestContext, mode: 'multi-pass' | 
     "appendFileSync(promptsLog, JSON.stringify(prompt) + '\\n');",
     "const emit = value => console.log(JSON.stringify({ type: 'result', is_error: false, result: value }));",
     "const proofs = prompt.directives.evidence.filter(entry => Object.hasOwn(entry, 'exit_code'));",
-    "if (mode === 'exhausted') {",
-    "  const nextCmd = ['s1', 's2', 's3', 's4'][calls] ?? 's4';",
+    "if (mode === 'exhausted' || mode === 'repeat') {",
+    "  const nextCmd = mode === 'repeat' ? 's1' : ['s1', 's2', 's3', 's4'][calls] ?? 's4';",
     "  emit(JSON.stringify({ supplement_commands: [nextCmd] }));",
     "  process.exit(0);",
     "}",
@@ -649,6 +673,20 @@ async function setupSupplementRoundFixture(t: TestContext, mode: 'multi-pass' | 
   ].join('\n'));
   return { f, promptsLog };
 }
+
+test('a duplicate-only supplement request goes directly to a final verdict without rerunning checks', async t => {
+  const { f, promptsLog } = await setupSupplementRoundFixture(t, 'repeat');
+  await f.approve();
+  const delivery = await f.run('run', 'delivery');
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'Paused');
+  assert.equal(state.qa, 'inconclusive');
+  const prompts = (await readFile(promptsLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[2].directives.instructions, /Supplement rounds are exhausted/);
+  const tel = JSON.parse((await f.store.readArtifact(state.runId, 'telemetry.json'))!);
+  assert.deepEqual(tel.checks.map((c: { commandId: string }) => c.commandId), ['self', 's1']);
+});
 
 test('multi-round QA supplement_commands accumulates receipts across rounds and passes', async t => {
   const { f, promptsLog } = await setupSupplementRoundFixture(t, 'multi-pass');

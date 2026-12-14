@@ -74,10 +74,124 @@ function isTest(path: string): boolean {
     (testDirectory && /\.(?:[cm]?[jt]sx?|go|py|rb|sh|java|rs|cs|php|vue)$/i.test(name));
 }
 
+// Keep historical root fixtures (including text data). Elsewhere use the
+// same test classification as the assertion gate, including colocated tests.
+function isTestRepair(path: string): boolean {
+  if (path.startsWith('tests/')) return true;
+  if (path.endsWith('.go')) return path.endsWith('_test.go');
+  return isTest(path);
+}
+
+const under = (path: string, root: string) => path === root || path.startsWith(root + '/');
+const forbidden = (path: string, roots: readonly string[]) =>
+  roots.some(root => under(path, root) || under(root, path));
+
+/** Tell the fixer about test directories and concrete tests, never a whole production directory. */
+export async function testRepairPaths(repo: string, head: string, scope: WriteScope): Promise<string[]> {
+  const roots = scope.write_paths.map(path => relativePath(path, true));
+  const denied = (scope.forbidden_paths ?? []).map(path => relativePath(path, true));
+  const eligible = (path: string) => roots.some(root => under(path, root)) &&
+    !forbidden(path, denied) && isTestRepair(path);
+  if (scope.allowed_files) return scope.allowed_files.map(path => relativePath(path)).filter(eligible);
+  const paths = new Set<string>(), mixed: string[] = [];
+  for (const root of roots) {
+    if (denied.some(path => under(root, path))) continue;
+    if (/(?:^|\/)(?:tests?|__tests__|specs?)$/i.test(root)) paths.add(root + '/');
+    else if (eligible(root)) paths.add(root);
+    else mixed.push(':(literal)' + root);
+  }
+  if (mixed.length) {
+    const tracked = await git(repo, ['ls-tree', '-r', '--name-only', '-z', head, '--', ...mixed]);
+    const dirs = [...paths].filter(path => path.endsWith('/'));
+    for (const path of tracked.split('\0')) {
+      if (eligible(path) && !dirs.some(root => path.startsWith(root))) paths.add(path);
+    }
+  }
+  return [...paths];
+}
+
+const REGEX_PREFIX_PUNCT = new Set(['(', '[', '{', ',', ';', ':', '?', '!', '~', '=', '+', '-', '*', '%', '&', '|', '^']);
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'throw', 'case', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'do', 'else',
+]);
+const IDENT_RE = /[\p{L}\p{N}_$]+/yu;
+
+function scanQuoted(source: string, start: number, quote: string): number {
+  let cursor = start + 1;
+  while (cursor < source.length) {
+    const ch = source[cursor]!;
+    if (ch === '\\') { cursor += 2; continue; }
+    if (ch === quote) return cursor + 1;
+    cursor++;
+  }
+  return source.length;
+}
+
+function scanRegexLiteral(source: string, start: number): number | undefined {
+  let cursor = start + 1, inClass = false;
+  while (cursor < source.length) {
+    const ch = source[cursor]!;
+    if (ch === '\r' || ch === '\n') return undefined;
+    if (ch === '\\') {
+      if (cursor + 1 >= source.length || source[cursor + 1] === '\r' || source[cursor + 1] === '\n') return undefined;
+      cursor += 2;
+      continue;
+    }
+    if (ch === '[') inClass = true;
+    else if (ch === ']' && inClass) inClass = false;
+    else if (ch === '/' && !inClass) {
+      cursor++;
+      while (cursor < source.length && /[A-Za-z]/.test(source[cursor]!)) cursor++;
+      return cursor;
+    }
+    cursor++;
+  }
+  return undefined;
+}
+
 function lex(source: string): string[] {
   // Keep literal contents in fingerprints; comment text and formatting do not authorize a matcher change.
-  const tokens = source.match(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|^[ \t]*#[^\r\n]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|[\p{L}\p{N}_$]+|[^\s]/gmu) ?? [];
-  return tokens.filter(token => !/^(?:\/\/|\/\*|\s*#)/u.test(token));
+  const tokens: string[] = [];
+  let i = 0, atLineStart = true;
+  while (i < source.length) {
+    const ch = source[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\v' || ch === '\f') { i++; continue; }
+    if (ch === '\r' || ch === '\n') { atLineStart = true; i++; continue; }
+    if (ch === '/' && source[i + 1] === '*') {
+      const end = source.indexOf('*/', i + 2);
+      atLineStart = false;
+      i = end < 0 ? source.length : end + 2;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      while (i < source.length && source[i] !== '\r' && source[i] !== '\n') i++;
+      continue;
+    }
+    if (atLineStart && ch === '#') {
+      while (i < source.length && source[i] !== '\r' && source[i] !== '\n') i++;
+      continue;
+    }
+    atLineStart = false;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const end = scanQuoted(source, i, ch);
+      tokens.push(source.slice(i, end));
+      i = end;
+      continue;
+    }
+    if (ch === '/') {
+      const prev = tokens.at(-1), prev2 = tokens.at(-2);
+      const allowsRegex = prev === undefined || REGEX_PREFIX_PUNCT.has(prev) ||
+        (prev === '>' && prev2 === '=') || REGEX_PREFIX_KEYWORDS.has(prev);
+      const end = allowsRegex ? scanRegexLiteral(source, i) : undefined;
+      if (end !== undefined) { tokens.push(source.slice(i, end)); i = end; continue; }
+    }
+    IDENT_RE.lastIndex = i;
+    const ident = IDENT_RE.exec(source)?.[0];
+    if (ident) { tokens.push(ident); i += ident.length; continue; }
+    tokens.push(ch);
+    i++;
+  }
+  return tokens;
 }
 
 function callEnd(tokens: string[], start: number): number {
@@ -265,13 +379,13 @@ function writeScope(entries: readonly GitDiffEntry[], scope: WriteScope): GateRe
   const reasons: string[] = [];
   for (const entry of entries) {
     const path = relativePath(entry.path);
-    if (forbiddenPaths.some(forbidden => path === forbidden || path.startsWith(`${forbidden}/`) || forbidden.startsWith(`${path}/`))) {
+    if (forbidden(path, forbiddenPaths)) {
       forbiddenReasons.push(`Touched forbidden path: ${path}`);
       continue;
     }
-    const inScope = writePaths.some(allowed => path === allowed || path.startsWith(`${allowed}/`));
+    const inScope = writePaths.some(root => under(path, root));
     if (!inScope || (allowedFiles && !allowedFiles.has(path)) ||
-        (scope.kind === 'test_defect' && !path.startsWith('tests/'))) {
+        (scope.kind === 'test_defect' && !isTestRepair(path))) {
       reasons.push(`Write outside ${scope.kind} scope: ${path}`);
     }
   }
@@ -285,7 +399,7 @@ export async function checkStaticDelta(repo: string, base: string, head: string,
   const test = await testChanges(repo, base, head, changes, rationale);
   if (test.exitCode === 2) return test;
   const writes = writeScope(changes, scope);
-  return { exitCode: test.exitCode || writes.exitCode, reasons: [...test.reasons, ...writes.reasons] };
+  return { exitCode: writes.exitCode || test.exitCode, reasons: [...test.reasons, ...writes.reasons] };
 }
 
 type ReceiptIdentity = { candidateSha: string; clientRequestId: string };

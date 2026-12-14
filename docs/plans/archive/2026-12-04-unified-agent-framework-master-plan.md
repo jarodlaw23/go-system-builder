@@ -4,7 +4,7 @@
 > **状态**：主框架总方案（已整合 Remote CI 执行分离与 GitLab `/agent` 轻量调度；唯一权威口径）
 > **当前分支基线**：`codex/workflow-lightweight` @ `2d80c56`（已含 v0.2 `project-design`、`cross-layer-verification.md` 及两份前置历史方案）
 > **旧框架审计基线**：`upstream-v0.3.2-workflow` @ `0bea691fade6bd7dfccbb543dd26dfb14f57d854`
-> **现网业务参考**：`hkbcs-admin-go`（GitLab 双机看板规范、`.gitlab/issue_templates/`、`.gitlab-ci.yml`、`ui-prototyping` v4.0.0、`web/prototypes/`、`scripts/loop-env.mjs`、`.mcp.example.json`）
+> **现网业务参考**：`sample-business`（GitLab 双机看板规范、`.gitlab/issue_templates/`、`.gitlab-ci.yml`、`ui-prototyping` v4.0.0、`web/prototypes/`、`scripts/loop-env.mjs`、`.mcp.example.json`）
 > **综合依据**：整合 `agent-workflow-framework-blueprint.md`（V1.0 模式 C 蓝图）、`v1.1`（设计推导 / A-B-C / DDD / 独立测试）、`agent-workflow-remote-ci-execution-supplement.md`（本地 AI + 远程 Runner 计算分离）、`agent-workflow-gitlab-dispatch-handoff-supplement.md`（GitLab 评论交接与 `dispatch --once`）、六份设计方法论文档、三大开源参考（`open-gsd/gsd-core`、`EveryInc/compound-engineering-plugin`、`anthropics/cwc-workshops`）及前两份历史方案（[轻量多 Agent 建议](2026-12-03-multi-agent-lightweight-design-recommendations.md)、[模式 C 架构审计与重构方案](2026-12-03-mode-c-architecture-audit-and-refactor-plan.md)）。
 
 ---
@@ -48,7 +48,7 @@
 2. **禁止小任务背负重产物**：
    - `Quick Change` 与普通 `Feature` 只用 1 张 GitLab Issue 或 1 份 `templates/implementation-plan.md`，绝不强制生成 `Design Package Manifest` 和全套 A/B/C 矩阵；仅 `System / Module Design` 或高风险功能才生成精简索引 Manifest。
 3. **精简锚点编号体系**：
-   - 统一只保留 3 个轻量锚点：**任务 ID**（GitLab `#42` 或 `FIN-004`）、**验收 ID**（`AC-01`）、**高风险规则 ID**（按需 `RULE-01`），不再恢复旧版 `REQ → CASE → Story → PATH → SYNC → TASK` 多层重嵌套编号。
+   - 统一只保留 3 个轻量锚点：**任务 ID**（`GitLab Issue 42` 或 `FIN-004`）、**验收 ID**（`AC-01`）、**高风险规则 ID**（按需 `RULE-01`），不再恢复旧版 `REQ → CASE → Story → PATH → SYNC → TASK` 多层重嵌套编号。
 
 ### 1.4 额外补齐的 4 项关键工程机制
 1. **File-Out Contract（跨 CLI 结构化输出统一落盘契约）**：
@@ -58,7 +58,7 @@
    - 按需路由加载：仅把 `Design Router` / `Test Router` 命中的 20–60 行 `.agents/references/*.md` 路径传给该阶段；
    - 证据传引用不传全文：跨阶段交接只传文件路径 + 摘要 + SHA + 截断后的错误关键片段（单阶段日志摘要上限 4KB，全量日志落盘 artifacts 按需查阅）。
 3. **测试环境 4 步标准生命周期契约**：
-   - 吸收 `hkbcs-admin-go` 的 `.env.loop.local` 与 `env:doctor` 经验，在业务项目 `config/project.yaml` 声明 4 个项目命令：`prepare`（启动/部署隔离环境）、`verify_identity`（健康探测 + 核对实际 Build ID / Commit SHA）、`reset_data`（重置测试数据/fixture）、`teardown`（停止与清理）。框架不硬编码任何 Go/MySQL/Vite 命令。
+   - 吸收 `sample-business` 的 `.env.loop.local` 与 `env:doctor` 经验，在业务项目 `config/project.yaml` 声明 4 个项目命令：`prepare`（启动/部署隔离环境）、`verify_identity`（健康探测 + 核对实际 Build ID / Commit SHA）、`reset_data`（重置测试数据/fixture）、`teardown`（停止与清理）。框架不硬编码任何 Go/MySQL/Vite 命令。
 4. **复利知识回流闭环（`project-compound` + `docs/solutions/`）**：
    - 借鉴 `EveryInc/compound-engineering-plugin`：每次修完典型跨层 Bug 或发现系统性风险，沉淀 1 页 `docs/solutions/<topic>.md`（症状、根因、正确写法、防回归点），后续 `project-design` 查现状时优先检索，让所有模型共享项目经验。
 
@@ -184,10 +184,10 @@ flowchart TD
 2. **Where（重计算执行位置）**：`execution_targets`（`local`、`remote_dev` 经 `gitlab-ci`/`ssh` + `runner_tags` + `model_access: none`、`remote_browser` 按需启用）。
 3. **Target（被测/部署目标环境）**：`environments`（`isolated_test`、`staging`、`production`，引用非明文凭据与 4 步环境生命周期命令）。
 
-> **结合 `hkbcs-admin-go/.gitlab-ci.yml` 的现网落地校准**：
-> - 现网已有注册好的 `hkbcs-test` Runner、`APP_VERSION="test3-${CI_PIPELINE_IID}-${CI_COMMIT_SHORT_SHA}"` 构建身份和 fail-closed 的 `./server --crm-readiness-check` JSON 门禁，框架直接复用，不另造运维部署平台；
+> **结合 `sample-business/.gitlab-ci.yml` 的现网落地校准**：
+> - 现网已有注册好的 `sample-app-test` Runner、`APP_VERSION="test3-${CI_PIPELINE_IID}-${CI_COMMIT_SHORT_SHA}"` 构建身份和 fail-closed 的 `./server --crm-readiness-check` JSON 门禁，框架直接复用，不另造运维部署平台；
 > - 特性分支（`feature/*` / `bugfix/*`）与现网 `feature/test3` 部署链天然隔离，可在特性分支安全新增远程构建/自测/QA Job；
-> - **Build Once, Deploy Many 真实前提**：`hkbcs-admin-go/.gitlab-ci.yml:63` 目前在构建期注入 `VITE_BASE_PATH="http://${HOST}"`，后端 Go 镜像可直接 Build Once，前端镜像须先统一走相对路径 `/api`（由 nginx 透传）后才能无改跨环境晋级。
+> - **Build Once, Deploy Many 真实前提**：`sample-business/.gitlab-ci.yml:63` 目前在构建期注入 `VITE_BASE_PATH="http://${HOST}"`，后端 Go 镜像可直接 Build Once，前端镜像须先统一走相对路径 `/api`（由 nginx 透传）后才能无改跨环境晋级。
 
 ### 2.5 业务项目 DOCS 与产物 6 目录规范
 
@@ -214,8 +214,8 @@ flowchart TD
   - 优先采用自定义指令格式 **`/agent <entry> [profile=<name>]`**（兼容已注册机器人账号时的 `@workflow-bot <entry>`），只允许选择白名单注册的入口和 Profile；
   - 针对双机共用同一 GitLab 账号的现实约束，Dispatcher 回写评论必须携带机器标记（如 `<!-- workflow-dispatcher:reply request_id=... -->`）并按 SQLite `note_id` 严格去重，同时忽略代码块与引用块内的示例文本，彻底防止自激循环；
   - **首条自动化高 ROI 切片**：保留 Antigravity 交互式 Design 与 Codex App 人工开发体验，优先自动打通 **`Develop 提交与自测 → /agent test → Dispatcher 调独立 QA（GLM/异构）→ 回写报告`**。
-- **从 `hkbcs-admin-go` 泛化的 4 处看板改造**：
-  1. 业务环境名参数化：`feature/test3` / `deploy_105` / `stage:verify-105` 抽象为项目可配置的 `staging_branch` / `deploy_staging` / `stage:verify-staging`；
+- **从 `sample-business` 泛化的 4 处看板改造**：
+  1. 业务环境名参数化：`feature/test3` / `deploy_105` / `stage:verify-staging` 抽象为项目可配置的 `staging_branch` / `deploy_staging` / `stage:verify-staging`；
   2. 多模型/多宿主字段：交接头记录 `host + runtime + model`，异构防自测规则支持 `test_host != last_dev_host || test_model != last_dev_model`；
   3. 看板列接入可选 `stage:design`，`req_ref` 泛化为 `plan_ref`；
   4. 保留 40 位 `candidate_sha` 强核对、`retry_count / max_retries: 2`、`claimed:<host>`、`lease_until`、`Refs #<id>` 禁止自动关单，确保 Phase 1（人工接力）到 V0.4（`GitLabTaskBackend` 自动调度）零格式迁移成本。
@@ -231,8 +231,8 @@ flowchart TD
 | **旧 `0bea691`：5 项高价值领域/高风险 Skill** | `domain-driven-design`（44行，极佳）、`state-machine-design`、`database-change`、`security-review`、`performance-review`（+`reliability-review`） | **洗净提取为按需短参考** | 删去旧 `agent-protocol.md` 权威头，V0.0 首批提取 `domain-modeling.md`、`state-machine-and-events.md`、`database-change.md`、`security-review.md` 到 `.agents/references/`，按 Router 风险命中加载 |
 | **旧 `0bea691`：受保护危险命令表** | `docs/control/protected-commands.json` | **直接保留** | 拷入 `config/protected-commands.json`，供新引擎 `src/engine/policy.ts` 拦截强推/发布/删库命令 |
 | **旧 `0bea691`：跨平台进程树清理** | `internal/processtree/process_unix.go` & `process_windows.go` | **保留思想、TS 复写** | 写入 `src/adapters/process-tree.ts`，确保超时与 `cancel` 不留失控孙进程 |
-| **`hkbcs-admin-go`：原型与本地环境资产** | `.claude/skills/ui-prototyping/` (v4.0.0)、`web/prototypes/`、`scripts/loop-env.mjs`、`.mcp.example.json`、`tools/crm-cdp-verify` | **留在业务项目，框架配置引用** | 不复制第二套原型系统；框架仅维护 `ui-prototype-seam.md`，通过 `config/project.yaml` 指向业务项目路径与命令 |
-| **`hkbcs-admin-go`：GitLab 双机看板规范** | `docs/rules/two-device-gitlab-workflow.md` + `.gitlab/issue_templates/` + `.gitlab/merge_request_templates/` | **泛化抽离进框架** | 落点：`templates/gitlab/`、`.agents/references/gitlab-board-handoff.md`、V0.4 `src/integrations/gitlab/` |
+| **`sample-business`：原型与本地环境资产** | `.claude/skills/ui-prototyping/` (v4.0.0)、`web/prototypes/`、`scripts/loop-env.mjs`、`.mcp.example.json`、`tools/crm-cdp-verify` | **留在业务项目，框架配置引用** | 不复制第二套原型系统；框架仅维护 `ui-prototype-seam.md`，通过 `config/project.yaml` 指向业务项目路径与命令 |
+| **`sample-business`：GitLab 双机看板规范** | `docs/rules/two-device-gitlab-workflow.md` + `.gitlab/issue_templates/` + `.gitlab/merge_request_templates/` | **泛化抽离进框架** | 落点：`templates/gitlab/`、`.agents/references/gitlab-board-handoff.md`、V0.4 `src/integrations/gitlab/` |
 | **六份 Drive 设计方法论文档** | `00 总纲`、`01A ORCA`、`01B Event Modeling`、`01C Fiori`、`02A 融合审计`、`02B 图表` | **分层吸收** | 原文精简版放 `docs/knowledge/design-methodology/`（不自动加载）；核心决策浓缩为 ~60 行 `.agents/references/design-router-and-tracks.md` 按需读取 |
 | **旧 `0bea691`：68 包 Go Runtime 与 10 类 Hook** | `cmd/loop-harness`, `internal/*`（16.3万行非测试 Go）, `settings.json`, `docs/control/loop-definition.json` | **彻底淘汰（留旧分支归档）** | 由 ≤5,000 行 TS 模式 C 编排器 + GitLab 保护分支 + 宿主沙箱 + CI 取代 |
 | **旧 `0bea691`：8 个硬编码 Agent + 6 个引擎 Skill + 17 个通用技术栈 Skill** | `agents/*.md`、`loop-orchestration` 等 6 个、`gin`/`gorm`/`vue-router`/`eslint` 等 17 个 | **全部淘汰/移出通用框架** | 角色归 `config/agents.yaml`；通用语法现代模型已内化，项目独有坑沉淀至 `docs/solutions/` |
@@ -263,7 +263,7 @@ go-system-builder/
 │       ├── database-change.md                   # [V0.0 提取自 0bea691:database-change]
 │       ├── security-review.md                   # [V0.0 提取自 0bea691:security-review]
 │       ├── ui-prototype-seam.md                 # [V0.0 新增] 原型模拟数据与真实接口映射约定
-│       ├── gitlab-board-handoff.md              # [V0.0 泛化自 hkbcs-admin-go]
+│       ├── gitlab-board-handoff.md              # [V0.0 泛化自 sample-business]
 │       └── remote-ci-execution.md               # [V0.0 新增] 本地AI+远程Runner计算分离与证据拉取约定
 ├── .claude/skills/project-*/SKILL.md            # Claude Code 薄指针（禁止隐式调用）
 ├── templates/
@@ -385,7 +385,7 @@ go-system-builder/
 
 ### V0.4–V0.6：GitLab 远程实战、并行隔离与生态扩展（V0.3 通过后再批准启动）
 - **V0.4 GitLab 实战接入**：落地 `GitLabTaskBackend` + `GitLabCIExecutor`（按精确 `pipeline_id / job_id` 读状态与拉 Artifacts）+ `/agent` 评论解析器 + `dispatch --once` 配合 OS timer（macOS `launchd` / Windows Task Scheduler / Linux `systemd`）；先隔离测试仓库跑通“本地 AI + 远程 Runner 重计算”，再授权接入业务项目。
-- **V0.5 多任务并行隔离**：Git Worktree + 远程端口/数据库哈希槽位（吸收 `hkbcs-admin-go/scripts/loop-env.mjs`）+ GitLab `resource_group` 互斥 + 受控远程浏览器探索会话；**首版绝不自建分布式 Worker Pool**。
+- **V0.5 多任务并行隔离**：Git Worktree + 远程端口/数据库哈希槽位（吸收 `sample-business/scripts/loop-env.mjs`）+ GitLab `resource_group` 互斥 + 受控远程浏览器探索会话；**首版绝不自建分布式 Worker Pool**。
 - **V0.6 可视化与生态扩展**：轻量 Vue 管理界面、`Build Once, Deploy Many` 制品晋级（复用业务已有 CI/readiness，前端须先去构建期 host 绑定）、按实测接入更多 Runtime（OpenCode / Claude / Hermes / T3 / Orca）。
 
 ---
@@ -400,4 +400,4 @@ go-system-builder/
 ## 七、修订记录
 
 - **2026-12-04**：整合 V1.0 模式 C 蓝图、V1.1（Design/Test Router、A/B/C、DDD 复用、Fix 四分流）与旧框架 `0bea691` 代码级审计，形成统一总方案初稿。
-- **2026-12-05**：合入《GitLab CI 驱动的本地 Agent、远程计算与多环境测试交付方案》与《GitLab 驱动的多 Agent 交付与轻量调度方案》：新增 AI 推理与远程重计算三维解耦、`ExecutionAdapter`、`agent-workflow dispatch --once`、`/agent` 评论协议与单账号防自激、3 项远程/调度故障注入验收，并结合 `hkbcs-admin-go/.gitlab-ci.yml` 校准现网 Runner 与前端 Build Once 前提。
+- **2026-12-05**：合入《GitLab CI 驱动的本地 Agent、远程计算与多环境测试交付方案》与《GitLab 驱动的多 Agent 交付与轻量调度方案》：新增 AI 推理与远程重计算三维解耦、`ExecutionAdapter`、`agent-workflow dispatch --once`、`/agent` 评论协议与单账号防自激、3 项远程/调度故障注入验收，并结合 `sample-business/.gitlab-ci.yml` 校准现网 Runner 与前端 Build Once 前提。

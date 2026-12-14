@@ -1,13 +1,13 @@
 # 轻量多 Agent 工作流改造建议汇总（旧 V3.2 复用与 GitLab 看板整合）
 
 > 保存日期：2026-12-03  
-> 依据基线：旧框架 `upstream-v0.3.2-workflow`（`0bea691`）、现行轻量分支 `codex/workflow-lightweight`（`29369cd`，已完成 v0.2 的 `project-design` 与 `cross-layer-verification.md` 落地及双宿主验收）、参考业务项目 `hkbcs-admin-go` GitLab 看板规范、历史讨论稿 `agent-harness-refactor-blueprint-2026-12-02.md` 与 `agent_framework_readonly_audit_prompt.md`，以及开源标杆 `open-gsd/gsd-core`、`EveryInc/compound-engineering-plugin`、`anthropics/cwc-workshops`。
+> 依据基线：旧框架 `upstream-v0.3.2-workflow`（`0bea691`）、现行轻量分支 `codex/workflow-lightweight`（`29369cd`，已完成 v0.2 的 `project-design` 与 `cross-layer-verification.md` 落地及双宿主验收）、参考业务项目 `sample-business` GitLab 看板规范、历史讨论稿 `agent-harness-refactor-blueprint-2026-12-02.md` 与 `agent_framework_readonly_audit_prompt.md`，以及开源标杆 `open-gsd/gsd-core`、`EveryInc/compound-engineering-plugin`、`anthropics/cwc-workshops`。
 
 ---
 
 ## 一、核心结论：四层解耦 + GitLab 做任务中枢
 
-继续以 `codex/workflow-lightweight` 为新主干，彻底放弃旧版 Go Hook 和 S0–S12 状态机；将旧框架高价值方法论、三个开源框架的精华以及 `hkbcs-admin-go` 成熟的 GitLab 看板规范整合进来，建成一套**模型无关、宿主薄适配、入口可扩展、GitLab 做唯一任务中枢**的多 Agent 工作流。
+继续以 `codex/workflow-lightweight` 为新主干，彻底放弃旧版 Go Hook 和 S0–S12 状态机；将旧框架高价值方法论、三个开源框架的精华以及 `sample-business` 成熟的 GitLab 看板规范整合进来，建成一套**模型无关、宿主薄适配、入口可扩展、GitLab 做唯一任务中枢**的多 Agent 工作流。
 
 ### 对两份历史讨论稿的取舍评估
 1. **`agent_framework_readonly_audit_prompt.md`**：主张“共享核心 + 薄适配 + 按需入口 + 拒绝无证据造新编排器”，这基本就是当前 `codex/workflow-lightweight` 已落地的方向，直接沿用其克制原则，无需从头重跑一遍只读审计。
@@ -119,8 +119,8 @@ Layer 1  共享方法层      AGENTS.md（≤10条底线）+ .agents/skills/proj
 
 ## 七、GitLab 看板体系通用化改造要点
 
-基于 `hkbcs-admin-go/docs/rules/two-device-gitlab-workflow.md` 做 4 处去项目硬编码泛化：
-1. 环境名参数化：`feature/test3`、`deploy_105`、`stage:verify-105` 抽象为项目可配置的 `staging_branch`、`deploy_staging`、`stage:verify-staging`。
+基于 `sample-business/docs/rules/two-device-gitlab-workflow.md` 做 4 处去项目硬编码泛化：
+1. 环境名参数化：`feature/test3`、`deploy_105`、`stage:verify-staging` 抽象为项目可配置的 `staging_branch`、`deploy_staging`、`stage:verify-staging`。
 2. 支持多模型与多宿主字段：交接头记录 `host` + `runtime` + `model`；交叉检验支持“异机或异构模型（`test_host != last_dev_host || test_model != last_dev_model`）”。
 3. 新增可选列 `stage:design`，`req_ref` 泛化为 `plan_ref`。
 4. 保留 `claimed:<host>`、`lease_until`、`retry_count / max_retries`、`Refs #<id>` 与 40 位 `candidate_sha` 强核对，平滑衔接后续自动化调度层。

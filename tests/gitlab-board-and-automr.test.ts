@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -9,6 +10,9 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import yaml from 'yaml';
 import { gitlabCli } from '../dist/cli/gitlab.js';
+import { publishDelivery } from '../dist/cli/workflows.js';
+import { deliveryClientId } from '../dist/engine/runner-delivery.js';
+import { FileStateStore } from '../dist/engine/store.js';
 import { deriveDeliveryRecipe } from '../dist/cli/workflows.js';
 import type { DeliveryState } from '../dist/engine/runner-delivery.js';
 import { isProtectedBranch, pushCandidateBranch } from '../dist/integrations/git.js';
@@ -17,9 +21,12 @@ import { GitLabTaskBackend, parseIssueHandoffHeader } from '../dist/integrations
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
 const gitAuthor = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false'];
+type MrNote = { id: number; iid: number; body: string; author: { id: number } };
 
 async function harness(t: TestContext, options: {
-  preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean; stackOnReadyMerge?: boolean;
+  mrNotes?: MrNote[]; screenshotJobs?: string[]; userUnavailable?: boolean;
+  offlineDuringFix?: boolean; preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean; stackOnReadyMerge?: boolean;
+  deployment?: { job: Record<string, unknown>; ancestors: string[] };
 } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'gitlab-automr-')));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -53,9 +60,15 @@ async function harness(t: TestContext, options: {
     state: string; remove_source_branch: boolean; sha?: string; web_url: string;
   }[] = [];
 
+  const writes: string[] = [];
+  const mrNotes = options.mrNotes ?? [];
   const server = createServer(async (req, res) => {
     const route = new URL(req.url!, 'http://127.0.0.1');
-    const prefix = '/api/v4/projects/hkbcs%2Fdemo/';
+    const prefix = '/api/v4/projects/team%2Fdemo/';
+    if (route.pathname === '/api/v4/user' && req.method === 'GET' && !options.userUnavailable) {
+      res.writeHead(200).end(JSON.stringify({ id: 101 }));
+      return;
+    }
     if (!route.pathname.startsWith(prefix)) { res.writeHead(404).end(); return; }
     const path = route.pathname.slice(prefix.length);
     let raw = '';
@@ -63,6 +76,37 @@ async function harness(t: TestContext, options: {
     const input = raw ? JSON.parse(raw) : undefined;
     const json = (data: unknown) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
     const method = req.method;
+    if (method !== 'GET') writes.push(path);
+
+    const screenshot = /^jobs\/(\d+)\/artifacts\/workflow\/screenshots\.txt$/.exec(path);
+    if (screenshot && method === 'GET') {
+      options.screenshotJobs?.push(screenshot[1]!);
+      return res.writeHead(200).end('SCREENSHOTS_EXPORTED=1');
+    }
+    const mrNotePath = /^merge_requests\/(\d+)\/notes(?:\/(\d+))?$/.exec(path);
+    if (mrNotePath) {
+      const iid = Number(mrNotePath[1]);
+      if (method === 'GET') return json(mrNotes.filter(note => note.iid === iid));
+      if (method === 'POST') {
+        const note = { iid, id: mrNotes.length + 1, body: input.body, author: { id: 101 } };
+        mrNotes.push(note);
+        return json(note);
+      }
+      const note = mrNotes.find(n => n.iid === iid && n.id === Number(mrNotePath[2]));
+      if (note && method === 'PUT') {
+        note.body = input.body;
+        return json(note);
+      }
+    }
+
+    if (options.deployment && method === 'GET') {
+      if (path === 'jobs/91') return json(options.deployment.job);
+      if (path === 'repository/merge_base') {
+        const [landed, deployed] = route.searchParams.getAll('refs[]');
+        if (deployed !== 'd'.repeat(40)) return res.writeHead(404).end();
+        return json({ id: options.deployment.ancestors.includes(landed!) ? landed : baseSha });
+      }
+    }
 
     if (path === 'labels' && method === 'GET') return json(labels);
     if (path === 'labels' && method === 'POST') {
@@ -97,7 +141,7 @@ async function harness(t: TestContext, options: {
       const iid = issues.length + 1;
       const created = {
         iid, title: input.title, description: input.description, labels: input.labels.split(',').filter(Boolean),
-        updated_at: '2026-12-09T07:00:00.000Z', state: 'opened', web_url: `http://127.0.0.1/hkbcs/demo/-/issues/${iid}`,
+        updated_at: '2026-12-09T07:00:00.000Z', state: 'opened', web_url: `http://127.0.0.1/team/demo/-/issues/${iid}`,
         author: { username: userInfo().username },
       };
       issues.push(created);
@@ -108,8 +152,9 @@ async function harness(t: TestContext, options: {
       if (method === 'GET') return json(notes.filter(n => n.issueIid === Number(issueNotes)));
       const note = {
         id: notes.length + 1, issueIid: Number(issueNotes), body: input.body,
-        author: { username: 'jarod.luo' }, created_at: '2026-12-09T07:01:00.000Z',
+        author: { username: 'alice' }, created_at: '2026-12-09T07:01:00.000Z',
       };
+      if (options.offlineDuringFix && note.body.includes('kind=claim_fix')) git('remote', 'set-url', 'origin', remoteDir + '.offline');
       notes.push(note);
       return json(note);
     }
@@ -141,7 +186,7 @@ async function harness(t: TestContext, options: {
       const mr = {
         iid, title: input.title, description: input.description, source_branch: input.source_branch,
         target_branch: input.target_branch, state: 'opened', remove_source_branch: Boolean(input.remove_source_branch),
-        web_url: `http://127.0.0.1/hkbcs/demo/-/merge_requests/${iid}`,
+        web_url: `http://127.0.0.1/team/demo/-/merge_requests/${iid}`,
       };
       mrs.push(mr);
       return json(mr);
@@ -169,7 +214,7 @@ async function harness(t: TestContext, options: {
   const port = (server.address() as { port: number }).port;
   const gitlab = {
     api_base_url: `http://127.0.0.1:${port}/api/v4`,
-    project_id: 'hkbcs/demo',
+    project_id: 'team/demo',
     token_env: 'WORKFLOW_AUTOMR_TOKEN',
     base_branch: 'feature/test6',
     target_branch: 'feature/test6',
@@ -189,16 +234,19 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
   }
   const val = prompt.stage === 'develop' ? 'bad\\n' : 'ok\\n';
   writeFileSync('src/app.txt', val);
-  writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], JSON.stringify({ completed: true }));
+  const handoff = prompt.stage === 'develop' ? '录入后显示收据。' :
+    '修正收据显示。只读用户不可录入，重开收据验证。\\n/close\\nCloses #7\\n/Users/private/example\\nhttps://example.invalid/fictional-long-token';
+  writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], JSON.stringify({ completed: true, handoff }));
 } else {
   if (!prompt.context_pack?.candidate_audit?.diff) {
     throw new Error('Expected candidate_audit diff in QA context_pack');
   }
   const proof = prompt.directives.evidence.find(e => Object.hasOwn(e, 'exit_code'));
-  const ok = proof.exit_code === 0;
+  const conflict = prompt.task.risks.includes('design-conflict');
+  const ok = !conflict && proof.exit_code === 0;
   const out = {
     request_id: prompt.request_id, tested_commit: prompt.candidate_sha, build_id: prompt.directives.build_id,
-    status: ok ? 'passed' : 'failed', ...(ok ? {} : { failure_kind: 'product_defect' }),
+    status: ok ? 'passed' : 'failed', ...(ok ? {} : { failure_kind: conflict ? 'design_defect' : 'product_defect' }),
     summary: ok ? 'All checks verified.' : 'App output is broken.',
     acceptance: [{ acceptance_id: 'AC-1', executed: true, status: ok ? 'passed' : 'failed',
       producer: proof.producer, evidence_ref: proof.evidence_ref, runner_host: prompt.identity.actual_host,
@@ -248,11 +296,11 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
       return failure;
     }
   };
-  return { root, remoteDir, repo, git, baseSha, gitlab, labels, boards, issues, notes, mrs, configPath, runCli };
+  return { root, remoteDir, repo, git, baseSha, gitlab, writes, labels, boards, issues, notes, mrs, configPath, runCli };
 }
 
 test('gitlab bootstrap creates color labels, upgrades bare #6699cc labels, populates single board, and is idempotent', async t => {
-  const h = await harness(t, { preSeedBoard: true, postMergeStage: 'stage:verify-105' });
+  const h = await harness(t, { preSeedBoard: true, postMergeStage: 'stage:verify-staging' });
   const logs: string[] = [];
   t.mock.method(console, 'log', (line: string) => logs.push(line));
   assert.equal(await gitlabCli(['bootstrap', '--project', h.repo, '--global', h.configPath]), 0);
@@ -261,11 +309,11 @@ test('gitlab bootstrap creates color labels, upgrades bare #6699cc labels, popul
   assert.equal(first.boardName, 'Development');
   assert.deepEqual(first.updatedLabels, ['stage:ready-dev']);
   assert.ok(first.createdLabels.includes('stage:in-dev'));
-  assert.ok(first.createdLabels.includes('stage:verify-105'));
+  assert.ok(first.createdLabels.includes('stage:verify-staging'));
   assert.ok(first.createdLabels.includes('claimed:mac'));
   assert.deepEqual(first.addedLists, [
     'stage:backlog', 'stage:ready-dev', 'stage:in-dev', 'stage:ready-test', 'stage:in-test',
-    'stage:rework', 'stage:ready-merge', 'stage:verify-105', 'stage:done', 'stage:blocked',
+    'stage:rework', 'stage:ready-merge', 'stage:verify-staging', 'stage:done', 'stage:blocked',
   ]);
   const readyLabel = h.labels.find(l => l.name === 'stage:ready-dev');
   assert.equal(readyLabel?.color, '#3B82F6');
@@ -279,7 +327,7 @@ test('gitlab bootstrap creates color labels, upgrades bare #6699cc labels, popul
 });
 
 test('GitLab delivery without mrIid auto-pushes branch, creates Refs MR, handles rework on same MR, supports post_merge_stage & close', async t => {
-  const h = await harness(t, { postMergeStage: 'stage:verify-105', stackOnReadyMerge: false });
+  const h = await harness(t, { postMergeStage: 'stage:verify-staging', stackOnReadyMerge: false });
   const t1 = {
     plan_key: 'FIN-01', title: 'Receipt check', depth: 'feature', risks: [], depends_on: [],
     write_paths: ['src/app.txt'], acceptance: [{ id: 'AC-1', description: 'Output is ok', required: true }],
@@ -300,6 +348,9 @@ test('GitLab delivery without mrIid auto-pushes branch, creates Refs MR, handles
   const state = JSON.parse(delivery.stdout) as DeliveryState;
   assert.equal(state.stage, 'AwaitingMerge');
   assert.equal(state.productFixes, 1);
+  assert.deepEqual(h.writes.filter(path => /^merge_requests\/1\/notes/.test(path)), [
+    'merge_requests/1/notes', 'merge_requests/1/notes/1',
+  ]);
 
   assert.equal(h.mrs.length, 1);
   assert.equal(h.mrs[0].source_branch, 'feature/1-fin-01');
@@ -307,10 +358,16 @@ test('GitLab delivery without mrIid auto-pushes branch, creates Refs MR, handles
   assert.equal(h.mrs[0].remove_source_branch, true);
   assert.match(h.mrs[0].description, /Refs #1/);
   assert.doesNotMatch(h.mrs[0].description, /Closes #1/i);
+  assert.match(h.mrs[0].description, /修正收据显示。只读用户不可录入，重开收据验证。/);
+  assert.doesNotMatch(h.mrs[0].description, /录入后显示收据|\/close|Closes #7|\/Users\/private|fictional-long-token/);
+  assert.match(h.mrs[0].description, new RegExp(h.baseSha));
   const remoteSha = execFileSync('git', ['--git-dir', h.remoteDir, 'rev-parse', 'refs/heads/feature/1-fin-01'], { encoding: 'utf8' }).trim();
   assert.equal(remoteSha, state.candidateSha);
 
   const noteBodies = h.notes.filter(n => n.issueIid === 1).map(n => n.body);
+  assert.ok(noteBodies.some(b => /开发交接[\s\S]*录入后显示收据/.test(b)));
+  assert.ok(noteBodies.some(b => /开发交接[\s\S]*修正收据显示/.test(b)));
+  assert.doesNotMatch(noteBodies.join('\n'), /\/close|Closes #7|\/Users\/private|fictional-long-token|已核对 ≠/);
   assert.ok(noteBodies.some(b => /认领｜开发｜mac\/codex:codex-test/.test(b)));
   assert.ok(noteBodies.some(b => /### \[开发交接\] Round 1/.test(b)));
   assert.ok(noteBodies.some(b => /认领｜独立测试｜mac\/claude:claude-test/.test(b)));
@@ -334,19 +391,200 @@ test('GitLab delivery without mrIid auto-pushes branch, creates Refs MR, handles
   const waitMerge = await h.runCli('approve', '--merge', '--run', state.runId);
   assert.equal(JSON.parse(waitMerge.stdout).merge_check, 'ready_to_merge');
 
+  const earlyClose = await h.runCli('gitlab', 'close', '--plan-key', 'FIN-01');
+  assert.equal(earlyClose.code, 1);
+  assert.equal(h.issues[0].state, 'opened');
   h.mrs[0].state = 'merged';
+  h.mrs[0].target_branch = 'wrong-target';
+  const wrongTarget = await h.runCli('approve', '--merge', '--run', state.runId);
+  assert.equal(wrongTarget.code, 1);
+  assert.match(wrongTarget.stderr, /intended branch/);
+  assert.deepEqual(h.issues[0].labels, ['stage:ready-merge']);
+  h.mrs[0].target_branch = 'feature/test6';
+  Object.assign(h.mrs[0], { merge_commit_sha: 'e'.repeat(40) });
   const merged = await h.runCli('approve', '--merge', '--run', state.runId);
   assert.equal(merged.code, 0, merged.stderr);
   assert.equal(JSON.parse(merged.stdout).stage, 'Done');
-  assert.deepEqual(h.issues[0].labels, ['stage:verify-105']);
+  assert.deepEqual(h.issues[0].labels, ['stage:verify-staging']);
   assert.equal(h.issues[0].state, 'opened');
   await assert.rejects(backend.assertReady('FIN-02'), /waiting on FIN-01/);
 
-  const closed = await h.runCli('gitlab', 'close', '--plan-key', 'FIN-01');
+  assert.match(h.issues[0].description, /已合入 [^]*合入提交 `e{40}`[^]*环境待验/);
+  h.mrs[0].sha = 'f'.repeat(40);
+  assert.equal((await h.runCli('gitlab', 'close', '--plan-key', 'FIN-01')).code, 1);
+  assert.equal(h.issues[0].state, 'opened');
+  delete h.mrs[0].sha;
+  const file = join(h.root, 'sensitive-name.json');
+  const evidence = {
+    environment: '.105', version: 'test3-167-b7ae7939', stage: 'stage:verify-staging',
+    result: 'passed', record: '录入收据，刷新后可回读。', candidates: { 'FIN-01': state.candidateSha },
+  };
+  h.issues[0].description += '\n人工备注要保留';
+  const before = structuredClone(h.issues);
+  h.writes.length = 0;
+  const missing = await h.runCli('gitlab', 'close', '--plan-key', 'FIN-01');
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /--evidence/);
+  await assert.rejects(backend.markDone('FIN-01', { close: true, merge: {
+    mrIid: 1, state: 'merged', headSha: state.candidateSha, targetBranch: 'feature/test6',
+  } }), /--evidence/);
+  await assert.rejects(backend.setStage(1, 'stage:done'), /--evidence/);
+  await assert.rejects(backend.setStage(1, 'stage:verify-staging', { close: true }), /--evidence/);
+  for (const invalid of [
+    { result: 'failed' }, { result: 'skipped' }, { result: 'pending' }, { stage: 'stage:other' },
+    { environment: 'unknown' }, { version: 'N/A' }, { record: '未执行' }, { environment: '未验证' },
+    { record: '跳过' }, { version: '待定' }, { environment: ' ' }, { version: '' }, { record: undefined }, { record: '   ' },
+    { candidates: { 'FIN-02': state.candidateSha } }, { candidates: { 'FIN-01': 'a'.repeat(40) } },
+    { candidates: { 'FIN-01': state.candidateSha.slice(0, 8) } }, { record: 'OK\n/close' },
+    { record: '/Users/private/report.txt' }, { record: 'token=fictional-long-token' },
+    { environment: 'test <!-- agent-workflow:merge:end -->' }, { other: 'should not be posted' },
+  ]) {
+    await writeFile(file, JSON.stringify({ ...evidence, ...invalid }));
+    await assert.rejects(backend.closeMerged('FIN-01', file), /--evidence/);
+  }
+  await writeFile(file, 'not JSON fictional-long-token');
+  const malformed = await h.runCli('gitlab', 'close', '--plan-key', 'FIN-01', '--evidence', file);
+  assert.equal(malformed.code, 1);
+  assert.doesNotMatch(malformed.stderr, /sensitive-name|fictional-long-token/);
+  await writeFile(file, JSON.stringify(evidence));
+  h.mrs[0].target_branch = 'wrong-target';
+  await assert.rejects(backend.closeMerged('FIN-01', file), /intended target/);
+  h.mrs[0].target_branch = 'feature/test6';
+  assert.deepEqual(h.writes, []);
+  assert.deepEqual(h.issues, before);
+  const closed = await h.runCli('gitlab', 'close', '--plan-key', 'FIN-01', '--evidence', file);
   assert.equal(closed.code, 0, closed.stderr);
   assert.deepEqual(h.issues[0].labels, ['stage:done']);
   assert.equal(h.issues[0].state, 'closed');
+  assert.match(h.issues[0].description, /关单已确认/);
+  assert.doesNotMatch(h.issues[0].description, /环境待验|环境实测通过/);
   assert.equal((await backend.assertReady('FIN-02')).id, '2');
+  assert.match(h.issues[0].description, /验收人记录.*stage:verify-staging.*\.105.*test3-167-b7ae7939.*passed/);
+  assert.ok(h.issues[0].description.includes(evidence.record));
+  assert.ok(h.issues[0].description.includes('人工备注要保留'));
+  assert.doesNotMatch(h.issues[0].description, /sensitive-name/);
+  assert.deepEqual(h.writes, ['issues/1']);
+  const final = h.issues[0].description;
+  h.writes.length = 0;
+  await backend.closeMerged('FIN-01');
+  const replay = await h.runCli('approve', '--merge', '--run', state.runId);
+  assert.equal(replay.code, 0, replay.stderr);
+  assert.equal(h.issues[0].description, final);
+  const historical = final.replace(/<!-- agent-workflow:merge:start -->[^]*?<!-- agent-workflow:merge:end -->/, '历史关单，无环境实测记录');
+  h.issues[0].description = historical;
+  await backend.closeMerged('FIN-01', file);
+  assert.equal(h.issues[0].description, historical);
+  assert.deepEqual(h.writes, []);
+});
+
+test('one batch closes two matching GitLab issues and leaves no-stage projects compatible', async t => {
+  const h = await harness(t, { postMergeStage: 'stage:verify-staging' });
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  const { post_merge_stage, ...optional } = h.gitlab;
+  const simple = new GitLabTaskBackend(h.repo, optional);
+  const tasks = ['STK-01', 'STK-02', 'STK-03'].map(plan_key => ({
+    plan_key, depth: 'feature' as const, risks: [], depends_on: [], write_paths: ['src/app.txt'],
+    acceptance: [{ id: 'AC-1', required: true, description: 'Check the receipt.' }],
+  }));
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, tasks);
+  for (const [index, task] of tasks.entries()) {
+    const id = index + 1, sha = String(id).repeat(40);
+    h.mrs.push({
+      iid: id, sha, title: task.plan_key, description: '', source_branch: 'feature/' + task.plan_key,
+      target_branch: 'feature/test6', state: 'merged', remove_source_branch: false, web_url: '',
+    });
+    const target = id === 3 ? simple : backend;
+    await target.setStage(id, 'stage:ready-merge');
+    await target.updateHandoffRouting(id, { mr_iid: id, candidate_sha: sha, passed_qa_sha: sha, base_sha: h.baseSha });
+    await target.markDone(task.plan_key, { merge: {
+      mrIid: id, state: 'merged', targetBranch: 'feature/test6', headSha: sha, baseSha: h.baseSha,
+    } });
+  }
+  await simple.closeMerged('STK-03');
+  assert.equal(h.issues[2].state, 'closed');
+  assert.doesNotMatch(h.issues[2].description, /验收人记录/);
+
+  // One deployed version can cover multiple independently approved candidates.
+  const batch = join(h.root, 'batch.json');
+  const first = parseIssueHandoffHeader(h.issues[0].description)!.candidate_sha as string;
+  const second = parseIssueHandoffHeader(h.issues[1].description)!.candidate_sha as string;
+  assert.notEqual(first, second);
+  await writeFile(batch, JSON.stringify({
+    environment: 'integration', version: 'v2.1', stage: 'stage:verify-staging', result: 'passed',
+    record: '创建、复核并刷新后状态保持。', candidates: { 'STK-01': first, 'STK-02': second },
+  }));
+  for (const key of ['STK-01', 'STK-02']) {
+    const closed = await h.runCli('gitlab', 'close', '--plan-key', key, '--evidence', batch);
+    assert.equal(closed.code, 0, closed.stderr);
+  }
+  const sections = h.issues.slice(0, 2).map(issue => issue.description.split('<!-- agent-workflow:merge:start -->')[1]!);
+  assert.ok(sections[0].includes(first) && !sections[0].split('验收人记录')[1]!.includes(second));
+  assert.ok(sections[1].includes(second) && !sections[1].split('验收人记录')[1]!.includes(first));
+  assert.doesNotMatch(sections[0], /STK-02/);
+  assert.doesNotMatch(sections[1], /STK-01/);
+});
+
+test('optional deployment job binds the successful branch job to each merged, squashed or fast-forwarded MR', async t => {
+  const deployment_job = { name: 'publish', ref: 'release/v2', environment: 'integration' };
+  const deployed = 'd'.repeat(40);
+  const job = { id: 91, name: 'publish', ref: 'release/v2', status: 'success', tag: false,
+    commit: { id: deployed }, pipeline: { ref: 'release/v2', sha: deployed } };
+  const deployment = { job: job as Record<string, unknown>, ancestors: ['a'.repeat(40), 'b'.repeat(40), '3'.repeat(40)] };
+  const h = await harness(t, { postMergeStage: 'stage:acceptance', deployment });
+  const config = { ...h.gitlab, deployment_job };
+  assert.throws(() => new GitLabTaskBackend(h.repo, { ...config, post_merge_stage: undefined }));
+  for (const invalid of [{ ref: '../release' }, { environment: ' ' }, { name: '' }, { other: 1 }]) {
+    assert.throws(() => new GitLabTaskBackend(h.repo, { ...config, deployment_job: { ...deployment_job, ...invalid } }));
+  }
+  const backend = new GitLabTaskBackend(h.repo, config);
+  const tasks = ['REL-1', 'REL-2', 'REL-3'].map(plan_key => ({
+    plan_key, depth: 'feature' as const, risks: [], depends_on: [], write_paths: ['src/app.txt'],
+    acceptance: [{ id: 'AC-1', required: true, description: 'Check the receipt.' }],
+  }));
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, tasks);
+  const candidates: Record<string, string> = {};
+  for (const [i, task] of tasks.entries()) {
+    const id = i + 1, sha = String(id).repeat(40);
+    candidates[task.plan_key] = sha;
+    h.mrs.push({
+      iid: id, sha, title: task.plan_key, description: '', source_branch: 'feature/' + task.plan_key,
+      target_branch: 'feature/test6', state: 'merged', remove_source_branch: false, web_url: '',
+      ...[ { merge_commit_sha: deployment.ancestors[0], squash_commit_sha: 'c'.repeat(40) },
+        { merge_commit_sha: null, squash_commit_sha: deployment.ancestors[1] }, {} ][i],
+    });
+    await backend.updateHandoffRouting(id, { mr_iid: id, candidate_sha: sha, passed_qa_sha: sha, base_sha: h.baseSha });
+    await backend.setStage(id, 'stage:acceptance');
+  }
+  const file = join(h.root, 'batch.json');
+  const evidence = { environment: 'integration', version: 'v2.1', stage: 'stage:acceptance', result: 'passed',
+    record: '创建收据后刷新验证。', candidates, deployment_job_id: 91 };
+  h.writes.length = 0;
+  for (const invalid of [{ environment: 'other' }, { deployment_job_id: undefined }, { deployment_job_id: -1 },
+    { deployment_job_id: '91' }, { deployment_job_id: 92 }, { other: 1 }]) {
+    await writeFile(file, JSON.stringify({ ...evidence, ...invalid }));
+    await assert.rejects(backend.closeMerged('REL-1', file), /--evidence|HTTP 404/);
+  }
+  await writeFile(file, JSON.stringify(evidence));
+  for (const invalid of [{ status: 'skipped' }, { status: 'failed' }, { name: 'build' }, { ref: 'other' }, { tag: true },
+    { id: 90 }, { commit: { id: 'bad' } }, { environment: { name: 'other' } }, { pipeline: { ...job.pipeline, sha: h.baseSha } },
+    { commit: { id: h.baseSha }, pipeline: { ...job.pipeline, sha: h.baseSha } }]) {
+    deployment.job = { ...job, ...invalid };
+    await assert.rejects(backend.closeMerged('REL-1', file), /deployment job|HTTP 404/);
+  }
+  deployment.job = job;
+  Object.assign(h.mrs[0], { merge_commit_sha: 'f'.repeat(40) });
+  await assert.rejects(backend.closeMerged('REL-1', file), /landed MR commit/);
+  Object.assign(h.mrs[0], { merge_commit_sha: deployment.ancestors[0] });
+  assert.deepEqual(h.writes, []);
+  for (const [i, task] of tasks.entries()) {
+    await backend.closeMerged(task.plan_key, file);
+    await backend.closeMerged(task.plan_key);
+    const body = h.issues[i]!.description;
+    assert.match(body, /GitLab 部署作业 91 成功/);
+    assert.ok(body.includes(deployed) && body.includes(deployment.ancestors[i]!));
+    assert.match(body, /验收人记录.*integration.*v2.1/);
+  }
+  assert.deepEqual(h.writes, ['issues/1', 'issues/2', 'issues/3']);
 });
 
 test('protected branch push is refused, require_different_host blocks same-host QA, and gitlab branches audits safely', async t => {
@@ -373,6 +611,8 @@ test('protected branch push is refused, require_different_host blocks same-host 
   const blockedState = JSON.parse(blocked.stdout) as DeliveryState;
   assert.equal(blockedState.stage, 'Paused');
   assert.match(blockedState.reason!, /different host/);
+  const telemetry = JSON.parse(await readFile(join(h.repo, '.agent-runtime', 'runs', blockedState.runId, 'telemetry.json'), 'utf8'));
+  assert.deepEqual(telemetry.checks.map((c: { commandId: string }) => c.commandId), ['self']);
 
   // Remote branch audit: one merged short branch + one unmerged branch + protected feature/test6
   h.git('checkout', '-qb', 'feature/99-wip');
@@ -516,6 +756,7 @@ test('deriveDeliveryRecipe auto-preloads declared local AC commands into fixedCh
       acceptance: [
         { id: 'AC-1', description: 'Model check', required: true, command: 'go-model-test' },
         { id: 'AC-2', description: 'Build check', required: true, command: 'go-build' },
+        { id: 'AC-4', description: 'Optional', required: false, command: 'extra' },
         { id: 'AC-3', description: 'Skip preflight/unknown', required: false, command: 'preflight' },
       ],
     },
@@ -525,7 +766,7 @@ test('deriveDeliveryRecipe auto-preloads declared local AC commands into fixedCh
 });
 
 test('stacked MR mode is enabled by default, drains stacked MRs end-to-end, enforces sequential merge order, retargets children, and rejects diamond stacks', async t => {
-  const h = await harness(t, { postMergeStage: 'stage:verify-105' });
+  const h = await harness(t, { postMergeStage: 'stage:verify-staging' });
   // Replace agent script so each slice writes only its own write_paths[0], verifies stacked parent file exists, and passes cleanly.
   const cfg = JSON.parse(await readFile(h.configPath, 'utf8'));
   const agentPath = cfg.runtimes.codex.node_script_path as string;
@@ -595,12 +836,12 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
   assert.equal(premature.code, 1);
   assert.match(premature.stderr, /Upstream dependency STK-01 must be merged before STK-02/);
 
-  // Merge STK-01 (enters stage:verify-105, which counts as merged in stack_on_ready_merge mode)
+  // Merge STK-01 (enters stage:verify-staging, which counts as merged in stack_on_ready_merge mode)
   h.mrs[0].state = 'merged';
   const merged1 = await h.runCli('approve', '--merge', '--run', run1);
   assert.equal(merged1.code, 0, merged1.stderr);
   assert.equal(JSON.parse(merged1.stdout).stage, 'Done');
-  assert.deepEqual(h.issues[0].labels.filter(l => l.startsWith('stage:')), ['stage:verify-105']);
+  assert.deepEqual(h.issues[0].labels.filter(l => l.startsWith('stage:')), ['stage:verify-staging']);
 
   // Pre-merge check on STK-02 now succeeds AND auto-retargets !2 to feature/test6
   const ready2 = await h.runCli('approve', '--merge', '--run', run2);
@@ -615,6 +856,9 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
   const merged2 = await h.runCli('approve', '--merge', '--close', '--run', run2);
   assert.equal(merged2.code, 0, merged2.stderr);
   assert.equal(JSON.parse(merged2.stdout).stage, 'Done');
+
+  assert.ok(h.issues[1].labels.includes('stage:verify-staging'));
+  assert.equal(h.issues[1].state, 'opened');
 
   // Diamond unmerged dependencies (2 unmerged stage:ready-merge parents) must fail closed
   await writeFile(join(h.repo, '.workflow', 'design.json'), JSON.stringify({
@@ -637,4 +881,385 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
   const backend = new GitLabTaskBackend(h.repo, h.gitlab);
   await assert.rejects(backend.assertReady('DIA-JOIN'), /cannot stack on multiple unmerged dependencies/);
   await assert.rejects(backend.resolveStackBase('DIA-JOIN'), /cannot stack on multiple unmerged dependencies/);
+});
+
+test('MR refresh preserves human prose, replaces its own handoff once and refuses broken markers', async t => {
+  const h = await harness(t);
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  const options = { issueIid: 1, sourceBranch: 'feature/receipt', targetBranch: 'feature/test6', title: 'Receipt' };
+  const refresh = (description: string) => backend.ensureMergeRequest({ ...options, description });
+  await refresh('Refs #1');
+  const mr = h.mrs[0]!;
+  mr.description = '人工备注\n保留\n';
+  mr.title = 'Manual title';
+  await refresh('first report');
+  mr.description += '\nFollow-up';
+  await refresh('second report');
+  await refresh('second report');
+  assert.equal(h.mrs.length, 1);
+  assert.equal(mr.title, 'Manual title');
+  assert.match(mr.description, /^人工备注\n保留\n[\s\S]*second report[\s\S]*Follow-up$/);
+  assert.equal(mr.description.split('second report').length, 2);
+  assert.doesNotMatch(mr.description, /first report/);
+  mr.description += '\n<!-- agent-workflow:delivery:start -->';
+  const before = mr.description;
+  await assert.rejects(refresh('lost'), /markers/);
+  assert.equal(mr.description, before);
+});
+
+test('ready-test consumes the original candidate and developer only, including through the QA queue', async t => {
+  const h = await harness(t);
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  const task = {
+    plan_key: 'receipt.handoff', depth: 'feature' as const, write_paths: ['src/app.txt'], risks: [], depends_on: [],
+    acceptance: [{ id: 'AC-1', required: true, description: 'Show receipt.' }],
+  };
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [task]);
+  await backend.setStage(1, 'stage:ready-test');
+  const next = () => h.runCli('gitlab', 'next', '--role', 'qa', '--run');
+  assert.match((await next()).stderr, /candidate_sha/);
+  h.git('checkout', '-qb', 'feature/receipt');
+  await writeFile(join(h.repo, 'src/app.txt'), 'ok\n');
+  h.git('add', 'src/app.txt');
+  h.git(...gitAuthor, 'commit', '-qm', 'Ready for testing');
+  const sha = h.git('rev-parse', 'HEAD');
+  await pushCandidateBranch(h.repo, { branch: 'feature/receipt', candidateSha: sha });
+  await backend.ensureMergeRequest({
+    issueIid: 1, sourceBranch: 'feature/receipt', targetBranch: 'feature/test6', title: 'Receipt', description: 'Refs #1',
+  });
+  await backend.updateHandoffRouting(1, { candidate_sha: sha, base_sha: h.baseSha, mr_iid: 1, work_branch: 'feature/receipt' });
+  assert.match((await next()).stderr, /last_dev_model/);
+  await backend.updateHandoffRouting(1, { last_dev_model: 'codex:dev-custom', last_dev_host: 'external' });
+  h.mrs[0]!.sha = 'b'.repeat(40);
+  assert.match((await h.runCli('run', 'delivery', '--plan-key', task.plan_key)).stderr, /stale/);
+  delete h.mrs[0]!.sha;
+  const result = await next();
+  assert.equal(result.code, 0, result.stderr || result.stdout);
+  const state = JSON.parse(result.stdout);
+  assert.equal(state.stage, 'AwaitingMerge');
+  assert.equal(state.candidateSha, sha);
+  assert.deepEqual(state.developer, { actual_runtime: 'codex', actual_model: 'dev-custom', actual_host: 'external' });
+  assert.ok(!state.history.includes('Developing'));
+  assert.equal(h.mrs.length, 1);
+  assert.doesNotMatch(h.notes.map(note => note.body).join('\n'), /认领｜开发|开发交接/);
+
+  await backend.setStage(1, 'stage:ready-test');
+  const cfg = JSON.parse(await readFile(h.configPath, 'utf8'));
+  cfg.execution_targets.local.commands.self = { binary_path: process.execPath, args: ['-e', 'process.exit(1)'] };
+  await writeFile(h.configPath, JSON.stringify(cfg));
+  const failed = await next();
+  assert.equal(failed.code, 1);
+  const stopped = JSON.parse(failed.stdout);
+  assert.equal(stopped.stage, 'Paused');
+  assert.equal(stopped.selfFixes, 0);
+  assert.equal(stopped.candidateSha, sha);
+  assert.equal(h.mrs[0]!.target_branch, 'feature/test6');
+  assert.doesNotMatch(h.notes.map(note => note.body).join('\n'), /认领｜返修/);
+});
+
+test('test_only accepts an explicit commit for verification without a merge request or edit privilege', async t => {
+  const h = await harness(t);
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  const task = {
+    plan_key: 'receipt.verify', depth: 'feature' as const, task_mode: 'test_only' as const, write_paths: ['src/app.txt'],
+    risks: [], depends_on: [], acceptance: [{ id: 'AC-1', required: true, description: 'Check the receipt.' }],
+  };
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [task]);
+  h.git('checkout', '-qb', 'verify-existing');
+  await writeFile(join(h.repo, 'src/app.txt'), 'ok\n');
+  h.git('add', 'src/app.txt');
+  h.git(...gitAuthor, 'commit', '-qm', 'Existing candidate');
+  const sha = h.git('rev-parse', 'HEAD');
+  const run = await h.runCli('run', 'delivery', '--plan-key', task.plan_key, '--commit', sha);
+  assert.equal(run.code, 0, run.stderr || run.stdout);
+  const state = JSON.parse(run.stdout);
+  assert.equal(state.qa, 'passed');
+  assert.equal(state.candidateSha, sha);
+  assert.equal(h.mrs.length, 0);
+  assert.ok(!state.history.includes('Developing'));
+  assert.match(h.notes.at(-1)!.body, /未关联 MR/);
+  assert.match((await h.runCli('approve', '--merge', '--run', state.runId)).stderr, /MR IID/);
+  assert.equal((await h.runCli('gitlab', 'close', '--plan-key', task.plan_key)).code, 1);
+  assert.equal(h.issues[0]!.state, 'opened');
+
+  const revisedTask = { ...task, risks: ['design-conflict'] };
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [revisedTask]);
+  const conflict = await h.runCli('gitlab', 'next', '--role', 'qa', '--run');
+  const paused = JSON.parse(conflict.stdout);
+  assert.equal(paused.stage, 'PausedDesign');
+  await writeFile(join(h.repo, 'design.md'), '# Updated design\n');
+  h.git('add', 'design.md');
+  h.git(...gitAuthor, 'commit', '-qm', 'Revised approval');
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.git('rev-parse', 'HEAD') }, [task]);
+  const resumed = await h.runCli('resume', '--run', paused.runId);
+  assert.equal(resumed.code, 1);
+  assert.match(resumed.stderr, /new QA run with a candidate/);
+  assert.doesNotMatch(h.notes.map(note => note.body).join('\n'), /认领｜开发|认领｜返修/);
+});
+
+test('two CLI starts for the same GitLab issue admit one delivery and reject late or claimed starts without writes', async t => {
+  const h = await harness(t);
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  const planKey = 'race-01';
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [{
+    plan_key: planKey, depth: 'feature', write_paths: ['src/app.txt'], risks: [], depends_on: [],
+    acceptance: [{ id: 'AC-1', required: true, description: 'Finish only once.' }],
+  }]);
+  const start = () => h.runCli('run', 'delivery', '--plan-key', planKey);
+  const reject = async () => {
+    const before = h.writes.length;
+    const result = await start();
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /claimed|advanced|stale/i);
+    assert.equal(h.writes.length, before);
+  };
+  const issue = h.issues[0]!;
+  issue.labels.push('claimed:win');
+  await reject();
+  issue.labels.pop();
+  const attempts = await Promise.all([start(), start()]);
+  assert.deepEqual(attempts.map(r => r.code).sort(), [0, 1]);
+  assert.match(attempts.find(r => r.code === 1)!.stderr, /already held|claimed|advanced/);
+  assert.equal(h.notes.filter(n => n.body.includes('kind=claim_dev')).length, 1);
+  assert.equal(h.mrs.length, 1);
+  await reject();
+  issue.labels = ['stage:blocked'];
+  const before = h.writes.length;
+  await assert.rejects(backend.withDeliveryLease({ planKey }, 'displaced-run', true, async () => {
+    assert.fail('stale run must not resume');
+  }), /claimed|advanced/);
+  assert.equal(h.writes.length, before);
+  issue.labels = ['stage:verify-staging'];
+  await assert.rejects(backend.assertReady(planKey), /not ready/);
+  const configured = new GitLabTaskBackend(h.repo, { ...h.gitlab, post_merge_stage: 'stage:verify-staging' });
+  assert.equal((await configured.assertReady(planKey)).id, '1');
+  issue.labels = ['stage:ready-dev'];
+  issue.state = 'closed';
+  await reject();
+});
+
+test('MR QA summary follows the current owner and sealed screenshot job, preserving manual notes on replay', async t => {
+  const marker = '<!-- agent-workflow:qa-issue-1:start -->';
+  const human = { iid: 1, id: 1, author: { id: 202 }, body: marker + '\nManual note' };
+  const mrNotes = [human], screenshotJobs: string[] = [];
+  const options = { mrNotes, screenshotJobs, userUnavailable: false };
+  const h = await harness(t, options);
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab), store = new FileStateStore(h.repo);
+  const planKey = 'qa-summary', runId = 'current-run', requestId = 'current-request', candidateSha = h.baseSha;
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [{
+    plan_key: planKey, depth: 'feature', write_paths: ['src/app.txt'], risks: [], depends_on: [],
+    acceptance: [{ id: 'AC-1', required: true, description: 'Verify receipt.' }],
+  }]);
+  const workBranch = 'feature/receipt';
+  const mr = { iid: 1, title: 'receipt', description: 'Manual history', state: 'opened', source_branch: workBranch,
+    target_branch: 'main', remove_source_branch: true, sha: candidateSha, web_url: '' };
+  h.mrs.push(mr);
+  await backend.updateHandoffRouting(1, { candidate_sha: candidateSha, mr_iid: 1, work_branch: workBranch });
+  await backend.withDeliveryLease({ planKey }, runId, false, async () => {});
+  const config = JSON.parse(await readFile(h.configPath, 'utf8'));
+  const { api_base_url, project_id, token_env } = h.gitlab;
+  config.execution_targets.local = { kind: 'gitlab-ci', api_base_url, project_id, token_env,
+    job_name: 'verify', ref: 'verified', artifact_paths: [], screenshot_checks: ['ui'] };
+  const recipe = { planKey, gitlabIssue: '1', mrIid: 1, workBranch, testProfile: 'qa',
+    fixedCheckCommands: ['build'], supplementCommands: ['ui'] };
+  await store.writeArtifact(runId, 'local-recipe.json', JSON.stringify({ recipe, configHash: 'prior' }));
+  const state: DeliveryState = { runId, requestId, candidateSha, specRevision: h.baseSha,
+    stage: 'Paused', paused_from_stage: 'Testing', history: ['Testing', 'Paused'], qa: 'blocked',
+    productFixes: 0, selfFixes: 0, testFixes: 0, exitCode: 1 };
+  await store.writeState(runId, state);
+  const clientRequestId = deliveryClientId(requestId, 'Testing', 'ui'), ref = 'supplement-' + clientRequestId + '.json';
+  const receipt = { request_id: requestId, candidateSha, clientRequestId, evidence_ref: ref, jobId: '82',
+    producer: 'qa_supplement', command_id: 'ui', exitCode: 0, exit_code: 0, timedOut: false, aborted: false };
+  const proof = { producer: receipt.producer, commandId: 'ui', jobId: '82', exitCode: 0 };
+  const proofs = { ['fixed-' + deliveryClientId(requestId, 'ReadyForTest', 'build') + '.json']:
+    { producer: 'ci_fixed', commandId: 'build', jobId: '81', exitCode: 0 }, [ref]: proof };
+  const publish = async (status: string, patch = {}, corrupt = false) => {
+    const raw = JSON.stringify({ status, request_id: requestId, tested_commit: candidateSha,
+      failure_kind: 'test_defect', summary: 'https://example.invalid/trap\n/close\n@all' });
+    const digest = createHash('sha256').update(raw).digest('hex');
+    await store.writeArtifact(runId, 'result.json', raw);
+    await store.writeArtifact(runId, 'result-seal.json', JSON.stringify({ requestId, digest: corrupt ? 'bad' : digest, proofs }));
+    await store.writeArtifact(runId, ref, JSON.stringify({ ...receipt, ...patch }));
+    await publishDelivery(h.repo, config, planKey, state);
+  };
+  await publish('blocked');
+  const sticky = mrNotes[1]!;
+  assert.match(sticky.body, /QA 阻塞.*Issue #1.*ui 截图.*\/jobs\/82\/artifacts\/browse\/workflow\/screenshots\//);
+  assert.doesNotMatch(sticky.body, /example\.invalid|\/close|@all|\/jobs\/81/);
+  assert.deepEqual(screenshotJobs, ['82']);
+  const writes = () => h.writes.filter(path => path.startsWith('merge_requests/'));
+  sticky.body += '\nManual suffix';
+  await publish('blocked');
+  assert.deepEqual(writes(), ['merge_requests/1/notes']);
+  await publish('failed', { request_id: 'older' });
+  assert.match(sticky.body, /QA 失败/);
+  assert.doesNotMatch(sticky.body, /截图/);
+  await publish('inconclusive', { jobId: '81' });
+  assert.match(sticky.body, /QA 未执行[\s\S]*Manual suffix$/);
+  assert.equal(human.body, marker + '\nManual note');
+  assert.equal(mrNotes.length, 2);
+  assert.deepEqual(screenshotJobs, ['82', '82']);
+  const before = writes();
+  await publish('blocked', {}, true);
+  mr.sha = 'a'.repeat(40);
+  await publish('failed');
+  await assert.rejects(backend.withDeliveryLease(recipe, runId, true, async () => {}), /HEAD .*new QA request/);
+  mr.sha = candidateSha;
+  mr.source_branch = 'another';
+  await publish('blocked');
+  mr.source_branch = workBranch;
+  mr.state = 'merged';
+  await publish('failed');
+  mr.state = 'opened';
+  options.userUnavailable = true;
+  await publish('blocked');
+  assert.ok(h.issues[0]!.labels.includes('stage:blocked'));
+  assert.deepEqual(writes(), before);
+  options.userUnavailable = false;
+  await backend.updateHandoffRouting('1', { request_id: 'other-request' });
+  await assert.rejects(backend.withDeliveryLease(recipe, runId, true, async () => {}), /Stale GitLab test request/);
+  await backend.updateHandoffRouting('1', { request_id: requestId });
+  await backend.withDeliveryLease(recipe, runId, true, async () => {});
+  const resume = await h.runCli('resume', '--run', runId);
+  assert.match(resume.stderr, /Run configuration changed.*--global.*--override/);
+  await backend.setStage('1', 'stage:ready-test');
+  await assert.rejects(backend.withDeliveryLease(recipe, 'next-run', false, async () => {
+    assert.fail('The old request is still bound');
+  }), /Stale GitLab test request/);
+  await backend.updateHandoffRouting('1', { request_id: undefined });
+  await backend.withDeliveryLease(recipe, 'next-run', false, async () => {});
+  const previous = h.writes.length;
+  await publish('failed');
+  await assert.rejects(backend.withDeliveryLease(recipe, runId, true, async () => {}), /owner run next-run.*status --run/);
+  assert.equal(h.writes.length, previous);
+});
+
+test('bound QA requests reject foreign delivery and dispatch before claiming and admit only the approved retest', async t => {
+  const h = await harness(t), backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  const planKey = 'qa.bound', workBranch = 'feature/bound', requestId = 'qa-bound';
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [{
+    plan_key: planKey, depth: 'feature', write_paths: ['src/app.txt'], risks: [], depends_on: [],
+    acceptance: [{ id: 'AC-1', required: true, description: 'Verify receipt.' }],
+  }]);
+  await writeFile(join(h.repo, 'src/app.txt'), 'ok\n');
+  h.git(...gitAuthor, 'commit', '-qam', 'QA candidate');
+  const candidateSha = h.git('rev-parse', 'HEAD');
+  h.mrs.push({ iid: 1, title: 'Receipt', description: '', state: 'opened', source_branch: workBranch,
+    target_branch: 'main', remove_source_branch: true, sha: candidateSha, web_url: '' });
+  await backend.updateHandoffRouting(1, { candidate_sha: candidateSha, mr_iid: 1, base_sha: h.baseSha, work_branch: workBranch,
+    request_id: requestId, last_dev_host: 'external', last_dev_model: 'codex:dev' });
+  await backend.setStage(1, 'stage:ready-test');
+  const recipe = { planKey, candidateSha, workBranch, mrIid: 1 };
+  const request = { project: h.repo, issue: '1', candidate_sha: candidateSha, spec_revision: h.baseSha, request_id: 'other', profile: 'qa' };
+  const before = h.writes.length;
+  await assert.rejects(backend.withDeliveryLease(recipe, 'other', false, async () => {
+    assert.fail('Wrong request entered delivery');
+  }, request), /Stale GitLab test request/);
+  const direct = await h.runCli('run', 'delivery', '--plan-key', planKey);
+  assert.equal(direct.code, 1);
+  assert.match(direct.stderr, /dispatch --once --plan-key/);
+  const notes = join(h.root, 'test-notes.json');
+  await writeFile(notes, JSON.stringify([{ note_id: '42', actor: userInfo().username, body: '/agent test', request }]));
+  const rejected = await h.runCli('dispatch', '--once', '--plan-key', planKey, '--notes', notes);
+  assert.equal(JSON.parse(rejected.stdout)[0].state, 'rejected');
+  assert.equal(await backend.deliveryOwner('1'), undefined);
+  assert.equal(h.writes.length, before);
+  const file = join(h.root, 'request.json');
+  await writeFile(file, JSON.stringify({ ...request, request_id: requestId }));
+  const testRun = await h.runCli('run', 'test', '--plan-key', planKey, '--request', file);
+  assert.equal(testRun.code, 0, testRun.stderr);
+  assert.equal(JSON.parse(testRun.stdout).state, 'consumed');
+  assert.equal((await backend.deliveryOwner('1'))?.runId, requestId);
+  assert.ok(h.issues[0]!.labels.includes('stage:ready-merge'));
+  await backend.updateHandoffRouting(1, { request_id: 'retest' });
+  await assert.rejects(backend.withDeliveryLease(recipe, 'other', false, async () => {}, request), /Stale GitLab test request/);
+  await backend.withDeliveryLease(recipe, 'retest', false, async () => {}, { ...request, request_id: 'retest' });
+});
+
+test('interrupted QA after repair replaces the prior MR verdict and recovers on the current request only', async t => {
+  const mrNotes: MrNote[] = [], h = await harness(t, { mrNotes });
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab), store = new FileStateStore(h.repo);
+  const planKey = 'qa.repaired', runId = 'repair-run', workBranch = 'feature/repaired', candidateSha = 'e'.repeat(40);
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [{
+    plan_key: planKey, depth: 'feature', write_paths: ['src/app.txt'], risks: [], depends_on: [],
+    acceptance: [{ id: 'AC-1', required: true, description: 'Verify receipt.' }],
+  }]);
+  const mr = { iid: 1, title: 'Receipt', description: '', state: 'opened', source_branch: workBranch,
+    target_branch: 'main', remove_source_branch: true, sha: h.baseSha, web_url: '' };
+  h.mrs.push(mr);
+  await backend.updateHandoffRouting(1, { candidate_sha: h.baseSha, mr_iid: 1, work_branch: workBranch });
+  await backend.withDeliveryLease({ planKey }, runId, false, async () => {});
+  const recipe = { planKey, gitlabIssue: '1', mrIid: 1, workBranch, testProfile: 'qa' };
+  await store.writeArtifact(runId, 'local-recipe.json', JSON.stringify({ recipe }));
+  const state: DeliveryState = { runId, requestId: 'older', candidateSha: h.baseSha, specRevision: h.baseSha,
+    stage: 'FixingProduct', history: ['Testing', 'FixingProduct'], qa: 'product_defect',
+    productFixes: 1, selfFixes: 0, testFixes: 0, exitCode: 1 };
+  const publish = async (status?: string) => {
+    await store.writeState(runId, state);
+    if (status) {
+      const raw = JSON.stringify({ status, request_id: state.requestId, tested_commit: state.candidateSha, failure_kind: 'product_defect' });
+      await store.writeArtifact(runId, 'result.json', raw);
+      await store.writeArtifact(runId, 'result-seal.json', JSON.stringify({ requestId: state.requestId,
+        digest: createHash('sha256').update(raw).digest('hex') }));
+    }
+    await publishDelivery(h.repo, { gitlab: h.gitlab }, planKey, state);
+  };
+  await publish('failed');
+  const sticky = mrNotes[0]!;
+  assert.match(sticky.body, /QA 失败/);
+  mr.sha = candidateSha;
+  await backend.updateHandoffRouting(1, { candidate_sha: candidateSha });
+  Object.assign(state, { stage: 'Paused', paused_from_stage: 'ReadyForTest', candidateSha, requestId: 'fresh', qa: 'blocked' });
+  await publish();
+  assert.match(sticky.body, /QA 未执行/);
+  assert.ok(sticky.body.includes(candidateSha) && !sticky.body.includes(h.baseSha));
+  assert.doesNotMatch(sticky.body, /截图|FAIL/);
+  state.paused_from_stage = 'Testing';
+  await publish();
+  assert.match(sticky.body, /QA 阻塞/);
+  const count = () => h.writes.filter(path => path.startsWith('merge_requests/')).length;
+  const before = count();
+  await publish();
+  assert.equal(count(), before);
+  await backend.withDeliveryLease(recipe, runId, true, async () => {});
+  Object.assign(state, { stage: 'AwaitingMerge', paused_from_stage: undefined, qa: 'passed', passedQaSha: candidateSha, exitCode: 0 });
+  await publish('passed');
+  assert.equal(mrNotes.length, 1);
+  assert.match(sticky.body, /QA 通过/);
+  assert.ok(sticky.body.includes(candidateSha) && !sticky.body.includes(h.baseSha));
+});
+
+test('resuming a repair after an interrupted push publishes the edited SHA on the existing MR', async t => {
+  const h = await harness(t, { offlineDuringFix: true });
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  const planKey = 'receipt.repair';
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [{
+    plan_key: planKey, depth: 'feature', write_paths: ['src/app.txt'], risks: [], depends_on: [],
+    acceptance: [{ id: 'AC-1', required: true, description: 'Show receipt.' }],
+  }]);
+  const stopped = await h.runCli('run', 'delivery', '--plan-key', planKey);
+  assert.equal(stopped.code, 1);
+  const state = JSON.parse(stopped.stdout);
+  assert.equal(state.paused_from_stage, 'SelfChecking');
+  assert.match(state.reason, /Git push failed/);
+  const remoteHead = () => execFileSync('git', ['--git-dir', h.remoteDir, 'rev-parse', h.mrs[0]!.source_branch], { encoding: 'utf8' }).trim();
+  assert.notEqual(remoteHead(), state.candidateSha);
+  h.git('remote', 'set-url', 'origin', h.remoteDir);
+  const before = h.writes.length;
+  h.mrs[0]!.sha = 'e'.repeat(40);
+  assert.match((await h.runCli('resume', '--run', state.runId)).stderr, /stale/);
+  delete h.mrs[0]!.sha;
+  const saved = h.issues[0]!.labels;
+  for (const labels of [['stage:ready-merge'], ['stage:blocked', 'claimed:win']]) {
+    h.issues[0]!.labels = labels;
+    assert.match((await h.runCli('resume', '--run', state.runId)).stderr, /claimed|advanced/);
+  }
+  h.issues[0]!.labels = saved;
+  assert.equal(h.writes.length, before);
+  const resumed = await h.runCli('resume', '--run', state.runId);
+  assert.equal(resumed.code, 0, resumed.stderr || resumed.stdout);
+  assert.equal(JSON.parse(resumed.stdout).passedQaSha, state.candidateSha);
+  assert.equal(remoteHead(), state.candidateSha);
+  assert.equal(h.mrs.length, 1);
+  assert.match(h.mrs[0]!.description, /修正收据显示/);
 });

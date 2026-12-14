@@ -151,4 +151,38 @@ describe('receipt Git worktree and candidate gates', { concurrency: 3 }, () => {
     assert.equal(forbiddenGate.exitCode, 2);
     assert.match(forbiddenGate.reasons[0]!, /Touched forbidden path/);
   });
+
+  test('receipt gate parses JS regex literals containing quotes without false positives while still catching edits', async t => {
+    const { repo, base } = await fixture(t);
+    const unitSpecRel = 'tests/unit/regex-stub.spec.ts';
+    const unitSpec = join(repo, unitSpecRel);
+    await mkdir(join(repo, 'tests/unit'), { recursive: true });
+    const header = [
+      "import assert from 'node:assert/strict';",
+      "const block = \"from './child.ts'\";",
+      "assert.ok(!/from\\s+'[^']*\\.vue'/.test(block) && !/from\\s+\"[^\"]*\\.vue\"/.test(block));",
+      "const STUBS = {",
+      "  'api': 'export const a = 1',",
+    ].join('\n');
+    const footer = [
+      "};",
+      "assert.equal(typeof STUBS.api, 'string');",
+      "",
+    ].join('\n');
+    await writeFile(unitSpec, `${header}\n${footer}`);
+    const baseWithRegex = await commit(repo, 'Add unit spec with regex literal and stubs');
+
+    await writeFile(unitSpec, `${header}\n  'user-store': \`export const useUserStore = () => ({})\`,\n${footer}`);
+    const addedStub = await commit(repo, 'Add stub entry below quoted regex literal');
+    assert.deepEqual(await checkTestTamperingGate(repo, baseWithRegex, addedStub), { exitCode: 0, reasons: [] });
+
+    await writeFile(unitSpec, `${header.replace('\\.vue', '\\.js')}\n${footer}`);
+    const alteredRegex = await commit(repo, 'Alter regex assertion inside assert.ok');
+    const alteredGate = await checkTestTamperingGate(repo, baseWithRegex, alteredRegex);
+    assert.equal(alteredGate.exitCode, 2);
+    assert.match(alteredGate.reasons[0]!, /Removed or changed an existing assertion/);
+    assert.equal((await checkWriteScopeGate(repo, base, addedStub, {
+      kind: 'development', write_paths: ['tests/'],
+    })).exitCode, 0);
+  });
 });

@@ -13,6 +13,7 @@ export class AntigravityAdapter implements AgentAdapter {
     return runNative(request, () => ({
       args: [
         '--sandbox', '--mode', writable ? 'accept-edits' : 'plan', '--disable-slash-commands', '--output-format', 'text',
+        ...(request.effort ? ['--effort', request.effort] : []),
         '--model', request.model, '--print', request.prompt
       ],
       from: 'stdout'

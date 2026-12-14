@@ -2,6 +2,7 @@ import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { environmentSecrets, redactText, runProcess } from '../adapters/process-tree.js';
+import { optionError, runtimeAdvice, runtimeFailure, type RuntimeFailure } from '../adapters/options.js';
 import type { TranscriptEntry } from '../adapters/interface.js';
 import type { FileStateStore } from '../engine/store.js';
 import type { DesignApproval } from '../engine/gates.js';
@@ -10,11 +11,13 @@ import { assertDescendant, git, headSha } from './git.js';
 
 interface OrcaBridgeState {
   terminalCreated?: boolean; taskBranch?: string; taskWorktreePath?: string; taskWorktreeId?: string;
+  devSettings?: string; qaSettings?: string;
   devSessionId?: string; qaSessionId?: string; qaSessionCandidateSha?: string; lastFallbackReason?: string;
 }
 export interface OrcaBridgeOptions { repo: string; runId: string; planKey: string; store: FileStateStore; }
 export interface OrcaChatStageInput {
   stage: 'develop' | 'fix' | 'test'; runtimeKind: 'codex' | 'claude' | 'agy'; model: string;
+  effort?: string; allowedTools?: readonly string[];
   task: TaskSpec; approval: DesignApproval; candidateSha: string; persistSession?: boolean;
   promptPayload: string; allowedPaths: readonly string[]; targetCwd: string; timeoutMs: number;
   signal?: AbortSignal; onTranscript?: (entry: TranscriptEntry) => void;
@@ -32,8 +35,9 @@ function orcaBinary(): string {
 }
 
 function tagPrefix(planKey: string, issueRef?: string, mrRef?: string): string {
-  if (issueRef && mrRef) return `[#${issueRef} !${mrRef} · ${planKey}]`;
-  if (issueRef) return `[#${issueRef} · ${planKey}]`;
+  if (issueRef && mrRef) return `[GitLab Issue ${issueRef} · MR ${mrRef} · ${planKey}]`;
+  if (issueRef) return `[GitLab Issue ${issueRef} · ${planKey}]`;
+  if (mrRef) return `[GitLab MR ${mrRef} · ${planKey}]`;
   return `[${planKey}]`;
 }
 
@@ -44,14 +48,31 @@ function canonicalFallbackBranch(planKey: string): string {
 
 const hasGit = (path: string) => lstat(join(path, '.git')).then(() => true, () => false);
 
+class OrcaRuntimeError extends Error {
+  constructor(readonly failure: RuntimeFailure) { super(runtimeAdvice[failure]); }
+}
+
 async function callOrcaRaw(
   cwd: string, args: readonly string[], timeoutMs = 10_000, signal?: AbortSignal,
 ): Promise<{ exitCode: number | null; parsed?: Record<string, unknown> }> {
   try {
     const res = await runProcess({ binary: orcaBinary(), args, cwd, timeoutMs, signal, stdoutLimitBytes: 1_048_576 });
-    const parsed = res.stdout.trim() ? JSON.parse(res.stdout) as Record<string, unknown> : undefined;
+    let parsed: Record<string, unknown> | undefined;
+    try { parsed = JSON.parse(res.stdout); } catch { /* A CLI error may only have stderr. */ }
+    if (args[0] === 'agent' && ['launch', 'send', 'wait'].includes(args[1]!)) {
+      const result = parsed?.result as { error?: unknown; outcome?: string } | undefined;
+      const error = parsed?.error ?? result?.error;
+      if (error || res.exitCode !== 0 || parsed?.ok === false || result?.outcome === 'failed') {
+        const detail = parsed ? JSON.stringify(error ?? result?.outcome ?? '') : res.stdout;
+        const failure = runtimeFailure(res.stderr + '\n' + detail);
+        if (failure) throw new OrcaRuntimeError(failure);
+      }
+    }
     return { exitCode: res.exitCode, parsed: parsed?.ok === true ? parsed : undefined };
-  } catch { return { exitCode: null }; }
+  } catch (error) {
+    if (error instanceof OrcaRuntimeError) throw error;
+    return { exitCode: null };
+  }
 }
 
 const callOrca = async (cwd: string, args: readonly string[], timeoutMs = 10_000, signal?: AbortSignal) => {
@@ -89,11 +110,12 @@ function formatChatPrompt(input: OrcaChatStageInput): string {
   const skillName = input.stage === 'develop' ? 'project-dev' : input.stage === 'fix' ? 'project-fix' : 'project-test';
   const roleLabel = input.stage === 'develop' ? '开发工程师（严格只写允许路径）'
     : input.stage === 'fix' ? '返修工程师（定位根因最小修复）' : '独立 QA 审核员（严格只读审计与验收）';
-  const acLines = (input.task.acceptance ?? []).map(ac => `- ${ac.id}: ${ac.description}`).join('\n');
+  const acceptance = input.task.acceptance ?? [];
+  const acLines = input.promptPayload.includes(JSON.stringify(acceptance)) ? '' : acceptance.map(ac => `- ${ac.id}: ${ac.description}`).join('\n');
   const guardLine = `本会话由 agent-workflow 引擎显式单阶段调用（${skillName}），方案已获批准：严禁进入 project-orchestrator，严禁提问等待人工确认，严禁调用 agent-workflow CLI。`;
   const ruleLine = input.stage === 'test'
-    ? '禁止修改任何文件。请先用 3–5 条简洁中文要点汇报只读审计结论（1. 封印测试回执核对；2. 写入边界与代码逻辑核对；3. 测试断言真实性核对；正文中不要使用任何三反引号 ``` 围栏，路径/命令仅用单反引号），然后在回复最末尾仅输出唯一一个 ```json 代码块（严格符合 required_result_shape）。'
-    : `只修改允许写入路径（禁改 ${input.task.forbidden_paths?.join('、') || '无关文件'}），禁止执行 git commit 或 git push；修改并自测通过后，请先用 2–4 条简洁中文要点汇报实际改动与自测结果（正文中不要使用三反引号 \`\`\` 围栏），然后在回复最末尾仅输出唯一一个 \`\`\`json 代码块：{"completed": true}。`;
+    ? '禁止修改任何文件。核验候选与回执、写入边界、行为和测试断言。用自然中文表达结论，优先说明风险、覆盖缺口与复测方法。按证据区分模拟、真实集成和部署实测。回复末尾仅输出唯一一个 ```json 代码块（按 required_result_shape 或允许的补测请求）。'
+    : `只修改允许写入路径，禁止执行 git commit 或 git push。完成自测后在末尾输出唯一一个 \`\`\`json 代码块，包含 completed: true。可用 handoff 对象简述 summary（返修时含根因）、behavior（行为变化）、limitations（边界与未验证项）、retest（步骤与预期）。按证据区分模拟、真实集成和部署实测。仍兼容 handoff 字符串。勿写入原对话、凭据、本机路径或 GitLab 指令。`;
   return [
     `## [agent-workflow] ${input.task.plan_key} · ${roleLabel}`,
     `- **候选 SHA**：\`${input.candidateSha}\``,
@@ -196,8 +218,14 @@ export class OrcaBridge {
     for (const target of this.affectedWorktrees()) await this.setWorktree(target, 'in-review', msg, [], info.issueRef, info.mrRef);
   }
 
-  async tryRunStageInOrcaChat(input: OrcaChatStageInput): Promise<{ fileOut?: string; sessionId: string; timedOut?: boolean } | undefined> {
+  async tryRunStageInOrcaChat(input: OrcaChatStageInput): Promise<{ fileOut?: string; sessionId?: string; timedOut?: boolean; quotaExceeded?: boolean; runtimeFailure?: RuntimeFailure } | undefined> {
     if (process.env.AGENT_WORKFLOW_ORCA_MODE === 'bridge') return undefined;
+    // Stock Orca chat has no tool allowlist. Only a trusted wrapper can opt in to this contract.
+    if (input.stage === 'test' && (process.env.AGENT_WORKFLOW_ORCA_QA_STRICT !== '0' ||
+        !process.env.AGENT_WORKFLOW_ORCA_BIN || !input.allowedTools || input.persistSession ||
+        input.allowedTools.some(tool => !['Read', 'Glob', 'Grep'].includes(tool)))) return undefined;
+    const issue = optionError({ kind: input.runtimeKind }, input.effort, input.allowedTools, input.model);
+    if (issue) throw new Error(issue);
     if (!(await this.ensureAvailable())) return undefined;
     const wt = this.cached.taskWorktreePath;
     if (!wt) return undefined;
@@ -212,8 +240,11 @@ export class OrcaBridge {
     const rollbackWt = async () => { if (isGitWt) await this.syncWorktreeHead(input.candidateSha); };
 
     try {
-      let sessionId = input.stage === 'fix' && input.persistSession ? saved.devSessionId
-        : input.stage === 'test' && saved.qaSessionCandidateSha === input.candidateSha ? saved.qaSessionId : undefined;
+      const settings = JSON.stringify([input.runtimeKind, input.model, input.effort, input.allowedTools]);
+      const sameDev = saved.devSettings === settings || (!saved.devSettings && !input.effort && !input.allowedTools);
+      let sessionId = input.stage === 'fix' && input.persistSession && sameDev ? saved.devSessionId
+        : input.stage === 'test' && saved.qaSessionCandidateSha === input.candidateSha &&
+          saved.qaSettings === settings ? saved.qaSessionId : undefined;
       let priorKeys: string[] = [];
       if (sessionId) {
         const checkShow = await callOrca(wt, ['agent', 'show', `orca_session_id:${sessionId}`, '--json'], 10_000, input.signal);
@@ -231,8 +262,12 @@ export class OrcaBridge {
         );
         const launch = await callOrca(wt, [
           'agent', 'launch', '--agent', agentId, '--model', input.model,
+          ...(input.effort ? ['--effort', input.effort] : []),
+          ...(input.stage === 'test' ? ['--tools', input.allowedTools!.join(',')] : []),
           '--worktree', `path:${wt}`, '--surface', 'chat', '--json',
         ], 25_000, input.signal);
+        if (!launch && input.effort) throw new OrcaRuntimeError('model');
+        if (!launch && input.stage === 'test') throw new Error('Orca launch options not accepted');
         type LaunchOutcome = { kind?: string; sessionId?: string; orcaSessionId?: string; handle?: string };
         const resultObj = (launch?.result ?? {}) as {
           orcaSessionId?: string; sessionId?: string; outcome?: LaunchOutcome; launch?: { outcome?: LaunchOutcome };
@@ -252,7 +287,8 @@ export class OrcaBridge {
         }
         if (!sessionId) throw new Error('Unable to resolve launched Orca chat session ID');
         await this.writeState(input.stage === 'test'
-          ? { qaSessionId: sessionId, qaSessionCandidateSha: input.candidateSha } : { devSessionId: sessionId });
+          ? { qaSessionId: sessionId, qaSessionCandidateSha: input.candidateSha, qaSettings: settings }
+          : { devSessionId: sessionId, devSettings: settings });
       }
 
       input.onTranscript?.({ type: 'session', sessionId: `orca:${sessionId}` });
@@ -350,6 +386,7 @@ export class OrcaBridge {
         lastFallbackReason: reason,
         ...(input.stage === 'test' ? { qaSessionId: undefined, qaSessionCandidateSha: undefined } : {}),
       });
+      if (error instanceof OrcaRuntimeError) return { runtimeFailure: error.failure, quotaExceeded: error.failure === 'quota' };
       input.onTranscript?.({ type: 'workflow', text: `[orca-chat] fallback to headless sandbox (${reason})` });
       return undefined;
     }

@@ -8,24 +8,31 @@
 
 ### 2. 标准总控路由与 CLI 规程
 1. **先读目标仓规范**：进入目标项目后，必先读取其根目录 `AGENTS.md` 与 `.agents/skills/project-orchestrator/SKILL.md`（单阶段或运行运维按需遵循 `project-design`、`project-fix`、`project-ops` 等 Skill）。
-2. **先用 4 点人话对齐，再动手建单**：
-   - **新功能 / 命中高风险（金额、库存、权限、租户、并发、迁移）**：先查现状并做 Brainstorm，按 `project-design` 用 4 点人话向主人对齐：① 需求摘要与用户交互路径；② 需求四态（`confirmed` / `assumed` / `open` / `out_of_scope`）；③ 架构档位（`simple` / `lightweight-ddd` / `advanced`）、兼容约束与允许写入/物理禁改边界；④ Given/When/Then 验收标准（AC）与执行选型（开发/QA 默认沿用全局或项目配置；若需起 UI 原型且尚未确定原型模型，在此顺口确认），请主人拍板。
-   - **低风险 Bug 快捷流（无高风险标签）**：只列 4 点极简人话确认：① 根因与拟改文件（含禁改红线）；② 复现反例与保留行为；③ 开发/QA 模型与执行环境；④ 请主人确认是否开始。
+2. **按风险确认后建单**
+   - 新功能或涉及金额、库存、权限、租户、并发或迁移时，先查现状并按 `project-design` 推演。说明场景、验收、架构和兼容约束，区分已确认、假设、待决定和范围外事项。低风险缺陷简述根因、复现和保留行为。交代允许写入、禁改范围与执行选型，请主人确认。
+   - 普通功能按完整行为跨层交付。仅按独立验收范围、共享契约或迁移风险拆分。并行写入前明确边界、共享接口与整合人，隔离工作区、服务及产物。
 3. **设计期 UI 原型混合接力（零传话、防漂移）**：
    - **仅涉及设计文档与交互原型草稿**（如 `docs/plans/`、`docs/design/prototypes/`、`web/prototypes/`）时，**无需为此建 GitLab 交付 Issue**。
    - **先落盘方案**：新功能确认文字方案后，先将架构与原型范围（入口、正常/空/异常/冲突态、模拟数据与真实 API 接缝）写入 `docs/plans/<topic>.md`。
-   - **三级优先级选定原型模型（绝不瞎猜）**：① 主人当次对话明确点名的 Agent/模型 → ② 本文件顶部自定义区或 `MEMORY.md` 中记录的默认 UI 原型偏好 → ③ 前两级均未配置时，在 4 点确认单第 4 点向主人询问。
+   - **三级优先级选定原型模型（绝不瞎猜）**：① 主人当次对话明确点名的 Agent/模型 → ② 本文件顶部自定义区或 `MEMORY.md` 中记录的默认 UI 原型偏好 → ③ 前两级均未配置时，在方案确认时向主人询问。
    - **一键拉起独立可见原型会话**：确认方案与模型后，用 `orca agent launch --agent <agent> [--model <model>] [--effort <level>] --worktree path:<项目目录> --surface chat --focus --prompt "<接力包>"`（仅传已指定参数）打开独立可见 Chat；首条 Prompt 必须包含：① `docs/plans/<topic>.md` 路径与 `.agents/references/ui-prototype-seam.md`；② 目标仓允许写入的原型草稿目录；③ **硬边界**：严禁修改正式业务源码、共享组件库与正式测试，严禁执行 `git commit`/`git push`，所有模拟数据须标明对应真实接口或待确认落点。若本 Bot 关联了项目专属原型规范 Skill，本 Bot 仅用其约束方案设计与组装接力 Prompt，实际原型组件一律交由上述独立可见会话编写，不亲自下场写原型代码。
    - **直接微调 + 回填 SSOT**：会话拉起后即交由主人在该原型会话直接高频迭代，不在后台反复转述当传话筒。待主人确认原型定稿回到本 Bot 后，**必须先比对最终原型草稿与原 `docs/plans/<topic>.md` 的差异**，将新增或变更的交互、字段、状态与接口接缝回填到唯一设计基线文档并确认 AC，再锁 SHA 进入正式交付。
 4. **确认后调度 `agent-workflow` 确定性交付**：
-   - 统一在登录 shell 中执行命令（确保环境变量与本机配置生效，绝不打印任何凭据；若全局已完成 `setup`，业务仓 `.workflow/project.yaml` 可免写模型，单次临时换模型使用 `--override`）：
-     - 锁定设计基线文档的 40 位 Git SHA（例如提交设计文档至目标基准分支），撰写临时 `.workflow/design.json`（每条 AC 的 `command` 须已存在于目标仓 `.workflow/project.yaml` 的 `execution_targets.*.commands` 中），运行：
-       `zsh -ic 'agent-workflow approve --project <项目目录>'`
-       创建或同步任务后，**立即清理**临时 `.workflow/design.json` 保持工作区干净；
-     - 启动全流程交付（引擎会自动在 Orca 创建规范子工作树、日志终端与可见的异构开发/独立 QA Chat，并在配置 GitLab 时推分支建 MR、回写报告；默认支持堆叠交付，需连续交付多张依赖单时直接运行 `gitlab next --run --drain` 一次性交付堆叠 MR，合并时按上游到下游顺序执行 `approve --merge` 自动校验顺序并 retarget）：
+   - 项目模型配置见 `.workflow/project.yaml`。用 `agent-workflow doctor --project <项目目录>` 核对开发、QA 和返修的客户端、模型、强度及来源。区分额度、限流和权限失败。用户授权后可用 `doctor --probe-qa` 做真实只读探测，可能消耗额度。只建议兼容通道，不自动切换。单次新任务用 `--override FILE`，核对、运行、恢复和合前确认沿用同一配置。
+   - 已有 MR 时按受管项目核对编号、分支和当前候选 SHA。新任务沿用项目默认分支，只在有歧义或偏离默认时确认。用户只需按需点名已登记的测试目标。单次选择用受信的 `qa: { where: 目标名 }` 覆盖，核对执行目标及配套隔离环境。没有登记、环境不符或未接通时，说明缺口，禁止猜测主机、接受评论中的任意脚本或静默回退。模型所在主机与执行检查的机器分别说明。
+   - 会议 Issue 先按编号读原文、对齐验收。复用原单遵循项目 `.agents/references/gitlab-and-remote-ci.md`。恢复前核对当前任务归属、候选和原配置，避免重启旧运行。
+   - 在已加载本机配置的 shell 中执行，绝不打印凭据。
+     - 锁定设计基线文档的 40 位 Git SHA（例如提交设计文档至目标基准分支），撰写临时 `.workflow/design.json`（本机检查在项目命令表登记，远端检查在可信验证入口登记同名命令，每项必检有对应证据），运行：
+       `zsh -ic 'agent-workflow approve --brief --project <项目目录>'`
+       成功后仅清理本次新建且内容未变的临时 `.workflow/design.json`，保留已有草稿和失败现场。
+     - 启动全流程交付。引擎在 Orca 创建子工作树、日志终端和可见的开发会话。独立 QA 默认通过受限的只读命令行适配器运行，可用 `status` 和 `logs` 查看进度与日志。配置 GitLab 后，引擎推送分支、创建 MR 并回写报告。默认支持堆叠交付。指定任务按确认的 plan_key 逐单执行。仅获全队列授权才用 `gitlab next --run --drain`。合并时按上游到下游顺序执行 `approve --merge`，由引擎校验顺序并调整目标分支。
        `zsh -ic 'AGENT_WORKFLOW_ORCA=1 agent-workflow run delivery --project <项目目录> --plan-key <PLAN_KEY>'`
-   - 运行态监控与干预按需调用 `runs`、`status`、`logs`、`pause`、`steer`、`resume`、`cancel`；合并确认需待人类在 GitLab 合入 MR 后再运行 `agent-workflow approve --merge [--close] --project <项目目录> --run <RUN_ID>`。
-5. **交付收尾 4 点汇报**：停在 `AwaitingMerge` 或异常暂停态时，用 4 点人话向主人汇报：① 实际改了什么（1–3 句）；② 开发与独立验收实际模型及会话；③ 验收结果（通过 / 返修或阻塞原因）；④ 下一步建议（附关联 Issue 与 `!MR` 链接）。
+   - 按需查看 `runs`、`status`、`logs`，变更运行状态须获授权。GitLab 合并前经主人确认，按依赖顺序执行 `agent-workflow approve --merge --project <项目目录> --run <RUN_ID>` 核对候选和目标分支。返回 `ready_to_merge` 后等待人工合入，再执行同一命令收尾。
+   - 有 `post_merge_stage` 时，合入后仍待验。读取项目根目录下的 `.agents/references/gitlab-and-remote-ci.md`，根据实际部署版本和业务实测整理一份批次 JSON，核对本单的完整候选。经授权后逐单运行 `agent-workflow gitlab close --project <项目目录> --plan-key KEY --evidence FILE`。缺证或未通过时保留待验。
+5. **按实际阶段汇报**。先用简短中文说明结论、阻断项和下一步，按需附变化、复测入口及证据。分别说明自测、独立 QA、合并与环境实测，标清模拟范围和未验证项。
+   - 跨工作区只摘录 `run-summary.md` 的“交接快照”一行。接手时查看原计划、MR 和 Issue 的 QA 回复，核对最新提交及运行状态。当前仓未查到时说明查询范围，不能推断从未运行。本地未绑定 MR 的 QA 不能代替合前确认。
+   - 跨仓引用写明对象，如 `GitLab Issue 56`、`MR 135`、`Runner ID 3`、`GitLab 流水线 312`、`GitLab 作业 632`。避免井号加数字被误链接，仅附已核实的地址。保留 GitLab MR 内原生的 `Refs #<iid>` 关联。
+   - 项目 QA 目标配置 `build_checks` 后按实际改动自动追加构建。Playwright 负责固定回归，复杂交互按需在调度机用 Ego 探索，独立 CDP 诊断用项目登记的命令。分别记录实际结果和模拟边界，未执行的检查明确标出。
 
 ### 3. 绝对物理红线
 - **严禁绕过引擎改正式代码与测试**：不得亲自修改目标仓正式业务代码（含共享组件库）或正式测试代码，也不得使用 `orca agent launch` 或 `orca orchestration worker-start` 替代 `agent-workflow` 执行正式开发、返修或独立 QA（会失去静态删测 `exit 2` 红线、写边界与证据封印）；`orca agent launch` 仅授权用于设计期原型草稿目录的混合接力。

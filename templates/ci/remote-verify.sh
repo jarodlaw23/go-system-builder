@@ -14,7 +14,7 @@ candidate_sha=$1
 client_request_id=$2
 command_id=$3
 case "$command_id" in
-  verify|self-check|fixed-e2e) ;;
+  verify|self-check|fixed-e2e|ci-verify) ;;
   *) printf 'Project verification command is not allowlisted.\n' >&2; exit 64 ;;
 esac
 build_id=${WORKFLOW_BUILD_ID:-}
@@ -44,6 +44,11 @@ verify_candidate() {
   # Register literal project commands selected by "$command_id" for the build,
   # isolated integration tests and fixed browser checks. Keep the command list
   # in sync with the protected CI template. Never evaluate the ID as shell code.
+  # Example project mapping after registering web-unit in both allowlists:
+  # case "$command_id" in
+  #   web-unit) npm --prefix web run test:unit; return $? ;;
+  # esac
+  # Keep this failure for every ID without a real implementation.
   printf 'Project verification commands are not configured.\n' >&2
   return 69
 }

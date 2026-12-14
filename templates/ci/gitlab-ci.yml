@@ -1,4 +1,6 @@
-# Copy into the protected ref of an isolated GitLab project.
+# Install on a protected ref with an isolated runner. The checkout below can
+# fetch only objects already present in this project's repository. For a separate
+# verification project, first mirror approved candidates from its fixed source.
 # Register the same scripts/ci/remote-verify.sh used by SSH.
 workflow:
   rules:
@@ -12,10 +14,10 @@ workflow-verify:
   script:
     - |
       set -eu
-      # Match the project allowlist in the protected shared script.
+      # Register each project's check IDs here AND in the protected shared script.
       case "${VERIFY_COMMAND_ID:-}" in
-        verify|self-check|fixed-e2e) ;;
-        *) exit 64 ;;
+        verify|self-check|fixed-e2e|ci-verify) ;;
+        *) printf 'Project verification command is not allowlisted.\n' >&2; exit 64 ;;
       esac
       test "${#CANDIDATE_SHA}" -eq 40
       case "$CANDIDATE_SHA" in
@@ -40,6 +42,7 @@ workflow-verify:
           git -C "$isolated/checkout" "$@"
       }
       isolated_git init --quiet
+      # Never take a source URL, branch, script or command line from the request.
       isolated_git fetch --quiet --no-tags -- "$PWD" "$CANDIDATE_SHA"
       isolated_git checkout --quiet --detach "$CANDIDATE_SHA"
       status=0
@@ -49,6 +52,9 @@ workflow-verify:
           VERIFY_ARTIFACT_DIR="$isolated/reports" WORKFLOW_BUILD_ID="$build_id" \
           bash "$isolated/remote-verify.sh" "$CANDIDATE_SHA" "$CLIENT_REQUEST_ID" "$VERIFY_COMMAND_ID"
       ) > /dev/null 2>&1 || status=$?
+      case "$status" in
+        64|69) printf 'Check the command registration in the protected verification script.\n' >&2 ;;
+      esac
 
       mkdir -m 700 workflow
       escaped_build_id=$(printf '%s' "$build_id" | sed 's/[\\"]/\\&/g')

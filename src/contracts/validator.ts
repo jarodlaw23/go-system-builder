@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { Ajv, type AnySchema, type ValidateFunction } from 'ajv';
 import type { GitLabConfig } from '../integrations/gitlab.js';
+import type { ExecutionTarget } from '../executors/interface.js';
 
 const addFormats: typeof import('ajv-formats').default = createRequire(import.meta.url)('ajv-formats');
 const names = ['task', 'agent-config', 'workflow', 'handoff', 'environment', 'result'] as const;
@@ -37,20 +38,40 @@ const profileMaps = { runtime: 'runtimes', agent_host: 'agent_hosts', tool_profi
   execution_target: 'execution_targets', environment_target: 'environment_targets' } as const;
 type AgentConfigReferences = Record<typeof profileMaps[keyof typeof profileMaps], Record<string, unknown>> & {
   default_profile: string; profiles: Record<string, Record<keyof typeof profileMaps, string>>;
+  execution_targets: Record<string, ExecutionTarget>;
+  environment_targets: Record<string, { kind: string }>;
 };
 
 function validateProfileReferences(config: AgentConfigReferences): void {
   if (!Object.hasOwn(config.profiles, config.default_profile)) throw new Error('Invalid agent-config: default_profile must name a configured profile');
+  for (const [name, target] of Object.entries(config.execution_targets)) {
+    if (target.kind === 'local') {
+      for (const command of Object.keys(target.build_checks ?? {})) {
+        if (!Object.hasOwn(target.commands, command)) {
+          throw new Error('Invalid agent-config: unknown build_checks command ' + command + ' for ' + name);
+        }
+      }
+    }
+    const env = target.environment_target;
+    if (env !== undefined && (!Object.hasOwn(config.environment_targets, env) || config.environment_targets[env]?.kind !== 'isolated_test')) {
+      throw new Error(`Invalid agent-config: execution target "${name}" requires a registered isolated_test environment_target`);
+    }
+  }
   const dimensions = Object.keys(profileMaps) as (keyof typeof profileMaps)[];
   for (const [id, profile] of Object.entries(config.profiles)) {
     for (const dim of dimensions) {
       if (!Object.hasOwn(config[profileMaps[dim]], profile[dim])) throw new Error(`Invalid agent-config: profile "${id}" has an unknown ${dim}`);
     }
+    const env = config.execution_targets[profile.execution_target]?.environment_target;
+    if (env !== undefined && profile.environment_target !== env) throw new Error(`Invalid agent-config: profile "${id}" conflicts with target environment_target`);
   }
 }
 
 export function validateGitLabTarget(value: unknown): void {
   if (!ajv.getSchema(contractId('agent-config') + '#/definitions/gitlabCiTarget')?.(value)) throw new Error('Invalid GitLab CI target configuration');
+}
+export function validateBuildChecks(value: unknown): void {
+  if (!ajv.getSchema(contractId('agent-config') + '#/definitions/buildChecks')?.(value)) throw new Error('Invalid build_checks');
 }
 export function validateGitLabConfig(value: unknown): asserts value is GitLabConfig {
   if (!ajv.getSchema(contractId('agent-config') + '#/definitions/gitlab')?.(value)) throw new Error('Invalid GitLab task backend configuration');

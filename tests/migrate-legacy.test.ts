@@ -282,7 +282,7 @@ test('AC-4: --apply cleans legacy remnants, updates package.json & README, prese
     '.claude/workgroups/w.json': '{}\n',
     '.claude/review/r.json': '{}\n',
     'package.json': JSON.stringify({
-      name: 'hkbcs-test',
+      name: 'sample-test',
       scripts: {
         dev: 'node scripts/loop-env.mjs dev',
         'env:doctor': 'node scripts/loop-env.mjs doctor',

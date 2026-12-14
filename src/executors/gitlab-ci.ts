@@ -4,14 +4,14 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { validateGitLabTarget } from '../contracts/validator.js';
 import { GitLabClient, GitLabHttpError, gitlabId } from '../integrations/gitlab.js';
-import { executionIdentity, remoteBuildId, safeExecutionId, type ExecutionAdapter, type ExecutionRequest, type ExecutionResult, type GitLabCiTarget, type RemoteStatus } from './interface.js';
+import { executionIdentity, remoteBuildId, safeExecutionId, type ExecutionAdapter, type ExecutionRequest, type ExecutionResult, type ExecutionTarget, type GitLabCiTarget, type RemoteStatus } from './interface.js';
 
 const receiptPath = 'workflow/receipt.json';
 const active = new Set(['created', 'waiting_for_resource', 'preparing', 'pending', 'running', 'scheduled']);
 const final = new Set(['success', 'failed']);
 const device = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
-type Pipeline = { id: number; ref: string; status: string };
-type Job = { id: number; name: string; status: string; pipeline?: { id: number } };
+type Pipeline = { id: number; ref: string; sha?: string; status: string };
+type Job = { id: number; name: string; status: string; pipeline?: { id: number; sha?: string }; commit?: { id: string } };
 type Variable = { key: string; value: string };
 type Artifact = GitLabCiTarget['artifact_paths'][number];
 
@@ -25,6 +25,28 @@ function requireArtifactPath(path: string) {
 function requestSignal(request: ExecutionRequest): AbortSignal {
   const timeout = AbortSignal.timeout(request.timeoutMs);
   return request.signal ? AbortSignal.any([timeout, request.signal]) : timeout;
+}
+
+// The caller supplies a command and job from the same sealed receipt. Never read image data or remote URLs.
+export async function screenshotLink(target: ExecutionTarget, commandId: string, jobId: string): Promise<string | undefined> {
+  if (target.kind !== 'gitlab-ci' || !target.screenshot_checks?.includes(commandId)) return;
+  try {
+    validateGitLabTarget(target);
+    const client = new GitLabClient(target);
+    const id = gitlabId(jobId);
+    const marker = await client.text(`jobs/${id}/artifacts/workflow/screenshots.txt`, { maxBytes: 128 });
+    if (!/^SCREENSHOTS_EXPORTED=1(?:\r?\n)?$/.test(marker)) return;
+    let project = decodeURIComponent(String(target.project_id));
+    if (/^\d+$/.test(project)) {
+      const info = await client.request<{ id: number; path_with_namespace: string }>('');
+      if (gitlabId(info.id) !== project || typeof info.path_with_namespace !== 'string' || !info.path_with_namespace.includes('/')) return;
+      project = info.path_with_namespace;
+      validateGitLabTarget({ ...target, project_id: project });
+    }
+    const base = target.api_base_url.replace(/(?:\/api\/v4)?\/?$/, '');
+    const link = `${base}/${project}/-/jobs/${id}/artifacts/browse/workflow/screenshots/`;
+    if (client.redact(link) === link) return link;
+  } catch { /* Optional evidence may have expired or be inaccessible. */ }
 }
 
 export class GitLabCIExecutor implements ExecutionAdapter {
@@ -41,6 +63,14 @@ export class GitLabCIExecutor implements ExecutionAdapter {
     this.client = new GitLabClient(this.target);
   }
 
+  get expectedRefSha() { return this.target.expected_ref_sha; }
+
+  private checkPipeline(pipeline: Pipeline) {
+    if (pipeline.ref !== this.target.ref || (this.expectedRefSha && pipeline.sha !== this.expectedRefSha)) {
+      throw new Error('Unexpected GitLab verification ref or SHA');
+    }
+  }
+
   private variables(request: ExecutionRequest): Variable[] {
     const { candidateSha, clientRequestId } = executionIdentity(request);
     const command = request.commandId;
@@ -52,18 +82,35 @@ export class GitLabCIExecutor implements ExecutionAdapter {
     ];
   }
 
-  async start(request: ExecutionRequest): Promise<RemoteStatus> {
+  async prepareStart(request: ExecutionRequest): Promise<() => Promise<RemoteStatus>> {
     const identity = executionIdentity(request);
     const variables = this.variables(request);
-    try {
-      const pipeline = await this.client.request<Pipeline>('pipeline', {
-        method: 'POST', body: { ref: this.target.ref, variables }, signal: requestSignal(request),
-      });
-      if (pipeline.ref !== this.target.ref) throw new Error('Unexpected pipeline ref');
-      return { ...identity, state: 'running', pipelineId: gitlabId(pipeline.id) };
-    } catch {
-      return { ...identity, state: 'unknown', reason: 'GitLab pipeline creation could not be confirmed' };
+    const signal = requestSignal(request);
+    const ref = this.target.ref;
+    if (this.expectedRefSha) {
+      if (!remoteBuildId(request.expectedBuildId).buildId) throw new Error('Missing expected Build ID');
+      const branch = await this.client.request<{ name: string; commit: { id: string } }>(
+        'repository/branches/' + encodeURIComponent(ref), { signal });
+      if (branch.name !== ref || branch.commit?.id !== this.expectedRefSha) throw new Error('Unexpected GitLab branch SHA');
     }
+    return async () => {
+      try {
+        const pipeline = await this.client.request<Pipeline>('pipeline', {
+          method: 'POST', body: { ref, variables }, signal,
+        });
+        this.checkPipeline(pipeline);
+        return { ...identity, state: 'running', pipelineId: gitlabId(pipeline.id) };
+      } catch {
+        return { ...identity, state: 'unknown', reason: 'GitLab pipeline creation could not be confirmed' };
+      }
+    };
+  }
+
+  async start(request: ExecutionRequest): Promise<RemoteStatus> {
+    const send = await this.prepareStart(request).catch(error => {
+      if (!this.expectedRefSha) throw error;
+    });
+    return send ? send() : { ...executionIdentity(request), state: 'unknown', reason: 'GitLab verification preflight failed' };
   }
 
   private async findPipeline(expected: Variable[], signal: AbortSignal, known?: string): Promise<Pipeline | undefined> {
@@ -81,13 +128,15 @@ export class GitLabCIExecutor implements ExecutionAdapter {
         const found = variables.filter(variable => variable.key === item.key);
         return found.length !== 1 || found[0]!.value !== item.value;
       })) throw new Error('Ambiguous GitLab pipeline identity');
+      this.checkPipeline(pipeline);
       match = pipeline;
     }
     if (known && !match) throw new Error('Pipeline does not match the request');
     if (!known && match) {
       const id = gitlabId(match.id);
       const exact = await this.client.request<Pipeline>('pipelines/' + id, { signal });
-      if (gitlabId(exact.id) !== id || exact.ref !== this.target.ref) throw new Error('Unexpected pipeline details');
+      if (gitlabId(exact.id) !== id) throw new Error('Unexpected pipeline details');
+      this.checkPipeline(exact);
       return exact;
     }
     return match;
@@ -99,7 +148,11 @@ export class GitLabCIExecutor implements ExecutionAdapter {
     if (matches.length > 1 || (matches[0]?.pipeline && gitlabId(matches[0].pipeline.id) !== pipelineId)) {
       throw new Error('Ambiguous GitLab verification job');
     }
-    return matches[0];
+    const job = matches[0];
+    if (job && this.expectedRefSha && (!job.pipeline ||
+        (job.pipeline.sha !== undefined && job.pipeline.sha !== this.expectedRefSha) ||
+        (job.commit !== undefined && job.commit.id !== this.expectedRefSha))) throw new Error('Unexpected GitLab job commit');
+    return job;
   }
 
   async query(request: ExecutionRequest, pipelineId?: string): Promise<RemoteStatus> {
@@ -114,13 +167,17 @@ export class GitLabCIExecutor implements ExecutionAdapter {
       const jobId = job && gitlabId(job.id);
       if (active.has(pipeline.status)) return { ...identity, state: 'running', pipelineId: id, jobId };
       if (!jobId || !final.has(pipeline.status) || !final.has(job!.status)) throw new Error('No completed verification job');
+      if (this.expectedRefSha && job!.status !== pipeline.status) throw new Error('Unexpected GitLab verification status');
       const raw = await this.client.text('jobs/' + jobId + '/artifacts/' + receiptPath, { signal, maxBytes: 4096 });
       const receipt = JSON.parse(raw);
       const exitCode = receipt.exit_code;
       if (receipt.candidate_sha !== identity.candidateSha || receipt.client_request_id !== identity.clientRequestId ||
           receipt.verify_command_id !== request.commandId || !Number.isInteger(exitCode) || exitCode < 0 || exitCode > 255 ||
           (job!.status === 'success') !== (exitCode === 0)) throw new Error('Invalid verification receipt');
-      return { ...identity, state: 'completed', pipelineId: id, jobId, exitCode, ...remoteBuildId(receipt.build_id) };
+      const build = remoteBuildId(receipt.build_id);
+      if (this.expectedRefSha && (!build.buildId || build.buildId !== request.expectedBuildId)) throw new Error('Unexpected Build ID');
+      return { ...identity, state: 'completed', pipelineId: id, jobId, exitCode, ...build,
+        ...(this.expectedRefSha && { refSha: pipeline.sha }) };
     } catch {
       return { ...identity, state: 'unknown', reason: 'GitLab pipeline, job or candidate receipt could not be verified' };
     }
@@ -147,6 +204,7 @@ export class GitLabCIExecutor implements ExecutionAdapter {
       stdout: completed ? JSON.stringify(status) : '', stderr: completed ? '' : 'GitLab execution requires reconciliation',
       truncated: false, stdoutTruncated: false, ...(!completed && { transportUncertain: true }),
       ...(status.state === 'completed' && status.buildId !== undefined && { buildId: status.buildId }),
+      ...(status.state === 'completed' && status.refSha && { refSha: status.refSha }),
       ...('pipelineId' in status && { pipelineId: status.pipelineId, jobId: status.jobId }),
     };
   }

@@ -70,6 +70,10 @@ if (args[0] === 'agent' && args[1] === 'list') {
   process.exit(0);
 }
 if (args[0] === 'agent' && args[1] === 'launch') {
+  if (process.env.MOCK_REJECT_EFFORT && opt('--effort') === process.env.MOCK_REJECT_EFFORT) {
+    console.log(JSON.stringify({ ok: false, error: 'unsupported model_reasoning_effort opaque-data' }));
+    process.exit(1);
+  }
   const id = 'chat-sess-' + (s.agents.length + 1);
   s.agents.push({ orcaSessionId: id, kind: 'chat', agent: opt('--agent') });
   save();
@@ -182,17 +186,50 @@ if (prompt.stage === 'develop') {
     cwd: root,
     env: {
       ...process.env, HOME: root, USERPROFILE: root, AGENT_WORKFLOW_ORCA: '1', AGENT_WORKFLOW_ORCA_BIN: mockOrca,
-      ...(options.chatMode ? { AGENT_WORKFLOW_ORCA_CHAT_TEST: '1' } : {}),
+      ...(options.chatMode ? { AGENT_WORKFLOW_ORCA_CHAT_TEST: '1', AGENT_WORKFLOW_ORCA_QA_STRICT: '0' } : {}),
       ...(options.failFirstQaChat ? { MOCK_HEADLESS_QA_FAIL: '1' } : {}),
     },
   });
   const runCliEnv = (extraEnv: Record<string, string>, ...args: string[]) =>
     exec(process.execPath, [cli, ...args, '--project', repo, '--global', configPath], {
       cwd: root,
-      env: { ...process.env, HOME: root, USERPROFILE: root, AGENT_WORKFLOW_ORCA: '1', AGENT_WORKFLOW_ORCA_BIN: mockOrca, ...extraEnv },
+      env: { ...process.env, HOME: root, USERPROFILE: root, AGENT_WORKFLOW_ORCA: '1', AGENT_WORKFLOW_ORCA_BIN: mockOrca,
+        ...(options.chatMode ? { AGENT_WORKFLOW_ORCA_QA_STRICT: '0' } : {}), ...extraEnv },
     });
   return { root, repo, taskWt, logPath, runCli, runCliEnv };
 }
+
+test('Orca comments label GitLab references independently of structured links', async t => {
+  const { root, repo, logPath } = await orcaFixture(t, { registered: true });
+  for (const key of ['AGENT_WORKFLOW_ORCA', 'AGENT_WORKFLOW_ORCA_BIN', 'AGENT_WORKFLOW_ORCA_GITLAB_LINKS']) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  process.env.AGENT_WORKFLOW_ORCA = '1';
+  process.env.AGENT_WORKFLOW_ORCA_BIN = join(root, 'mock-orca.mjs');
+  const bridge = new OrcaBridge({ repo, runId: 'run-links', planKey: 'ORCA-01', store: new FileStateStore(repo) });
+  delete process.env.AGENT_WORKFLOW_ORCA_GITLAB_LINKS;
+  await bridge.onWorktreeActive(repo, 'dev', 'model', '54', '133');
+  process.env.AGENT_WORKFLOW_ORCA_GITLAB_LINKS = '1';
+  await bridge.onWorktreeActive(repo, 'dev', 'model', '54', '133');
+  await bridge.onWorktreeActive(repo, 'dev', 'model', '54');
+  await bridge.onWorktreeActive(repo, 'dev', 'model', undefined, '133');
+  await bridge.onWorktreeActive(repo, 'dev', 'model');
+
+  const calls = (await readFile(logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string[]);
+  const comments = calls.filter(a => a[0] === 'worktree' && a[1] === 'set')
+    .map(a => a.slice(a.indexOf('--comment') + 1, a.indexOf('--json')));
+  assert.deepEqual(comments, [
+    ['[GitLab Issue 54 · MR 133 · ORCA-01] 隔离开发 (model)'],
+    ['[GitLab Issue 54 · MR 133 · ORCA-01] 隔离开发 (model)', '--gitlab-issue', '54', '--gitlab-mr', '133'],
+    ['[GitLab Issue 54 · ORCA-01] 隔离开发 (model)', '--gitlab-issue', '54'],
+    ['[GitLab MR 133 · ORCA-01] 隔离开发 (model)', '--gitlab-mr', '133'],
+    ['[ORCA-01] 隔离开发 (model)'],
+  ]);
+});
 
 test('Orca bridge creates canonical task child worktree at run start, clears MR spinner, puts terminal in child worktree, and cleans up on merge', async t => {
   const f = await orcaFixture(t, { registered: true });
@@ -217,6 +254,7 @@ test('Orca bridge creates canonical task child worktree at run start, clears MR 
 
 test('Orca native chat mode runs visible codex & claude sessions inside canonical child worktree with deterministic tree sync', async t => {
   const f = await orcaFixture(t, { registered: true, chatMode: true });
+  await writeFile(join(f.repo, '.workflow/project.yaml'), 'dev: { effort: high }\nqa: { effort: low }');
   await f.runCli('approve');
   const delivery = await f.runCli('run', 'delivery');
   const state = JSON.parse(delivery.stdout) as DeliveryState;
@@ -226,10 +264,30 @@ test('Orca native chat mode runs visible codex & claude sessions inside canonica
   const calls = (await readFile(f.logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string[]);
   assert.ok(calls.some(a => a[0] === 'agent' && a[1] === 'launch' && a.includes('codex') && a.includes('--surface') && a.includes('chat')));
   assert.ok(calls.some(a => a[0] === 'agent' && a[1] === 'launch' && a.includes('claude') && a.includes('--surface') && a.includes('chat')));
+  const launches = calls.filter(a => a[0] === 'agent' && a[1] === 'launch');
+  const prompts = calls.filter(a => a[0] === 'agent' && a[1] === 'send').map(a => a[a.indexOf('--text') + 1]!);
+  assert.equal(prompts.length, 2);
+  for (const prompt of prompts) {
+    assert.equal(prompt.split('Updated').length - 1, 1);
+    assert.match(prompt, /"description":"Updated"/);
+    assert.match(prompt, /允许写入/);
+  }
+  assert.deepEqual(launches.map(a => a[a.indexOf('--effort') + 1]), ['high', 'low']);
+  assert.equal(launches[1]![launches[1]!.indexOf('--tools') + 1], 'Read,Glob,Grep');
   const diff = execFileSync('git', ['show', '--format=', state.candidateSha], { cwd: f.repo, encoding: 'utf8' });
   assert.match(diff, /updated-via-orca-chat/);
 
   await f.runCli('approve', '--merge', '--run', state.runId);
+});
+
+test('Orca routes QA to the restricted headless adapter by default even when chat is available', async t => {
+  const f = await orcaFixture(t, { registered: true });
+  await f.runCli('approve');
+  const { stdout } = await f.runCliEnv({ AGENT_WORKFLOW_ORCA_CHAT_TEST: '1' }, 'run', 'delivery');
+  assert.equal(JSON.parse(stdout).qa, 'passed');
+  const calls = (await readFile(f.logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string[]);
+  const launches = calls.filter(a => a[0] === 'agent' && a[1] === 'launch');
+  assert.deepEqual(launches.map(a => a[a.indexOf('--agent') + 1]), ['codex']);
 });
 
 test('Orca bridge stays silently inactive when repo is not registered in Orca', async t => {
@@ -481,4 +539,21 @@ test('Orca chat reports timedOut after exhausting total timeout budget without h
   assert.equal(await readFile(join(f.taskWt, 'src', 'app.txt'), 'utf8'), 'v1\n');
   assert.ok(f.transcripts.some(text => text.includes('pausing without headless fallback')));
   assert.ok(!f.transcripts.some(text => text.includes('fallback to headless sandbox')));
+});
+
+test('Orca receives the requested Codex effort and stops on an explicit model rejection', async t => {
+  const f = await orcaFixture(t, { registered: true, chatMode: true });
+  await writeFile(join(f.repo, '.workflow/project.yaml'), 'dev: { model: gpt-6.2-sol, effort: ultra }');
+  await f.runCli('approve');
+  const delivery = await f.runCliEnv({ AGENT_WORKFLOW_ORCA_CHAT_TEST: '1', MOCK_REJECT_EFFORT: 'ultra' },
+    'run', 'delivery').catch(error => error as { stdout: string });
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'Paused');
+  assert.match(state.reason!, /effort/);
+  assert.doesNotMatch(state.reason!, /opaque-data/);
+  const calls = (await readFile(f.logPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string[]);
+  const launch = calls.find(a => a[0] === 'agent' && a[1] === 'launch')!;
+  assert.equal(launch[launch.indexOf('--model') + 1], 'gpt-6.2-sol');
+  assert.equal(launch[launch.indexOf('--effort') + 1], 'ultra');
+  assert.equal(calls.filter(a => a[0] === 'agent' && a[1] === 'send').length, 0);
 });

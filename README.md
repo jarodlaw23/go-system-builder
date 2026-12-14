@@ -1,11 +1,13 @@
 # 通用多 Agent 自动化开发框架（`agent-workflow`）
 
-把 **T3 Code / Orca / Codex / Claude Code** 接进同一条确定性研发流水线：平时你只跟总控（`Orchestrator`）用自然语言对话，框架在背后自动拉起隔离工作区、调度不同模型分别开发与独立验收、拦截删测越界，最后把验收证据汇总给你拍板合并。
+[版本、架构与每轮变更记录](docs/README.md) · [角色模型与项目配置](#role-models)
+
+把 **T3 Code / Orca / Codex / Claude Code** 接进同一条确定性研发流水线：平时你只跟总控（`Orchestrator`）用自然语言对话，框架在背后自动拉起隔离工作区、按角色配置调度开发与独立只读验收、拦截删测越界，最后把验收证据汇总给你拍板合并。
 
 ```text
 你（在 T3 Code / Orca 中只和总控对话）
   └─▶ Orchestrator 总控（AGENTS.md 自动识别需求 / Bug，全程人话汇报）
-        └─▶ agent-workflow 确定性引擎（隔离 Worktree · 静态删测红线 · 开发→独立异构 QA→按需返修→合并前核对）
+        └─▶ agent-workflow 确定性引擎（隔离 Worktree · 静态删测红线 · 开发→独立只读 QA→按需返修→合并前核对）
 ```
 
 ---
@@ -29,11 +31,12 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-装好后跑两条命令确认可执行文件与本机 CLI 就绪：
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本轮候选为 `fw-v0.4.12-rc.1`，尚未对外发布。
 
 ```bash
 which agent-workflow
-agent-workflow doctor
+agent-workflow --version
+agent-workflow doctor --project .
 ```
 
 ---
@@ -72,20 +75,28 @@ agent-workflow doctor --project /path/to/your-project
 
 ---
 
-## 3. 项目配置（0～10 行简写模板，免重复写模型）
+<a id="role-models"></a>
 
-如果全局已跑过 `agent-workflow setup --dev ... --qa ... --auto-fix`，新 Go / Node 项目在 `init --minimal` 后 **可以 0 编辑直接运行**。
+## 3. 项目配置与角色模型
 
-需要自定义本项目专属测试命令、切换本地/远程测试或接入内网 GitLab 时，`.workflow/project.yaml` **无需重复写开发/QA 模型**（自动继承全局 `runtime` 与 `model`；单次临时换模型用 `--override` 覆盖即可）：
+已用 `setup --dev … --qa …` 配好角色时，`init --minimal` 根据项目根目录的 `go.mod` 或 `package.json` 生成本地测试入口。Node 示例仅需两行。
 
 ```yaml
-# 已配全局 setup 时，可省略 runtime/model，仅按需覆盖执行位置 where（local / ssh / gitlab-ci）
+checks:
+  test: [npm, test]
+```
+
+Go 对应 `test: [go, test, ./...]`。先确认命令在本项目可用。其他技术栈请替换占位命令。本地默认校验 Git 候选，临时库和服务由项目自己隔离。
+
+需要区分自测和独立回归时，可把上面的 `checks` 换成下例。这里假设已有 `test:e2e` 脚本，接入看板时选填下面的 GitLab 配置。
+
+```yaml
 dev: { where: local }
-qa:  { where: local }   # 切远程算力机时改为 where: ssh 或 gitlab-ci
+qa:  { where: local }
 
 checks:
-  self-check: ["npm", "test"]
-  fixed-e2e: ["npm", "run", "test:e2e"]
+  self-check: [npm, test]
+  fixed-e2e: [npm, run, "test:e2e"]
 
 # 可选：需要对接公司 GitLab Issue / MR 看板时再取消下面注释（纯本地开发可完全不写）
 # gitlab:
@@ -95,11 +106,69 @@ checks:
 #   allow_insecure_http: true   # 仅允许内网 RFC1918 私网 HTTP，禁止公网明文 HTTP
 #   base_branch: main           # 可选：功能短分支基线与目标分支（如 feature/test6）
 #   target_branch: main         # 可选：MR 目标分支；未写 mrIid 时自动推分支并建 MR
-#   post_merge_stage: stage:verify-105  # 可选：MR 合入后先停在部署验证列，验收后 gitlab close
+#   post_merge_stage: stage:verify-staging  # 可选：MR 合入后停在待验列，实测后凭批次记录关单
 #   stack_on_ready_merge: false         # 可选：默认开启堆叠 MR（上游 ready-merge 自动叠单并防越序）；设为 false 可强制合并关单后才解锁下游
 ```
 
-> 也可以在项目里显式写 `dev: { runtime: codex, model: gpt-6.2-sol, where: local }`、`fix: { ... }`（不写则继承 `dev`）或 `qa: { runtime: claude, model: sonnet, where: ssh }` 按项目独立覆写。
+### 团队如何选测试位置
+
+先在业务仓执行 `agent-workflow doctor --project .`，查看项目、角色、执行目标和环境。新项目先用本机。已有 MR 时，直接告诉项目 Bot “复测 MR 135 的最新候选，用已登记的 team-qa-ci，开发和返修不变”。核对项目与候选提交后再执行。缺少目标时请维护人按[远程接入说明](docs/advanced-reference.md#team-qa)登记，勿让模型自行猜测主机。
+
+项目已登记 `team-qa-ci` 和配套环境时，**新任务**只需在独立文件 `once.yaml` 里写一行，保留项目默认。不要把同名的 `qa` 键重复粘进原文件。
+
+```yaml
+qa: { where: team-qa-ci }
+```
+
+```sh
+agent-workflow doctor --project . --override once.yaml
+```
+
+核对后在正常交付命令中使用同一个 `--override once.yaml`。保留该文件供原任务恢复和合前确认。下次新任务省略覆盖即可恢复项目默认。集中 CI 的使用者只选项目目标，无须登录测试机。
+
+维护人可在 QA 目标下配置 [`build_checks`](docs/advanced-reference.md#build-checks)，按实际改动先构建再跑原有必检，并根据[要验证的业务行为](docs/advanced-reference.md#integration-checks)选择数据库、浏览器或部署验证。
+
+默认逐项检查。如需并行执行已隔离的 GitLab CI 固定检查，在该目标下配置 [`parallel_checks`](docs/advanced-reference.md#parallel-checks)，最多两路。用 `agent-workflow doctor --project .` 查看当前配置。`agent-workflow gitlab next --run --drain --max-tasks 2` 会按看板优先级顺序处理最多两张任务。只批准指定需求时，逐项执行 `agent-workflow run delivery --plan-key KEY`。数量上限不能限定具体任务。
+
+### 从会议需求进入交付
+
+在项目的 GitLab 创建普通 Issue，写清需求，标为 `stage:backlog`。让 Bot 按指定编号读取原文，核对影响和验收，先确认再启动。单一任务可以[复用原单](docs/advanced-reference.md#issue-intake)，多个独立任务保留父需求并分别关联。普通评论和标签不会代替设计审批。
+
+### 交接与环境验收
+
+换工作区时，请 Bot 按原计划或 MR 的[交接快照](docs/advanced-reference.md#handoff-snapshot)核对当前提交和独立 QA。启用 `post_merge_stage` 后，即使本地运行已结束，GitLab 任务仍待环境验收。可直接说“按这次部署的实际版本和实测结果整理一份批次记录，列出能关单的任务，等我确认”。见[批次示例与可选的部署作业核对](docs/advanced-reference.md#deployment-evidence)。
+
+### 分别指定开发、验收和返修
+
+在 `.workflow/project.yaml` 中按需替换上面的角色行，保留项目的 `checks`。以下模型名仅作示例，按本机客户端和账户可用范围填写。
+
+```yaml
+dev: { runtime: codex,  model: gpt-6.2-sol, effort: high }
+qa:  { runtime: claude, model: sonnet,      effort: medium }
+fix: { runtime: codex,  model: gpt-6.2-sol, effort: low }
+```
+
+- 全局配置、`.workflow/agents.yaml`、`.workflow/project.yaml` 和 `--override FILE` 逐层按字段覆盖。同一文件内简写优先于同名 `profiles`。单改模型保留工具限制、主机和测试目标。没有配置 `fix` 时沿用 `dev`，`setup --dev` 已写入独立 `fix`。设置 `auto_fix: false` 可关闭自动返修。
+- `agent-workflow doctor --project .` 显示各角色的请求值和来源。覆盖文件中省略 `effort` 会继承原值。要清除继承并交给客户端决定，写 `qa: { effort: null }`。明确指定时 Codex 使用 `model_reasoning_effort`，Claude、agy 和 Orca Chat 使用 `--effort`。
+- Codex 的 `gpt-6.2-sol` 可指定 `low / medium / high / xhigh / max / ultra`。本次验证的客户端将 `max` 标为最高推理深度，`ultra` 还允许自动委派。使用前核对当前客户端的 [model/list](https://developers.openai.com/codex/app-server/) 或 Orca 的 `agent models --agent codex --json`。项目默认值不会被升级改写。
+- 新 QA 通道可按需运行 `agent-workflow doctor --project . --override once.yaml --probe-qa`。仅支持固定参数的 Codex、Claude 和 agy。这会发起真实的只读模型调用，可能消耗额度。有 Read 权限时读取临时合成文件，否则只验证内联合成内容的 JSON 回复。普通 doctor 不做这次推理。探测通过仅说明该样本可用，别名背后的实际模型、强度和可用额度仍取决于客户端及服务。
+- 只对一次新交付换模型，可将 `qa: { model: sonnet, effort: low }` 保存为 `once.yaml`，用 `agent-workflow doctor --project . --override once.yaml` 核对后，再执行 `agent-workflow run delivery --project . --plan-key YOUR_KEY --override once.yaml`。恢复在途任务须沿用原配置和覆盖文件。额度用尽时等待恢复，或在新任务中手动选用其他已授权通道。
+
+### 接入自定义客户端
+
+下面的 `review-cli` 代表受信任的本机启动器。替换成真实程序和经核实的参数。此例从标准输入接收请求，向标准输出写入 JSON。
+
+```yaml
+runtimes:
+  review:
+    kind: generic-cli
+    binary_path: review-cli
+    args: ["--model", "{{model}}", "--effort", "{{effort}}", "--tools", "{{allowed_tools}}"]
+qa: { runtime: review, model: review-model, effort: medium }
+```
+
+参数槽必须各占一项。启动器须按 `{{allowed_tools}}` 的逗号分隔清单限制工具，空串表示无工具。若自定义启动器含 `{{effort}}`，必须指定档位。需要客户端默认值时，维护人应从参数模板移除 `--effort` 及其占位符。更多细节见[进阶参考](docs/advanced-reference.md)。
+
 
 ---
 
@@ -119,12 +188,12 @@ checks:
 
 用 **T3 Code**、**Orca**、**Codex** 或 **Claude Code** 打开已接入的业务仓库，直接用自然语言对话即可（[AGENTS.md](AGENTS.md) 会自动引导走总控编排）：
 
-- **做新功能**：*“帮我给收款接口增加防重校验，先和我对齐方案和改动边界再开始。”* → 对话确认后说 *“方案确认了，开干”* → 自动隔离开发、过静态删测门禁、独立异构验收、停在合并前汇报给你拍板。
+- **做新功能**：*“帮我给收款接口增加防重校验，先和我对齐方案和改动边界再开始。”* → 对话确认后说 *“方案确认了，开干”* → 自动隔离开发、过静态删测门禁、独立只读验收、停在合并前汇报给你拍板。
 - **修 Bug**：*“收款金额传负数时报错不清晰，按 bug 修复并独立测试，先和我说清楚拟改范围。”* → 确认后直接走 `bug_fix` 快捷流完成修复与复验。
 - **显式调用单一阶段**：也可以按需直接点名 `$project-orchestrator`（或 `/project-orchestrator`）以及其余单阶段入口（`project-design`、`project-dev`、`project-fix`、`project-test`、`project-review`、`project-ops`、`project-compound`）。
 - **通过 Orca Bot 总控（支持多项目隔离与设计期原型混合接力）**：执行 `agent-workflow setup --orca-bot <bot名> [--project /path/to/your-project]` 无损生成/升级托管说明书（[templates/orca/bot-soul.md](templates/orca/bot-soul.md)）。
   - **多项目隔离**：1～2 个关联仓可共用 1 个 Bot；多个独立主力业务推荐 **一项目一 Bot**——加 `--project <目录>` 首次创建时自动生成单项目专管顶部骨架（防串台与记忆污染，也方便在 Orca 直接整仓挂载该项目 Skill），后续统一用 `--orca-bot` 升级托管区块。
-  - **设计期原型混合接力**：先由擅长架构推理的模型在 Bot 定稿 `docs/plans/<topic>.md`；确认后由 Bot 按三级优先级（当次点名 > `SOUL.md` 顶部自定义偏好 > 4 点确认单询问）执行 `orca agent launch --surface chat --focus` 拉起擅长 UI 的独立可见会话仅在原型草稿目录高频微调（零传话、不碰正式代码）；定稿后回 Bot 比对差异并回填唯一设计基线锁 SHA，再交由 `agent-workflow` 确定性引擎完成开发、防删测门禁、异构独立 QA 与 MR 交付。
+  - **设计期原型混合接力**：先由擅长架构推理的模型在 Bot 定稿 `docs/plans/<topic>.md`；确认后由 Bot 按三级优先级（当次点名 > `SOUL.md` 顶部自定义偏好 > 按需向用户确认）执行 `orca agent launch --surface chat --focus` 拉起擅长 UI 的独立可见会话仅在原型草稿目录高频微调（零传话、不碰正式代码）；定稿后回 Bot 比对差异并回填唯一设计基线锁 SHA，再交由 `agent-workflow` 确定性引擎完成开发、防删测门禁、独立只读 QA 与 MR 交付。
   - 顶部自定义保留区示例（`~/.orca/bots/<bot名>/SOUL.md`，托管块升级绝不覆盖）：
     ```markdown
     ## 受管项目与设计期原型偏好（自定义保留区）
@@ -143,6 +212,7 @@ checks:
 | 实时查看脱敏运行日志 | `agent-workflow logs --run RUN_ID -f` |
 | 暂停 / 插话纠偏 / 续跑 | `agent-workflow pause --run RUN_ID` → `steer --run RUN_ID --message TEXT` → `resume --run RUN_ID` |
 | 取消运行或合前确认 | `agent-workflow cancel --run RUN_ID` / `agent-workflow approve --merge --run RUN_ID` |
+| 已配置环境验收的项目获授权后逐单关闭 | `agent-workflow gitlab close --plan-key KEY --evidence FILE` |
 
 ---
 
@@ -160,4 +230,4 @@ checks:
 - **迁移实操**：[老项目清理旧框架与迁移手册](docs/migration-from-legacy.md)
 - **进阶参考**：[完整六维配置、手动工作流、GitLab CI 与定时调度](docs/advanced-reference.md)
 - **架构与决策**：[框架架构蓝图](docs/architecture/framework-blueprint.md) · [ADR-001 核心决策](docs/decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](docs/decisions/ADR-002-ux-and-runtime-evolutions.md)
-- **能力与实测台账**：[本机与联调能力矩阵](docs/capability-matrix.md) · [现行执行计划](docs/plans/active-v0-execution-plan.md)
+- **版本与验证**：[当前方案、历史标签与提交](docs/README.md) · [本机与联调能力矩阵](docs/capability-matrix.md)

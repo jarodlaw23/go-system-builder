@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { processEnvironment } from '../dist/adapters/process-tree.js';
 import { initProject } from '../dist/cli/init.js';
-import { isAllowedTrigger, loadConfig, loadTaskBackendConfig, readData } from '../dist/config/loader.js';
+import { isAllowedTrigger, loadConfig, loadTaskBackendConfig, localEnvironment, readData } from '../dist/config/loader.js';
 import { validateAcceptance, validateContract, validateGitLabTarget, type ContractName } from '../dist/contracts/validator.js';
 import { assembleStageContext, buildPrompt } from '../dist/engine/prompt-builder.js';
 import { FileStateStore } from '../dist/engine/store.js';
@@ -83,13 +83,13 @@ test('the GitLab CI and backend contracts require safe endpoints, identifiers an
   };
   validateContract('agent-config', effective);
   validateGitLabTarget({ ...gitlabTarget, api_base_url: 'https://gitlab.example.invalid/api/v4', project_id: 21 });
-  validateGitLabTarget({ ...gitlabTarget, api_base_url: 'http://172.16.88.152:9999/api/v4', allow_insecure_http: true });
+  validateGitLabTarget({ ...gitlabTarget, api_base_url: 'http://172.16.0.10:9999/api/v4', allow_insecure_http: true });
   validateContract('agent-config', {
-    ...effective, gitlab: { ...gitlabSettings, api_base_url: 'http://172.16.88.152:9999/api/v4', allow_insecure_http: true },
+    ...effective, gitlab: { ...gitlabSettings, api_base_url: 'http://172.16.0.10:9999/api/v4', allow_insecure_http: true },
   });
   for (const invalid of [
     { kind: 'gitlab-ci' },
-    { ...gitlabTarget, api_base_url: 'http://172.16.88.152:9999/api/v4' },
+    { ...gitlabTarget, api_base_url: 'http://172.16.0.10:9999/api/v4' },
     { ...gitlabTarget, api_base_url: 'http://gitlab.example.invalid/api/v4', allow_insecure_http: true },
     { ...gitlabTarget, api_base_url: 'http://localhost.example.invalid/api/v4' },
     { ...gitlabTarget, api_base_url: 'https://user:password@gitlab.example.invalid/api/v4' },
@@ -306,10 +306,20 @@ for (const stack of [
     const project = await readFile(projectPath, 'utf8');
     assert(project.trimEnd().split('\n').length <= 15);
     assert.match(project, /^# gitlab:$/m);
-    assert.deepEqual(Object.keys(await readData(projectPath) as object).sort(), ['environment_targets', 'execution_targets']);
-    const { config: loaded } = await loadConfig({ projectRoot, globalPath });
     const { binary_path, args } = stack;
+    assert.deepEqual(await readData(projectPath), { checks: { test: [binary_path, ...args] } });
+    const { config: loaded, config_hash } = await loadConfig({ projectRoot, globalPath });
     assert.deepEqual(loaded.execution_targets['project-local'], { kind: 'local', commands: { test: { binary_path, args } } });
+    // Existing expanded configurations must survive init unchanged and resolve to the same identity.
+    const legacy = JSON.stringify({
+      execution_targets: { 'project-local': { kind: 'local', commands: { test: { binary_path, args } } } },
+      environment_targets: { 'isolated-project': localEnvironment('local-project') },
+    });
+    await writeFile(projectPath, legacy);
+    await initProject(projectRoot, { mode: 'init', minimal: true });
+    assert.equal(await readFile(projectPath, 'utf8'), legacy);
+    assert.deepEqual(Object.keys(await readData(projectPath) as object).sort(), ['environment_targets', 'execution_targets']);
+    assert.equal((await loadConfig({ projectRoot, globalPath })).config_hash, config_hash);
     const local = loaded.environment_targets['isolated-project'];
     assert.equal(local.kind, 'isolated_test');
     await git(projectRoot, ['init', '--quiet']);
@@ -332,7 +342,7 @@ for (const stack of [
 test('minimal init preserves existing agents and project instructions', async t => {
   const root = await fixture(t);
   await mkdir(join(root, '.workflow'));
-  const entries = { 'CLAUDE.md': 'existing Claude rules', '.workflow/agents.yaml': 'existing config' };
+  const entries = { 'CLAUDE.md': 'existing Claude rules', '.workflow/agents.yaml': 'dev: { runtime: mock, model: fixture }' };
   for (const [path, body] of Object.entries(entries)) await writeFile(join(root, path), body);
   const args = ['init', root, '--minimal'];
   const preview = configCli(root, [...args, '--dry-run']);
@@ -342,10 +352,14 @@ test('minimal init preserves existing agents and project instructions', async t 
   const init = configCli(root, args);
   assert.equal(init.status, 0, init.stderr);
   for (const [path, body] of Object.entries(entries)) assert.equal(await readFile(join(root, path), 'utf8'), body);
-  const project = await readData(join(root, '.workflow/project.yaml')) as { execution_targets: {
-    'project-local': ConstructorParameters<typeof LocalExecutor>[0];
-  } };
-  const check = await new LocalExecutor(project.execution_targets['project-local']).execute({
+  const globalPath = join(root, 'global.json');
+  await writeFile(globalPath, '{}');
+  const { config: project } = await loadConfig({ projectRoot: root, globalPath });
+  const generated = await readData(join(root, '.workflow/project.yaml')) as { checks: { test: string[] } };
+  assert.deepEqual(generated.checks.test.slice(0, 2), ['node', '-e']);
+  const local = project.execution_targets['project-local'];
+  assert.ok(local?.kind === 'local');
+  const check = await new LocalExecutor(local).execute({
     projectRoot: root, commandId: 'test', candidateSha: sha, clientRequestId: 'placeholder', timeoutMs: 5000,
   });
   assert.equal(check.exitCode, 1);
@@ -573,7 +587,7 @@ test('setup --dev --qa --auto-fix works zero-edit with init --minimal and 1-line
 test('setup --orca-bot safely creates, appends, updates idempotently, combines with config, and rejects unsafe targets', async t => {
   const home = await fixture(t);
   const template = await readFile(new URL('../templates/orca/bot-soul.md', import.meta.url), 'utf8');
-  assert(!template.includes('workflow-demo') && !template.includes('hkbcs-admin-go'));
+  assert(!template.includes('sample-business') && !template.includes('172.16.') && !template.includes('/Users/'));
 
   // 1) Standalone --orca-bot creates SOUL.md without touching or failing on existing config.yaml
   const cfgPath = join(home, '.config/agent-workflow/config.yaml');
@@ -764,6 +778,23 @@ test('assembleStageContext preserves 10 KiB design docs verbatim, marks oversize
   assert.equal(droppedPack.design_truncated, true);
 });
 
+test('assembleStageContext omits unrelated solutions even in a small library or without useful keywords', async t => {
+  const repo = await fixture(t);
+  await mkdir(join(repo, 'docs', 'solutions'), { recursive: true });
+  for (const file of ['billing', 'cookies']) {
+    await writeFile(join(repo, 'docs', 'solutions', file + '.md'), '# Unrelated historical notes');
+  }
+  for (const path of ['src/index.ts', 'src/shipping.ts']) {
+    const pack = await assembleStageContext({
+      repo, cwd: repo, stage: 'develop',
+      task: { plan_key: 'ship', depth: 'feature', risks: [], depends_on: [], write_paths: [path] },
+      approval: { designRef: 'design.md', specRevision: 'a'.repeat(40) },
+      baseSha: 'a'.repeat(40), candidateSha: 'a'.repeat(40), runId: 'no-solutions', store: new FileStateStore(repo),
+    });
+    assert.equal(pack.compound_solutions, undefined);
+  }
+});
+
 test('assembleStageContext discovers categorized 1-level docs/solutions and matches via write_paths for Chinese-titled tasks', async t => {
   const repo = await fixture(t);
   await git(repo, ['init', '-b', 'main']);
@@ -851,7 +882,7 @@ execution_targets:
   ssh-isolated:
     kind: ssh
     binary_path: ${JSON.stringify(mockSsh)}
-    destination: tester@172.16.220.215
+    destination: tester@172.16.0.20
     verify_path: /opt/verify
     status_path: /opt/status
   gitlab-ci-isolated:
@@ -867,7 +898,7 @@ execution_targets:
   const okRes = await runAsync(home, ['doctor', '--project', project, '--check-remote'], { DOCTOR_TEST_GL_TOKEN: secretToken });
   assert.equal(okRes.status, 0, okRes.stderr + okRes.stdout);
   assert.match(okRes.stdout, /gitlab \(http:\/\/127\.0\.0\.1:\d+\/api\/v4 · project 55\): OK \(env DOCTOR_TEST_GL_TOKEN set; issues API reachable\)/);
-  assert.match(okRes.stdout, /ssh\[ssh-isolated\] \(tester@172\.16\.220\.215\): OK \(ssh connected; scripts executable \(\/opt\/verify, \/opt\/status\)\)/);
+  assert.match(okRes.stdout, /ssh\[ssh-isolated\] \(tester@172\.16\.0\.20\): OK \(ssh connected; scripts executable \(\/opt\/verify, \/opt\/status\)\)/);
   assert.match(okRes.stdout, /gitlab-ci\[gitlab-ci-isolated\] \(http:\/\/127\.0\.0\.1:\d+\/api\/v4 · project 55\): OK \(env DOCTOR_TEST_GL_TOKEN set; pipelines API reachable\)/);
   assert.ok(seenPaths.includes('/api/v4/projects/55/issues?per_page=1'));
   assert.ok(seenPaths.includes('/api/v4/projects/55/pipelines?per_page=1'));
@@ -893,7 +924,7 @@ execution_targets:
   ssh-isolated:
     kind: ssh
     binary_path: ${JSON.stringify(mockSsh)}
-    destination: tester@172.16.220.215
+    destination: tester@172.16.0.20
     verify_path: /opt/verify
     status_path: /opt/status
 `);

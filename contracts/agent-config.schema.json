@@ -68,6 +68,17 @@
       "type": "string",
       "pattern": "^(?!(?:constructor|prototype|__proto__)$)[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
     },
+    "buildChecks": {
+      "type": "object", "minProperties": 1, "maxProperties": 32,
+      "propertyNames": { "allOf": [{ "$ref": "#/definitions/key" }, { "not": { "const": "preflight" } }] },
+      "additionalProperties": {
+        "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": true,
+        "items": {
+          "type": "string", "maxLength": 1024,
+          "pattern": "^(?:(?!\\.{1,2}(?:/|$))[\\p{L}\\p{M}\\p{N}._@+-]+(?:/|$))+$"
+        }
+      }
+    },
     "text": { "type": "string", "minLength": 1, "pattern": "\\S" },
     "executable": {"type":"string","minLength":1,"pattern":"^(?=.*\\S)[^\\u0000-\\u001f\\u007f]+$"},
     "args": { "type": "array", "items": { "type": "string", "pattern": "^[^\\u0000]*$" } },
@@ -77,6 +88,7 @@
       "required": ["model", "runtime", "agent_host", "tool_profile", "execution_target", "environment_target"],
       "properties": {
         "model": {"type":"string","pattern":"^(?!-)(?=.*\\S)[^\\u0000-\\u001f\\u007f]+$"},
+        "effort": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
         "runtime": { "$ref": "#/definitions/key" },
         "agent_host": { "$ref": "#/definitions/key" },
         "tool_profile": { "$ref": "#/definitions/key" },
@@ -171,6 +183,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["api_base_url", "project_id", "token_env"],
+      "dependencies": { "deployment_job": ["post_merge_stage"] },
       "properties": {
         "api_base_url": { "$ref": "#/definitions/gitlabUrl" },
         "project_id": { "$ref": "#/definitions/gitlabProject" },
@@ -183,6 +196,14 @@
         "auto_mr": { "type": "boolean" },
         "remove_source_branch": { "type": "boolean" },
         "post_merge_stage": { "type": "string", "maxLength": 64, "pattern": "^stage:[a-z][a-z0-9]*(?:-[a-z0-9]+)*$(?![\\s\\S])" },
+        "deployment_job": {
+          "type": "object", "additionalProperties": false, "required": ["name", "ref", "environment"],
+          "properties": {
+            "name": { "type": "string", "maxLength": 255, "pattern": "^(?!.*[\\u0000-\\u001f\\u007f])\\S(?:.*\\S)?$(?![\\s\\S])" },
+            "ref": { "$ref": "#/definitions/gitRefName" },
+            "environment": { "type": "string", "maxLength": 128, "pattern": "^(?!.*[\\u0000-\\u001f\\u007f])\\S(?:.*\\S)?$(?![\\s\\S])" }
+          }
+        },
         "close_issue_on_done": { "type": "boolean" },
         "require_different_host": { "type": "boolean" },
         "host_label": { "type": "string", "maxLength": 32, "pattern": "^[a-z0-9][a-z0-9_-]*$(?![\\s\\S])" },
@@ -204,6 +225,17 @@
       "required": ["kind", "api_base_url", "project_id", "token_env", "ref", "job_name", "artifact_paths"],
       "properties": {
         "kind": { "const": "gitlab-ci" },
+        "expected_ref_sha": { "type": "string", "pattern": "^[a-f0-9]{40}$" },
+        "screenshot_checks": {
+          "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true,
+          "items": { "allOf": [{ "$ref": "#/definitions/key" }, { "not": { "const": "preflight" } }] }
+        },
+        "build_checks": { "$ref": "#/definitions/buildChecks" },
+        "parallel_checks": {
+          "type": "array", "minItems": 2, "maxItems": 32, "uniqueItems": true,
+          "items": { "allOf": [{ "$ref": "#/definitions/key" }, { "not": { "const": "preflight" } }] }
+        },
+        "environment_target": { "$ref": "#/definitions/key" },
         "api_base_url": { "$ref": "#/definitions/gitlabUrl" },
         "project_id": { "$ref": "#/definitions/gitlabProject" },
         "token_env": { "$ref": "#/definitions/gitlabTokenEnv" },
@@ -239,7 +271,10 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["kind"],
-          "properties": { "kind": { "const": "mock" } }
+          "properties": {
+            "kind": { "const": "mock" },
+            "environment_target": { "$ref": "#/definitions/key" }
+          }
         },
         { "$ref": "#/definitions/gitlabCiTarget" },
         {
@@ -248,6 +283,8 @@
           "required": ["kind", "commands"],
           "properties": {
             "kind": { "const": "local" },
+            "environment_target": { "$ref": "#/definitions/key" },
+            "build_checks": { "$ref": "#/definitions/buildChecks" },
             "commands": {
               "type": "object",
               "propertyNames": { "$ref": "#/definitions/key" },
@@ -270,6 +307,8 @@
           "required": ["kind", "binary_path", "destination", "verify_path", "status_path"],
           "properties": {
             "kind": { "const": "ssh" },
+            "environment_target": { "$ref": "#/definitions/key" },
+            "build_checks": { "$ref": "#/definitions/buildChecks" },
             "binary_path": { "$ref": "#/definitions/executable" },
             "destination": { "type": "string", "pattern": "^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?(?:[A-Za-z0-9][A-Za-z0-9.-]*|\\[[0-9A-Fa-f:]+\\])$" },
             "verify_path": {"type":"string","pattern":"^(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$"},

@@ -1,4 +1,5 @@
 import type { RuntimeSpec, ToolProfile } from '../types/index.js';
+import type { RuntimeFailure } from './options.js';
 import type { ProcessResult } from './process-tree.js';
 
 export interface TranscriptEntry {
@@ -12,6 +13,7 @@ export interface TranscriptEntry {
 export interface AgentRequest {
   runtime: RuntimeSpec;
   model: string;
+  effort?: string;
   toolProfile: ToolProfile;
   prompt: string;
   cwd: string;
@@ -22,11 +24,14 @@ export interface AgentRequest {
   worktreeRoot?: string;
   mockFileOut?: string;
   persistSession?: boolean;
+  qaProbe?: boolean;
   onTranscript?: (entry: TranscriptEntry) => void;
 }
 
 export interface AgentResult extends ProcessResult {
   fileOut?: string;
+  quotaExceeded?: boolean;
+  runtimeFailure?: RuntimeFailure;
   sessionId?: string;
 }
 

@@ -62,13 +62,13 @@
 
 | 对象 | 当前核实结果 |
 | --- | --- |
-| 框架仓库 | `/home/jarod.luo/go-system-builder-jarod/go-system-builder` |
+| 框架仓库 | `/home/qa-user/go-system-builder-jarod/go-system-builder` |
 | 当前分支 | `codex/workflow-lightweight`，HEAD `0bea691fade6bd7dfccbb543dd26dfb14f57d854` |
 | 旧版分支 | `upstream-v0.3.2-workflow`，同一提交 |
 | 本地 `main` | `a70d5948362b776e80a4a591ee1232cbb0ea6316`；与当前分支不同，`main...HEAD` 左侧独有 6 个提交、右侧独有 4 个提交 |
 | 框架工作区 | 写本方案之前干净，基线跟踪 2,250 个文件 |
 | 本地保护对象 | `.local/framework-maintenance/upstream-pr-evidence-recovery` 是另一个已注册 worktree；忽略目录还含本地配置与运行数据 |
-| 参考业务项目 | `/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go`，`feature/test6`，HEAD `0bb5a89d3448445c91566b842f5d2b24cb9c99d5` |
+| 参考业务项目 | `/opt/workspace/sample-business`，`feature/test6`，HEAD `0bb5a89d3448445c91566b842f5d2b24cb9c99d5` |
 | 参考项目未提交变化 | 仅 `docker-compose.dev.yaml` 未暂存，2 行增加、2 行删除；属于现有环境配置变化，本轮不处理 |
 
 以上为本地 Git 静态结果，没有 fetch，不能代表远端当前状态。当前轻量分支是旧版副本，但不能据此说它和 `main` 一样。以后选材以明确的旧版提交为依据。
@@ -484,17 +484,17 @@ Claude 官方 Hook 说明见 [Hooks reference](https://code.claude.com/docs/en/h
 - **[F8]** [Go 依赖](https://github.com/jarodlaw23/go-system-builder/blob/0bea691fade6bd7dfccbb543dd26dfb14f57d854/go.mod)；[多平台构建](https://github.com/jarodlaw23/go-system-builder/blob/0bea691fade6bd7dfccbb543dd26dfb14f57d854/Makefile) 第 35 行；[发布流程](https://github.com/jarodlaw23/go-system-builder/blob/0bea691fade6bd7dfccbb543dd26dfb14f57d854/.github/workflows/release.yml) 第 33 行；[平台矩阵](https://github.com/jarodlaw23/go-system-builder/blob/0bea691fade6bd7dfccbb543dd26dfb14f57d854/.github/workflows/runtime-portability.yml)。
 - **[F9]** [发布构建与版本注入](https://github.com/jarodlaw23/go-system-builder/blob/0bea691fade6bd7dfccbb543dd26dfb14f57d854/packaging/build-release.sh) 第 64 行；[版本识别实现](https://github.com/jarodlaw23/go-system-builder/blob/0bea691fade6bd7dfccbb543dd26dfb14f57d854/internal/cli/build_info.go) 第 13 行；[CLI 职责入口](https://github.com/jarodlaw23/go-system-builder/blob/0bea691fade6bd7dfccbb543dd26dfb14f57d854/internal/cli/run.go) 第 114 行。
 - **[F10]** [已有 Windows 失败审计记录](https://github.com/jarodlaw23/go-system-builder/blob/0bea691fade6bd7dfccbb543dd26dfb14f57d854/CI-AUDIT.md) 第 156 行；[PowerShell 启动器](https://github.com/jarodlaw23/go-system-builder/blob/0bea691fade6bd7dfccbb543dd26dfb14f57d854/tools/loop-harness-launcher.ps1) 第 3 行；[Shell 检查执行](https://github.com/jarodlaw23/go-system-builder/blob/0bea691fade6bd7dfccbb543dd26dfb14f57d854/internal/integration/check_runner.go) 第 44 行；[非 Linux 隔离检查边界](https://github.com/jarodlaw23/go-system-builder/blob/0bea691fade6bd7dfccbb543dd26dfb14f57d854/internal/workspace/check_other.go) 第 11 行。
-- **[H1]** [Claude 包版本](/home/jarod.luo/.nvm/versions/node/v24.19.0/lib/node_modules/@anthropic-ai/claude-code/package.json:3)；[Codex 包版本](/home/jarod.luo/.nvm/versions/node/v24.19.0/lib/node_modules/@openai/codex/package.json:3)。仅静态读取，没有启动程序。
-- **[H2]** [Ralph Loop 插件 Hook 注册](/home/jarod.luo/.claude/plugins/cache/claude-plugins-official/ralph-loop/1.0.1/hooks/hooks.json)。与框架 Hook 区分，不在本次清理授权范围内。
-- **[R1]** [参考统一实施方案](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/docs/plans/2026-11-24-fx-non-hk-ocr-lpf-implementation.md:5)，另见第 7、28、317、337、436 行；[LPF 原型复审](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/docs/plans/2026-11-24-lpf-prototype-reuse-review.md:3)。
-- **[R2]** [原型 README](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/web/prototypes/project-workspace-template/README.md:3)；[原型验收记录](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/docs/design/prototypes/project-workspace-template/checks/verification.md:13)，第 19 行记录边界。
-- **[R3]** [注册地与法人签署方案](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/docs/plans/2026-11-19-registration-place-and-corporate-signatures.md:47)；[验证记录](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/docs/plans/2026-11-19-registration-place-and-corporate-signatures-verification.md:14)；[姓名取值实现](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/web/src/view/crm/company/composables/corporateRepresentativeValues.ts:17)；[定向组件测试](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/web/src/view/crm/company/__tests__/corporate-representative.test.ts:106)。
-- **[R4]** [转股交付记录](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/docs/reports/2026-11-13-transfer-paid-capital-delivery.md:22)，第 33 行开始列验证，第 43 行区分合成 API 与真实事务。
-- **[R5]** [原型层级结果生产者](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/web/prototypes/company-transfer-workspace/fund-intake/verify-scenario-hierarchy.mjs:91)；[交互结果生产者](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/web/prototypes/company-transfer-workspace/fund-intake/verify-scenario-directory.mjs:109)。
-- **[R6]** [业务浏览器 runner](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/web/test/browser/transfer-paid-capital/run-cli.mjs:18)，第 47 行组成结果，第 51 行处理失败；[归档结果](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/docs/reports/evidence/transfer-paid-capital-browser-20261113/report.json)；[最终来源清单](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/docs/reports/evidence/transfer-paid-capital-20261113/source-manifest.json)。
-- **[R7]** [证据索引](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/docs/reports/evidence/transfer-paid-capital-20261113/README.md:5)；[生成产物忽略规则](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/.gitignore:173)。
-- **[R8]** [跨设备交接](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/docs/local-development.md:141)，第 147 行交接版本，第 166 行短模板；第 133 行已有 worktree/服务隔离说明。
-- **[R9]** [参考项目旧规则](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/AGENTS.md:176)；[Claude 旧入口](/home/jarod.luo/hkbcs-admin-go/hkbcs-admin-go/CLAUDE.md:9)。
+- **[H1]** [Claude 包版本](/home/qa-user/.nvm/versions/node/v24.19.0/lib/node_modules/@anthropic-ai/claude-code/package.json:3)；[Codex 包版本](/home/qa-user/.nvm/versions/node/v24.19.0/lib/node_modules/@openai/codex/package.json:3)。仅静态读取，没有启动程序。
+- **[H2]** [Ralph Loop 插件 Hook 注册](/home/qa-user/.claude/plugins/cache/claude-plugins-official/ralph-loop/1.0.1/hooks/hooks.json)。与框架 Hook 区分，不在本次清理授权范围内。
+- **[R1]** [参考统一实施方案](/opt/workspace/sample-business/docs/plans/2026-11-24-fx-non-hk-ocr-lpf-implementation.md:5)，另见第 7、28、317、337、436 行；[LPF 原型复审](/opt/workspace/sample-business/docs/plans/2026-11-24-lpf-prototype-reuse-review.md:3)。
+- **[R2]** [原型 README](/opt/workspace/sample-business/web/prototypes/project-workspace-template/README.md:3)；[原型验收记录](/opt/workspace/sample-business/docs/design/prototypes/project-workspace-template/checks/verification.md:13)，第 19 行记录边界。
+- **[R3]** [注册地与法人签署方案](/opt/workspace/sample-business/docs/plans/2026-11-19-registration-place-and-corporate-signatures.md:47)；[验证记录](/opt/workspace/sample-business/docs/plans/2026-11-19-registration-place-and-corporate-signatures-verification.md:14)；[姓名取值实现](/opt/workspace/sample-business/web/src/view/crm/company/composables/corporateRepresentativeValues.ts:17)；[定向组件测试](/opt/workspace/sample-business/web/src/view/crm/company/__tests__/corporate-representative.test.ts:106)。
+- **[R4]** [转股交付记录](/opt/workspace/sample-business/docs/reports/2026-11-13-transfer-paid-capital-delivery.md:22)，第 33 行开始列验证，第 43 行区分合成 API 与真实事务。
+- **[R5]** [原型层级结果生产者](/opt/workspace/sample-business/web/prototypes/company-transfer-workspace/fund-intake/verify-scenario-hierarchy.mjs:91)；[交互结果生产者](/opt/workspace/sample-business/web/prototypes/company-transfer-workspace/fund-intake/verify-scenario-directory.mjs:109)。
+- **[R6]** [业务浏览器 runner](/opt/workspace/sample-business/web/test/browser/transfer-paid-capital/run-cli.mjs:18)，第 47 行组成结果，第 51 行处理失败；[归档结果](/opt/workspace/sample-business/docs/reports/evidence/transfer-paid-capital-browser-20261113/report.json)；[最终来源清单](/opt/workspace/sample-business/docs/reports/evidence/transfer-paid-capital-20261113/source-manifest.json)。
+- **[R7]** [证据索引](/opt/workspace/sample-business/docs/reports/evidence/transfer-paid-capital-20261113/README.md:5)；[生成产物忽略规则](/opt/workspace/sample-business/.gitignore:173)。
+- **[R8]** [跨设备交接](/opt/workspace/sample-business/docs/local-development.md:141)，第 147 行交接版本，第 166 行短模板；第 133 行已有 worktree/服务隔离说明。
+- **[R9]** [参考项目旧规则](/opt/workspace/sample-business/AGENTS.md:176)；[Claude 旧入口](/opt/workspace/sample-business/CLAUDE.md:9)。
 
 ## 16. v0.2 增量实施与验收
 

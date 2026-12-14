@@ -73,10 +73,12 @@ test('switching one execution_target line from SSH to GitLab CI keeps delivery f
         const variables = Object.fromEntries(input.variables.map(({ key, value }) => [key, value]));
         await exec('bash', [ciScript], { cwd, env: { ...env, ...variables, CI_COMMIT_SHA: spec } });
         pipelines.set(id, { variables: input.variables, cwd });
-        result = { id, ref: input.ref, status: 'created' };
+        result = { id, ref: input.ref, status: 'created', sha: spec };
+      } else if (path === 'repository/branches/offline-ci') {
+        result = { name: 'offline-ci', commit: { id: spec } };
       } else {
         const id = Number(path.split('/')[1]);
-        if (/^pipelines\/\d+$/.test(path)) result = { id, ref: 'offline-ci', status: 'success' };
+        if (/^pipelines\/\d+$/.test(path)) result = { id, ref: 'offline-ci', status: 'success', sha: spec };
         else if (path.endsWith('/variables')) result = pipelines.get(id)?.variables;
         else if (path.endsWith('/jobs')) result = [{ id, name: 'verify', status: 'success', pipeline: { id } }];
         else if (/\/artifacts\/workflow\/(?:failure\.txt|receipt\.json)$/.test(path) && pipelines.has(id)) {
@@ -142,7 +144,7 @@ process.exit(result.status ?? 255);
       'via-ssh': { kind: 'ssh', binary_path: ssh, destination: 'test-host.invalid',
         verify_path: '/verify', status_path: '/status' },
       'via-ci': { kind: 'gitlab-ci', api_base_url: `http://127.0.0.1:${address.port}`, project_id: 12,
-        token_env: 'WORKFLOW_OFFLINE_MOCK_UNUSED_GITLAB_AUTH', ref: 'offline-ci', job_name: 'verify', artifact_paths: [
+        token_env: 'WORKFLOW_OFFLINE_MOCK_UNUSED_GITLAB_AUTH', ref: 'offline-ci', expected_ref_sha: spec, job_name: 'verify', artifact_paths: [
           { path: 'workflow/failure.txt', level: 2 }, { path: 'workflow/diagnostics.txt', level: 3 },
         ] },
     },
@@ -171,6 +173,16 @@ process.exit(result.status ?? 255);
     assert.match(result.reason!, /no authorized fix/i);
     assert.equal(result.productFixes, 0);
     assert.equal(result.history.includes('FixingProduct'), false);
+    const snapshot = (await store.readArtifact(result.runId, 'run-summary.md'))!.split('\n').find(row => row.includes('交接快照'))!;
+    assert.match(snapshot, /本地 · MR 未绑定.*独立 QA 失败.*首份回执 fixed-client-/);
+    if (configData === ciConfig) assert.match(snapshot, /作业 2$/);
+    else assert.doesNotMatch(snapshot, /GitLab/);
+    if (configData === ciConfig) {
+      const seal = JSON.parse((await store.readArtifact(result.runId, 'result-seal.json'))!);
+      const [ref] = Object.keys(seal.proofs);
+      assert.deepEqual(seal.proofs[ref!], { producer: 'ci_fixed', exitCode: 0, commandId: 'fixed-e2e', jobId: '2' });
+      assert.equal(JSON.parse((await store.readArtifact(result.runId, ref!))!).refSha, spec);
+    }
     assert.match((await store.readArtifact(result.runId, 'run-summary.md'))!, /Repairs: product 0/);
   }
   const sshCalls = (await readFile(sshLog, 'utf8')).trim().split('\n');

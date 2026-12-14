@@ -1,6 +1,6 @@
 # 通用多 Agent 自动化开发框架：完整架构蓝图、数据流与逐步骤实施方案（v3.0 最终签字版）
 
-本文件是当前统一的 V0.0–V0.4b 施工入口，保留 v3.0 终审全文。架构查阅见[框架蓝图](../architecture/framework-blueprint.md)，定稿取舍见 [ADR-001](../decisions/ADR-001-core-decisions.md)，实测见[能力矩阵](../capability-matrix.md)。
+本文件是 V0.0–V0.4b 的历史施工基线，保留 v3.0 终审全文。后续变更和验证从[版本索引](../README.md)进入。架构查阅见[框架蓝图](../architecture/framework-blueprint.md)，定稿取舍见 [ADR-001](../decisions/ADR-001-core-decisions.md)，实测见[能力矩阵](../capability-matrix.md)。
 [原始签字版](2026-12-06-final-execution-plan-v3.md)和[历史讨论稿](archive/)供追溯。每次仅实施得到授权的阶段。
 
 
@@ -8,7 +8,7 @@
 > **执行分支**：`codex/workflow-lightweight`（每完成一个里程碑打轻量回退标签：`fw-v0.0` ～ `fw-v0.4`）
 > **旧版归档基线**：旧框架完整保留于 `upstream-v0.3.2-workflow`（`0bea691`），只读备查，绝不破坏历史。
 > **已落地现状核实**：当前分支已落地 Codex 与 Claude Code 共用的 5 个基础 Skill 及人工跨会话交接（Linux/Mac 隔离样例已验）；本方案中的自动调度、内网 GitLab 联动、215 远程测试与 ZCode 适配均属于**待实施、待现场验证**范围。
-> **前序整合来源**：完整融合 V1.0/V1.1 蓝图、远程 CI 与 GitLab 轻量调度方案、分布式六维参考、上游 PR #15 提纯的 **5 项轻量防坑机制**，以及跨模型独立审查指出的 **7 项状态机/交接/恢复/边界修补**。
+> **前序整合来源**：完整融合 V1.0/V1.1 蓝图、远程 CI 与 GitLab 轻量调度方案、分布式六维参考、上游 PR 15 提纯的 **5 项轻量防坑机制**，以及跨模型独立审查指出的 **7 项状态机/交接/恢复/边界修补**。
 
 ---
 

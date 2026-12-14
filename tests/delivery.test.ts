@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { fixtureHead } from './fixture-head.ts';
-import { randomUUID } from 'node:crypto';
-import { access, appendFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { access, appendFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { runProcess } from '../dist/adapters/process-tree.js';
-import { evidenceReceiptGate, selfCheckGate } from '../dist/engine/gates.js';
+import { checkStaticDelta, evidenceReceiptGate, selfCheckGate, testRepairPaths } from '../dist/engine/gates.js';
 import {
   assertPassingDeliveryEvidence, runDelivery, type DeliveryActions, type DeliveryInput, type QaContext, type Supplement,
 } from '../dist/engine/runner-delivery.js';
+import { assembleStageContext } from '../dist/engine/prompt-builder.js';
 import { FileStateStore } from '../dist/engine/store.js';
 import { LocalExecutor } from '../dist/executors/local.js';
 import { git, headSha } from '../dist/integrations/git.js';
@@ -177,6 +178,10 @@ describe('isolated demo receipt delivery', { concurrency: 5 }, () => {
     const handoff = JSON.parse((await store.readArtifact('receipt-pass', 'handoff.json'))!);
     assert.equal(handoff.commit_sha, verdict.candidateSha);
     assert.equal(handoff.actual_model, developer.actual_model);
+    const snapshot = (await store.readArtifact('receipt-pass', 'run-summary.md'))!.split('\n').find(row => row.includes('交接快照'))!;
+    assert.match(snapshot, /任务 receipt\.register · 运行 receipt-pass · 本地 · MR 未绑定/);
+    assert.ok(snapshot.includes(`候选 ${verdict.candidateSha} · 独立 QA 通过 · 请求 ${verdict.requestId}`));
+    assert.match(snapshot, /首份回执 supplement-client-[a-f0-9]{32}\.json/);
     assert.match((await store.readArtifact('receipt-pass', 'run-summary.md'))!, /QA: passed/);
     assert.equal(await git(repo, ['status', '--porcelain']), originalStatus);
     assert.equal(await headSha(repo), base);
@@ -310,6 +315,200 @@ describe('isolated demo receipt delivery', { concurrency: 5 }, () => {
       assert.equal(verdict.qa, status);
       assert.equal(verdict.pausedFrom, 'Testing');
     }));
+  });
+
+  test('a green supplement cannot hide a failed, missing or relabelled mandatory receipt', async () => {
+    for (const mode of ['failure', 'missing', 'relabeled']) {
+      const flow = actions();
+      let observed = false;
+      const state = await runDelivery({ ...input('mandatory-' + mode), fixedCheckCommands: ['self'] }, {
+        ...flow,
+        async check(ctx, command, request) {
+          const result = await flow.check(ctx, command, request);
+          return ctx.stage === 'ReadyForTest' && mode === 'failure' ? { ...result, exitCode: 1 } : result;
+        },
+        async test(ctx) {
+          const receipt = join(ctx.evidenceRoot, ctx.fixedEvidence[0]!.evidence_ref);
+          if (mode === 'missing') await rm(receipt);
+          if (mode === 'relabeled') {
+            const data = JSON.parse(await readFile(receipt, 'utf8'));
+            await writeFile(receipt, JSON.stringify({ ...data, command_id: 'other' }));
+          }
+          observed = true;
+          return flow.test(ctx);
+        },
+      });
+      assert.equal(observed, true);
+      assert.equal(state.stage, 'Paused');
+      assert.equal(state.qa, 'inconclusive');
+      assert.match(state.reason!, /Failed QA evidence|fixed check receipt/);
+      assert.equal(state.passedQaSha, undefined);
+    }
+  });
+
+  for (const mode of ['serial', 'pair', 'invalid']) {
+    test(`fixed checks preserve order, isolation and cleanup (${mode})`, { timeout: 60_000 }, async () => {
+      const flow = actions();
+      const commands = ['one', 'two', 'three', 'barrier', 'last'];
+      const firstStarted = Promise.withResolvers<void>(), secondDone = Promise.withResolvers<void>();
+      const active = new Set<string>();
+      const completed: string[] = [], refs: string[] = [];
+      let overlap = false, drained = false;
+      const result = await runDelivery({ ...input('group-' + mode), fixedCheckCommands: commands }, {
+        ...flow,
+        parallelChecks: mode === 'serial' ? undefined : ['one', 'two', 'three', 'last'],
+        async check(ctx, command, clientId) {
+          if (ctx.stage !== 'ReadyForTest') return flow.check(ctx, command, clientId);
+          active.add(command);
+          if (active.size > 1) {
+            assert.deepEqual(active, new Set(['one', 'two']));
+            overlap = true;
+          }
+          // Force the second command to finish first, irrespective of Git checkout timing.
+          if (mode !== 'serial' && command === 'one') { firstStarted.resolve(); await secondDone.promise; }
+          if (mode !== 'serial' && command === 'two') { await firstStarted.promise; secondDone.resolve(); }
+          active.delete(command);
+          completed.push(command);
+          return { candidateSha: ctx.candidateSha, clientRequestId: mode === 'invalid' && command === 'two' ? 'wrong' : clientId,
+            exitCode: 0, stdout: '', stderr: '', timedOut: false, aborted: false, signal: null,
+            truncated: false, stdoutTruncated: false };
+        },
+        async test(ctx) {
+          assert.deepEqual(ctx.fixedEvidence.map(p => p.command_id), commands);
+          refs.push(...ctx.fixedEvidence.map(p => p.evidence_ref));
+          return flow.test(ctx);
+        },
+        async teardownEnvironment(ctx) {
+          if (ctx.stage !== 'ReadyForTest') return;
+          const files = await readdir(join(repo, '.agent-runtime', 'runs', ctx.runId));
+          drained = !active.size && files.filter(name => name.startsWith('fixed-')).length === (mode === 'invalid' ? 1 : commands.length);
+        },
+      });
+      assert.equal(drained, true, result.reason);
+      assert.equal(overlap, mode !== 'serial');
+      if (mode === 'invalid') {
+        assert.equal(result.stage, 'Paused');
+        assert.match(result.reason!, /complete receipt/);
+        assert.deepEqual(completed, ['two', 'one']);
+        assert.equal(refs.length, 0);
+      } else {
+        assert.equal(result.stage, 'AwaitingMerge', result.reason);
+        assert.deepEqual(completed, mode === 'serial' ? commands : ['two', 'one', ...commands.slice(2)]);
+        const seal = JSON.parse((await new FileStateStore(repo).readArtifact(result.runId, 'result-seal.json'))!);
+        assert.deepEqual(Object.keys(seal.proofs).slice(0, refs.length), refs);
+      }
+    });
+  }
+
+  test('a crash replays one durable blocked verdict, then explicit retries preserve evidence and use fresh requests', async () => {
+    const store = new FileStateStore(repo);
+    const options = { ...input('retry-blocked'), fixedCheckCommands: ['self'] };
+    const requests: string[] = [], sessions: string[] = [], receipts: string[] = [];
+    const flow = actions();
+    const test = async (ctx: QaContext) => {
+      assert.equal((ctx.handoff as { request_id: string }).request_id, ctx.requestId);
+      requests.push(ctx.requestId);
+      sessions.push(ctx.sessionId);
+      receipts.push(ctx.fixedEvidence[0]!.evidence_ref);
+      if (requests.length === 1) return { ...report(ctx), status: 'blocked', failure_kind: 'quota', acceptance: [] };
+      if (requests.length === 2) return { ...report(ctx), status: 'inconclusive', failure_kind: 'insufficient_evidence', acceptance: [] };
+      return flow.test(ctx);
+    };
+    await assert.rejects(runDelivery(options, { ...flow, test, async afterReport() { throw new Error('crash'); } }),
+      /Interrupted after durable QA report/);
+    const retry = () => runDelivery({ ...options, resumeStage: 'Testing' }, { ...flow, test,
+      async develop() { assert.fail('QA retry cannot restart development'); },
+    });
+    const blocked = await retry();
+    assert.equal(blocked.qa, 'blocked');
+    assert.match(blocked.reason!, /额度/);
+    assert.deepEqual(requests, [blocked.requestId]);
+    const insufficient = await retry();
+    assert.equal(insufficient.qa, 'inconclusive');
+    const passed = await retry();
+    assert.equal(passed.stage, 'AwaitingMerge', passed.reason);
+    assert.equal(passed.candidateSha, blocked.candidateSha);
+    assert.equal(passed.history.filter(stage => stage === 'SelfChecking').length, 1);
+    assert.equal(passed.testFixes + passed.productFixes + passed.selfFixes, 0);
+    for (const list of [requests, sessions, receipts]) assert.equal(new Set(list).size, 3);
+    for (const file of receipts) assert.ok(await store.readArtifact(passed.runId, file));
+    for (const { requestId, qa } of [blocked, insufficient]) {
+      const hash = createHash('sha256').update(requestId!).digest('hex');
+      const saved = JSON.parse((await store.readArtifact(passed.runId, 'qa-' + hash + '.json'))!);
+      assert.equal(saved.report.status, qa);
+      assert.equal(saved.seal.requestId, requestId);
+    }
+  });
+
+  test('self-check repair receives a redacted current failure and the next QA repair sees only its own candidate', async () => {
+    const flow = actions(), store = new FileStateStore(repo);
+    const fixes: string[] = [];
+    const options = { ...input('repair-receipts'), fixedCheckCommands: ['self'] };
+    const result = await runDelivery(options, {
+      ...flow,
+      async check(ctx, command, requestId) {
+        const receipt = await flow.check(ctx, command, requestId);
+        if (!fixes.length) return { ...receipt, exitCode: 1, stderr: 'Bad field password=private-example' };
+        if (ctx.stage === 'ReadyForTest' && fixes.length === 1) return { ...receipt, exitCode: 1, stderr: 'Duplicate order' };
+        return receipt;
+      },
+      async fix(ctx, kind) {
+        assert.equal(ctx.failureKind, kind);
+        const { failure_dossier: dossier } = await assembleStageContext({ ...ctx, repo, baseSha: base, stage: 'fix', store });
+        assert.equal(dossier?.previous_result?.failure_kind, kind);
+        assert.equal(dossier?.failed_checks?.length, 1);
+        const failure = dossier!.failed_checks![0]!;
+        assert.equal(failure.command_id, 'self');
+        assert.equal(failure.exit_code, 1);
+        const body = (await store.readArtifact(ctx.runId, failure.evidence_ref))!;
+        assert.equal(JSON.parse(body).candidateSha, ctx.candidateSha);
+        assert.doesNotMatch(body + JSON.stringify(dossier), /private-example/);
+        assert.match(failure.stderr_tail!, kind === 'self_check' ? /Bad field.*REDACTED/ : /Duplicate order/);
+        fixes.push(kind);
+        await appendFile(join(ctx.cwd, app), '// Repair ' + kind + '\n');
+        await commit(ctx.cwd, app);
+        return developer;
+      },
+      async test(ctx) {
+        return fixes.length === 1 ? { ...report(ctx), status: 'failed', failure_kind: 'product_defect', acceptance: [] }
+          : flow.test(ctx);
+      },
+    });
+    assert.equal(result.stage, 'AwaitingMerge', result.reason);
+    assert.deepEqual(fixes, ['self_check', 'product_defect']);
+    assert.equal(result.selfFixes, 1);
+    assert.equal(result.productFixes, 1);
+  });
+
+  test('test-only checks may target the approved base, and missing input never starts development', async () => {
+    const opts = input('test-only-base');
+    opts.task.task_mode = 'test_only';
+    const flow = actions({ async develop() { assert.fail('test_only cannot start development'); } });
+    await assert.rejects(runDelivery(opts, flow), /test_only requires/);
+    const result = await runDelivery({ ...opts, candidateSha: base, developer }, flow);
+    assert.equal(result.stage, 'AwaitingMerge', result.reason);
+    assert.deepEqual(result.history.slice(0, 2), ['StaticGating', 'SelfChecking']);
+  });
+
+  test('test repairs only permit authorized test paths, including colocated Go tests and old fixtures', async () => {
+    const scope = { kind: 'test_defect' as const, write_paths: ['web/test', 'internal/billing', 'tests'] };
+    const tests = ['web/test/receipt.ts', 'internal/billing/receipt_test.go', 'tests/receipt-check.txt'];
+    const source = 'internal/billing/receipt.go';
+    await withWorktree(repo, 'test-repair-scope', base, async cwd => {
+      for (const dir of ['web/test', 'internal/billing']) await mkdir(join(cwd, dir), { recursive: true });
+      for (const path of tests) await writeFile(join(cwd, path), 'fixture\n');
+      const fixed = await commit(cwd, '.');
+      assert.deepEqual(await testRepairPaths(repo, fixed, scope), ['web/test/', 'tests/', tests[1]]);
+      assert.equal((await checkStaticDelta(repo, base, fixed, scope)).exitCode, 0);
+      assert.equal((await checkStaticDelta(repo, base, fixed, { ...scope, allowed_files: [tests[0]!] })).exitCode, 1);
+      const limited = { ...scope, forbidden_paths: [tests[0]!], allowed_files: [...tests, source] };
+      assert.deepEqual(await testRepairPaths(repo, fixed, limited), tests.slice(1));
+      assert.equal((await checkStaticDelta(repo, base, fixed, limited)).exitCode, 2);
+      await writeFile(join(cwd, source), 'package billing\n');
+      const mixed = await commit(cwd, '.');
+      assert.equal((await checkStaticDelta(repo, fixed, mixed, limited)).exitCode, 1);
+      assert.equal((await checkStaticDelta(repo, base, fixed, { ...scope, write_paths: ['src'] })).exitCode, 1);
+    });
   });
 
   test('a newer actual Git HEAD makes QA stale and returns to StaticGating', async () => {

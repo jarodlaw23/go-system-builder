@@ -13,7 +13,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
       'agent-workflow gitlab bootstrap [--project DIR] [--board NAME] [--global FILE] [--override FILE]',
       'agent-workflow gitlab next [--role all|dev|qa] [--run [--drain [--max-tasks N]]] [--project DIR] [--global FILE] [--override FILE]',
       'agent-workflow gitlab branches [--project DIR] [--remote NAME] [--targets CSV] [--protect CSV] [--stale-days N] [--fetch] [--delete-merged] [--confirm] [--json]',
-      'agent-workflow gitlab close --plan-key KEY [--project DIR] [--global FILE] [--override FILE]',
+      'agent-workflow gitlab close --plan-key KEY [--evidence FILE] [--project DIR] [--global FILE] [--override FILE]',
     ].join('\n'));
     return 0;
   }
@@ -24,11 +24,11 @@ export async function gitlabCli(argv: string[]): Promise<number> {
     remote: { type: 'string' }, targets: { type: 'string' }, protect: { type: 'string' },
     'stale-days': { type: 'string' }, fetch: { type: 'boolean' },
     'delete-merged': { type: 'boolean' }, confirm: { type: 'boolean' }, json: { type: 'boolean' },
-    'plan-key': { type: 'string' },
+    'plan-key': { type: 'string' }, evidence: { type: 'string' },
   } });
   const repo = await realpath(resolve(values.project ?? '.'));
   const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override };
-  const { gitlab } = await loadTaskBackendConfig(opts);
+  const { gitlab, protectedRefs = [] } = await loadTaskBackendConfig(opts, subcommand === 'branches');
   const actors = gitlab ? await loadTriggerActors(opts) : undefined;
 
   if (subcommand === 'bootstrap') {
@@ -78,7 +78,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
     if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml');
     const planKey = values['plan-key'];
     if (!planKey) throw new Error('gitlab close requires --plan-key KEY');
-    await new GitLabTaskBackend(repo, gitlab, actors).markDone(planKey, { close: true });
+    await new GitLabTaskBackend(repo, gitlab, actors).closeMerged(planKey, values.evidence);
     console.log(JSON.stringify({ planKey, stage: 'stage:done', closed: true }, null, 2));
     return 0;
   }
@@ -87,7 +87,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
     const defaultTargets = [gitlab?.target_branch, gitlab?.base_branch, 'feature/test7', 'feature/test6', 'feature/test5', 'feature/test3', 'prod3', 'main', 'master']
       .filter((item): item is string => Boolean(item));
     const targets = values.targets ? values.targets.split(',').map(s => s.trim()).filter(Boolean) : [...new Set(defaultTargets)];
-    const extraProtected = values.protect ? values.protect.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+    const extraProtected = [...protectedRefs, ...(values.protect ?? '').split(',').map(s => s.trim()).filter(Boolean)];
     const deleteMerged = values['delete-merged'] === true;
     const confirm = values.confirm === true;
     const report = await auditRemoteBranches(repo, {

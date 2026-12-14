@@ -28,17 +28,24 @@ export interface SshTarget {
 export interface GitLabCiTarget extends GitLabConfig {
   kind: 'gitlab-ci';
   ref: string;
+  expected_ref_sha?: string;
+  screenshot_checks?: readonly string[];
   job_name: string;
+  parallel_checks?: readonly string[];
   artifact_paths: { path: string; level: 1 | 2 | 3 }[];
 }
 
-export type ExecutionTarget = { kind: 'mock' } | LocalTarget | SshTarget | GitLabCiTarget;
+export type BuildChecks = Readonly<Record<string, readonly string[]>>;
+export type ExecutionTarget = ({ kind: 'mock' } | LocalTarget | SshTarget | GitLabCiTarget) & {
+  environment_target?: string; build_checks?: BuildChecks;
+};
 
 export interface ExecutionRequest {
   projectRoot: string;
   candidateSha: string;
   clientRequestId: string;
   commandId?: string;
+  expectedBuildId?: string;
   timeoutMs: number;
   signal?: AbortSignal;
 }
@@ -49,13 +56,14 @@ export interface ExecutionResult extends ProcessResult, Identity {
   transportUncertain?: true;
   pipelineId?: string;
   jobId?: string;
+  refSha?: string;
   buildId?: string;
 }
 
 export type RemoteStatus = Identity & (
   | { state: 'not_found' }
   | { state: 'running'; jobId?: string; pipelineId?: string }
-  | { state: 'completed'; jobId?: string; pipelineId?: string; exitCode: number; buildId?: string }
+  | { state: 'completed'; jobId?: string; pipelineId?: string; exitCode: number; buildId?: string; refSha?: string }
   | { state: 'unknown'; reason: string }
 );
 

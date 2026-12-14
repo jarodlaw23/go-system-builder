@@ -161,6 +161,7 @@ export type RemoteIntentObservation = IdentityEcho & (
   | { state: 'unknown'; reason?: string } | { state: 'not_found' }
 );
 export interface RemoteIntentTransport {
+  prepareLaunch?(): Promise<() => Promise<RemoteIntentObservation>>;
   launch(identity: RemoteIdentity): Promise<RemoteIntentObservation>;
   query(identity: RemoteIdentity, jobId?: string): Promise<RemoteIntentObservation>;
   cancel?(identity: RemoteIdentity, jobId?: string): Promise<boolean>;
@@ -224,10 +225,12 @@ async function advanceRemote(
     });
   const pause = (reason: string) => write('paused', { paused_from_stage: stage, reason });
   const start = async () => {
+    // A rejected read-only preflight has nothing to reconcile. Only the send may create a remote job.
+    const launch = await transport.prepareLaunch?.();
     // This atomic write intentionally precedes both the remote send and any known job ID.
     previous = await write('dispatching', { attempts: current.attempts + 1 });
     await fence.assertCurrent();
-    return transport.launch(identity);
+    return launch ? launch() : transport.launch(identity);
   };
   let reply: RemoteIntentObservation;
   if (previous) {

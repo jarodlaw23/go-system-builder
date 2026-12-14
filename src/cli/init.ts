@@ -93,19 +93,11 @@ function ignoreAddition(content: Buffer): Buffer | undefined {
 }
 
 async function minimalProject(root: string): Promise<Buffer> {
-  const test = (await inspect(join(root, 'go.mod')))?.isFile() ? { binary_path: 'go', args: ['test', './...'] }
-    : (await inspect(join(root, 'package.json')))?.isFile() ? { binary_path: 'npm', args: ['test'] }
-    : { binary_path: 'node', args: ['-e', 'console.error("Configure the project test command"); process.exitCode = 1'] };
-  const { kind, expected_build_id, prepare, verify_identity, reset_data, teardown } = localEnvironment('local-project');
-  return Buffer.from(`execution_targets:
-  project-local:
-    kind: local
-    commands:
-      test: ${JSON.stringify(test)}
-environment_targets:
-  isolated-project: { kind: ${kind}, expected_build_id: ${expected_build_id},
-    prepare: ${JSON.stringify(prepare)}, verify_identity: ${JSON.stringify(verify_identity)},
-    reset_data: ${JSON.stringify(reset_data)}, teardown: ${JSON.stringify(teardown)} }
+  const test = (await inspect(join(root, 'go.mod')))?.isFile() ? '[go, test, ./...]'
+    : (await inspect(join(root, 'package.json')))?.isFile() ? '[npm, test]'
+    : JSON.stringify(['node', '-e', 'console.error("Configure the project test command"); process.exitCode = 1']);
+  return Buffer.from(`checks:
+  test: ${test}
 # gitlab:
 #   api_base_url: https://gitlab.example.invalid/api/v4
 #   project_id: example/project

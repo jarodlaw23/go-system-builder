@@ -15,6 +15,7 @@ export interface ToolProfile {
 
 export interface Profile {
   model: string;
+  effort?: string;
   runtime: string;
   agent_host: string;
   tool_profile: string;

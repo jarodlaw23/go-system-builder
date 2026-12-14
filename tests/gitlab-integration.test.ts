@@ -36,7 +36,7 @@ async function fixture(t) {
   const issues = [];
   const notes = [];
   const calls = [];
-  const merge = { head: approval.specRevision, sha: approval.specRevision, state: 'opened' };
+  const merge = { head: approval.specRevision, sha: approval.specRevision, state: 'opened', target: 'main' };
   const authorizationHeaders: unknown[] = [];
   const server = createServer(async (req, res) => {
     const route = new URL(req.url, 'http://127.0.0.1');
@@ -72,7 +72,7 @@ async function fixture(t) {
       issue.labels = [...new Set([...issue.labels.filter(label => !removed.includes(label)), ...(input.add_labels?.split(',') ?? [])])];
       return json(issue);
     }
-    if (path === 'merge_requests/7') return json({ diff_refs: { head_sha: merge.head }, sha: merge.sha, state: merge.state });
+    if (path === 'merge_requests/7') return json({ diff_refs: { head_sha: merge.head }, sha: merge.sha, state: merge.state, target_branch: merge.target });
     if (path === 'oversize') { res.write('x'.repeat(800_000)); return res.end('x'.repeat(800_000)); }
     if (path === 'redirect') return res.writeHead(302, { location: prefix + 'merge_requests/7' }).end();
     if (path === 'slow') return;
@@ -124,6 +124,144 @@ test('GitLab publishes approved plan_key once, validates the graph, and preserve
   assert.deepEqual(issues[0].labels, ['feature', 'stage:ready-dev']);
   assert.equal(issues[0].title, 'Revised');
   assert.equal(issues.length, 2);
+});
+
+const meeting = () => ({
+  iid: 41, id: 812, project_id: 123, references: { full: 'qa/receipts#41' }, title: '会议记录 / 回单',
+  description: '验收前请保留原文\n- [ ] **AC-1**：确认接口\n- [x] AC-2：已经讨论\n',
+  labels: ['stage:backlog', 'prio:p1', 'type:chore', '客户反馈'], state: 'opened', issue_type: 'issue',
+  updated_at: issueTime, author: { username: 'external' },
+});
+
+test('approve previews an existing meeting issue and adopts it once without owning manual text or labels', async t => {
+  const { repo, config, approval, task, issues, calls, backend } = await fixture(t);
+  const issue = meeting(), before = structuredClone(issue), plan = { ...task('receipt.meeting'), priority: 'p3' };
+  issues.push(issue);
+  const global = join(repo, 'global.json'), request = join(repo, 'request.json');
+  await writeFile(global, JSON.stringify({ gitlab: { ...config, auto_classify_labels: true, trust_issue_authors: false } }));
+  await writeFile(request, JSON.stringify({ approval, tasks: [plan] }));
+  const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
+  const run = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath,
+    [cli, 'approve', '--project', repo, '--global', global, '--request', request, ...args])).stdout);
+  const preview = await run('--issue', '41', '--preview');
+  assert.equal(preview.issue, '41');
+  assert.equal(preview.plan_key, plan.plan_key);
+  assert.equal(preview.description, before.description);
+  assert.equal(preview.updated_at, issueTime);
+  assert.match(preview.issue_digest, /^[0-9a-f]{64}$/);
+  await assert.rejects(run('--issue', '41'), /--issue-digest/);
+  await assert.rejects(run('--issue', '41', '--preview', '--issue-digest', preview.issue_digest), /either/);
+  await assert.rejects(run('--issue', '41', '--issue', '42', '--preview'), /--issue IID/);
+  await assert.rejects(run('--issue-digest', preview.issue_digest), /--issue IID/);
+  assert.ok(calls.every(call => call.method === 'GET'));
+  const adopt = ['--issue', '41', '--issue-digest', preview.issue_digest];
+  const brief = await run(...adopt, '--brief');
+  assert.deepEqual(Object.keys(brief).sort(), ['published', 'routes']);
+  assert.equal(brief.published[0].id, '41');
+  assert.equal((await backend.assertReady(plan.plan_key)).id, '41');
+  assert.equal(issue.title, before.title);
+  assert.ok(issue.description.endsWith(before.description));
+  assert.deepEqual(issue.labels, [...before.labels.slice(1), 'stage:ready-dev']);
+  const full = await run(...adopt);
+  assert.ok(Object.keys(full.referenceContent).length);
+  assert.deepEqual(full.published, brief.published);
+  assert.deepEqual(await run('--brief'), brief);
+  assert.equal(calls.filter(call => call.method !== 'GET').length, 1);
+  assert.equal(issues.length, 1);
+  await backend.updateHandoffRouting('41', { candidate_sha: approval.specRevision }, { passedAcceptanceIds: ['AC-1'] });
+  assert.match(issue.description, /- \[x\] \*\*AC-1\*\*（必选）/);
+  assert.ok(issue.description.endsWith(before.description));
+  const revised = await backend.syncPlanByKey(approval, [{ ...plan, title: 'Updated plan', priority: 'p0' }]);
+  assert.equal(revised[0].id, '41');
+  assert.equal(issue.title, before.title);
+  assert.ok(issue.description.endsWith(before.description));
+  assert.deepEqual(issue.labels, [...before.labels.slice(1), 'stage:ready-dev']);
+  await writeFile(global, '{}');
+  await assert.rejects(run('--issue', '41', '--preview'), /requires GitLab/);
+});
+
+test('GitLab keeps explicit empty forbidden_paths through adoption and ordinary publication', async t => {
+  const { approval, task, issues, calls, backend } = await fixture(t);
+  const plan = { ...task('receipt.meeting'), forbidden_paths: [] };
+  issues.push(meeting());
+  const preview = await backend.approveIssue(approval, [plan], { iid: '41' });
+  const adopted = await backend.approveIssue(approval, [plan], { iid: '41', digest: preview.issue_digest });
+  assert.equal(adopted.id, '41');
+  assert.deepEqual(parseIssueHandoffHeader(issues[0].description)?.forbidden_paths, []);
+  assert.deepEqual((await backend.assertReady(plan.plan_key)).task, { ...plan, spec_revision: approval.specRevision });
+
+  const ordinary = { ...task('receipt.other'), forbidden_paths: [] };
+  await backend.syncPlanByKey(approval, [ordinary]);
+  assert.deepEqual((await backend.getEntry(ordinary.plan_key)).task.forbidden_paths, []);
+  await backend.syncPlanByKey(approval, [plan, ordinary]);
+  assert.deepEqual(calls.filter(call => call.method !== 'GET').map(call => call.method), ['PUT', 'POST']);
+});
+
+test('adoption rejects stale content, wrong identity, unsafe state and conflicts before publication', async t => {
+  const { approval, task, issues, calls, backend } = await fixture(t);
+  const plan = task('receipt.meeting');
+  issues.push(meeting());
+  const preview = await backend.approveIssue(approval, [plan], { iid: '41' });
+  const target = { iid: '41', digest: preview.issue_digest };
+  const adopt = () => backend.approveIssue(approval, [plan], target);
+  await assert.rejects(backend.approveIssue(approval, [plan, task('second')], target), /exactly one/);
+  await assert.rejects(backend.approveIssue(approval, [plan], { ...target, iid: 'other#41' }), /Invalid GitLab ID/);
+  await assert.rejects(backend.approveIssue(approval, [plan], { ...target, digest: 'bad' }), /Invalid --issue-digest/);
+  await assert.rejects(backend.approveIssue(approval, [{ ...plan, write_paths: ['changed/'] }], target), /changed/);
+  await assert.rejects(backend.approveIssue(approval, [{ ...plan, depends_on: ['absent'] }], target), /Unknown dependency/);
+  await assert.rejects(backend.approveIssue({ ...approval, designRef: 'missing.md' }, [plan], target));
+  for (const patch of [
+    { description: '同一时间戳的不同内容' }, { updated_at: noteTime }, { title: 'changed' },
+    { labels: ['stage:backlog', 'extra'] }, { state: 'closed' }, { issue_type: 'incident' },
+    { labels: [] }, { labels: ['stage:ready-dev'] }, { labels: ['stage:backlog', 'stage:done'] },
+    { labels: ['stage:backlog', 'claimed:mac'] }, { assignees: [{ id: 7 }] }, { assignee: { id: 9 } },
+    { description: '---\nplan_key: in-progress\n---\n' }, { description: '<!-- workflow-handoff-spec: x -->' },
+    { description: 'manual\n/close' }, { description: 'Authorization: Bearer hidden-credential' },
+    { references: { full: 'other/project#41' } }, { project_id: 456 }, { id: 813 },
+  ]) {
+    issues[0] = { ...meeting(), ...patch };
+    await assert.rejects(adopt());
+  }
+  assert.ok(calls.every(call => call.method === 'GET'));
+  issues[0] = meeting();
+  await backend.syncPlanByKey(approval, [plan]);
+  await assert.rejects(adopt(), /already bound/);
+  await assert.rejects(backend.approveIssue(approval, [task('other')], { ...target, iid: '2' }), /already bound/);
+  assert.deepEqual(issues[0], meeting());
+  assert.equal(calls.filter(call => call.method === 'PUT').length, 0);
+});
+
+test('adoption detects last-moment edits and recovers only its own interrupted publication', async t => {
+  const { approval, task, issues, backend, calls } = await fixture(t);
+  const plan = { ...task('receipt.audit'), task_mode: 'test_only' };
+  issues.push(meeting());
+  const preview = await backend.approveIssue(approval, [plan], { iid: '41' });
+  const adopt = () => backend.approveIssue(approval, [plan], { iid: '41', digest: preview.issue_digest });
+  const request = backend.request.bind(backend);
+  let reads = 0;
+  backend.request = async (path, options) => {
+    if (path === 'issues/41' && ++reads === 2) issues[0].description = 'concurrent edit';
+    return request(path, options);
+  };
+  await assert.rejects(adopt(), /changed/);
+  assert.equal(issues[0].description, 'concurrent edit');
+  assert.ok(calls.every(call => call.method === 'GET'));
+  issues[0] = meeting();
+  backend.request = async (path, options) => {
+    const result = await request(path, options);
+    if (options?.method === 'PUT') throw new Error('response lost');
+    return result;
+  };
+  await assert.rejects(adopt(), /response lost/);
+  await assert.rejects(backend.getEntry(plan.plan_key), /locally approved/);
+  backend.request = request;
+  const body = issues[0].description;
+  issues[0].description += 'tampered';
+  await assert.rejects(adopt(), /Conflicting/);
+  issues[0].description = body;
+  assert.equal((await adopt()).stage, 'stage:ready-test');
+  assert.equal((await backend.getEntry(plan.plan_key)).id, '41');
+  assert.equal(calls.filter(call => call.method === 'PUT').length, 1);
 });
 
 test('GitLab notes feed the fenced dispatcher and redacted design replies cannot self-trigger', async t => {
@@ -227,8 +365,18 @@ test('GitLab MR HEAD passes only on the QA SHA and returns new pushes to StaticG
   merge.head = specRevision;
   merge.state = 'merged';
   await seed('passed-mr');
+  await assert.rejects(approve('passed-mr'), /no longer matches the approved candidate/);
+  await backend.updateHandoffRouting(1, { candidate_sha: specRevision, passed_qa_sha: specRevision });
+  await backend.setStage(1, 'stage:ready-merge');
+  merge.target = '';
+  await assert.rejects(approve('passed-mr'), /Missing GitLab MR target/);
+  merge.target = 'wrong';
+  await assert.rejects(approve('passed-mr'), /intended branch/);
+  merge.target = 'main';
   assert.equal(await approve('passed-mr'), 0);
   assert.equal((await store.readState('passed-mr')).stage, 'Done');
+  merge.target = 'wrong';
+  await assert.rejects(approve('passed-mr'), /no longer confirms/);
   assert.deepEqual(issues[0].labels, ['stage:done']);
 });
 
@@ -284,6 +432,14 @@ console.log(JSON.stringify({request_id: prompt.request_id, tested_commit: prompt
   const store = new FileStateStore(repo);
   const before = await store.readState(delivery.runId);
   const approve = () => run('approve', '--merge', '--run', delivery.runId);
+  const persisted = JSON.parse(await store.readArtifact(delivery.runId, 'local-recipe.json'));
+  assert.equal(persisted.recipe.finalTargetBranch, 'main');
+  merge.target = 'wrong-branch';
+  await backend.updateHandoffRouting(1, { target_branch: merge.target });
+  await assert.rejects(approve(), /intended branch/);
+  assert.deepEqual(await store.readState(delivery.runId), before);
+  merge.target = 'main';
+  await backend.updateHandoffRouting(1, { target_branch: merge.target });
   const beforeApproval = calls.length;
   const opened = await approve();
   assert.equal(opened.merge_check, 'ready_to_merge');
@@ -419,4 +575,55 @@ test('publishDelivery deduplicates stage telemetry and approve validates AC chec
     promisify(execFile)(process.execPath, [cli, 'approve', '--project', repo, '--global', globalCfg, '--request', badDesign]),
     err => /references unknown check command "missing-cmd"/.test(String((err as { stderr?: string }).stderr ?? err)),
   );
+});
+
+test('delivery titles follow the interrupted stage and publish only current QA evidence', async t => {
+  const { backend, repo, task, approval, config, notes, issues } = await fixture(t);
+  const plan = task('receipt.interrupted');
+  await backend.syncPlanByKey(approval, [plan]);
+  const store = new FileStateStore(repo);
+  const state: DeliveryState = {
+    runId: 'interrupted', candidateSha: approval.specRevision, requestId: 'this-round', stage: 'Paused',
+    history: ['Developing', 'Paused'], reason: 'Missing /Users/someone/private/file', exitCode: 1,
+    productFixes: 0, testFixes: 0, selfFixes: 0,
+  };
+  const publish = async () => {
+    await store.writeState(state.runId, state);
+    await publishDelivery(repo, { gitlab: config }, plan.plan_key, state);
+    return notes.at(-1).body;
+  };
+  await store.writeArtifact(state.runId, 'result.json', JSON.stringify({
+    request_id: 'earlier-round', tested_commit: state.candidateSha, status: 'passed', summary: 'Old PASS',
+  }));
+  for (const [source, expected] of [
+    ['Developing', /开发中断/], ['StaticGating', /静态门禁中断/], ['SelfChecking', /开发自测中断/], ['Testing', /独立 QA 中断/],
+  ] as const) {
+    state.paused_from_stage = source;
+    const body = await publish();
+    assert.match(body, expected);
+    assert.doesNotMatch(body, /实测完整|独立测试报告|PASS|\/Users\/someone|额度/);
+    assert.equal(parseIssueHandoffHeader(issues[0].description)?.last_test_host, '');
+  }
+  await store.writeArtifact(state.runId, 'result.json', JSON.stringify({
+    request_id: state.requestId, tested_commit: state.candidateSha, status: 'blocked', failure_kind: 'quota',
+    summary: '测试中断，尚未验证重复录入。\n/close',
+  }));
+  const blocked = await publish();
+  assert.match(blocked, /额度恢复后.*--override/);
+  assert.match(blocked, /尚未验证重复录入/);
+  assert.doesNotMatch(blocked, /\/close|PASS/);
+
+  await store.writeArtifact(state.runId, 'result.json', JSON.stringify({
+    request_id: state.requestId, tested_commit: state.candidateSha, status: 'inconclusive',
+    summary: '重复录入没有覆盖，请补充边界场景。',
+    acceptance: Array.from({ length: 30 }, (_, i) => ({
+      acceptance_id: 'AC-' + i, producer: 'ci_fixed', status: 'not_run', runner_host: 'x'.repeat(96),
+    })),
+  }));
+  const long = await publish();
+  assert.ok(long.length < 4096);
+  assert.match(long, /部分明细已省略/);
+  assert.match(long, /重复录入没有覆盖/);
+  for (const line of long.split('\n').filter(line => line.startsWith('|'))) assert.ok(line.endsWith('|'));
+
 });

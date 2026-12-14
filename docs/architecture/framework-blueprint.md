@@ -1,6 +1,33 @@
 # 通用多 Agent 框架架构蓝图
 
-本文收录 v3.0 终审的架构、11 张 Mermaid 图、目标目录与关键契约。目标结构涵盖后续里程碑，实施范围和验收以[现行执行计划](../plans/active-v0-execution-plan.md)为准。定稿取舍见 [ADR-001](../decisions/ADR-001-core-decisions.md) 与增量演进 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)，原始签字版见 [v3.0 终审计划](../plans/2026-12-06-final-execution-plan-v3.md)。
+从[版本索引](../README.md)查当前候选、发布点和验证结果。下方 v3.0 正文保留原始设计和目标目录，部分目标跨越多个里程碑。历史取舍见 [ADR-001](../decisions/ADR-001-core-decisions.md) 与 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)，历史范围见 [V0 执行计划](../plans/active-v0-execution-plan.md)和 [v3.0 签字版](../plans/2026-12-06-final-execution-plan-v3.md)。
+
+## 当前实现与候选增量
+
+截至 `bd5377c`，同一项目由总控发起、确定性引擎推进。GitLab 堆叠 MR 允许上游待合入时准备下游分支。它仍要按依赖核验合入顺序，队列的连续执行也不等于多个写入者同时抢单。
+
+[fw-v0.4.6 方案](../plans/fw-v0.4.6.md)沿用设计与执行分层、单调度器、隔离工作树、独立验收和人工合并。变化集中在四个接缝。
+
+| 接缝 | 候选设计 | 保留的约束 |
+| --- | --- | --- |
+| 配置 → 执行 | 按角色选择客户端、模型与可选推理强度，展示请求来源 | 保留每个角色的工具、主机、执行与环境边界，配置选择无法证明供应商实际路由 |
+| 开发 → QA | 可选交接文字解释业务与复测入口，引擎提供版本与检查事实 | 文字不会改变证据、状态或授权，QA 独立形成结论 |
+| QA → 返修或合入 | 固定检查和验收逐项核实，失败原因随当前候选交给修复者 | 旧结果不能替代新版本验收，测试修复与产品修复的写域分开 |
+| 引擎 → GitLab | 区分运行中断、测试结论、合入与后续环境验收 | 设计版本、开发起点、测试候选、合入版本和环境制品各有来源，按项目风险决定是否补充整批验证 |
+
+[fw-v0.4.7](../plans/fw-v0.4.7.md) 继续沿用以上分层。项目可给执行目标绑定一个已登记的隔离环境，新任务选择位置时随目标解析。个人 SSH 身份留在调用端，项目保留取码、执行入口及验收责任。远端按任务选择必检命令，保留默认检查。交接使用稳定的信息结构与自然语言说明，输出和证据分离。参见[团队接入](../advanced-reference.md#team-qa)。
+
+[fw-v0.4.8](../plans/fw-v0.4.8.md) 在 QA 必检队列前增加可选的[构建选择](../advanced-reference.md#build-checks)。引擎比较锁定基线与候选的 Git 差异，按所选执行目标的目录或文件规则追加构建，再执行原有必检。项目维护受信命令及运行环境。浏览器入口分别留证，复用原有 QA、返修和人工确认流程。示例业务仓 的临时数据库、文档渲染和浏览器安装属于 215 的项目配置。
+
+[fw-v0.4.9](../plans/fw-v0.4.9.md) 沿用相同的命令派发与回执校验机制。[集成验证指南](../advanced-reference.md#integration-checks)按业务风险选择实测范围。示例业务仓 在受保护的验证入口登记定期开票专项，隔离数据库、浏览器与测试身份由项目维护，现有项目无需增加配置文件。
+
+[fw-v0.4.10](../plans/fw-v0.4.10.md) 保留原有调度和审批阶段。GitLab 项目配置了 `post_merge_stage` 时，本地运行结束后任务仍待环境实测。关单时核对[验收人提交的批次记录](../advanced-reference.md#deployment-evidence)和已合入的 QA 候选，在一次 Issue 更新中保存本单验收结果、更新标签并关闭。没有环境阶段的项目保持原流程。[交接快照](../advanced-reference.md#handoff-snapshot)从本轮运行记录生成，供跨工作区查找原始依据，授权和当前任务状态仍由原流程判断。
+
+[fw-v0.4.11](../plans/fw-v0.4.11.md) 在同一调度目录内按 GitLab 项目和 Issue 互斥交付，保留对当前候选的授权只读复验。独立 QA 默认按序检查，GitLab CI 目标可用 [parallel_checks](../advanced-reference.md#parallel-checks) 指定已隔离的相邻固定检查，最多两路。已配置环境验收的项目可校验部署作业是否包含本单落地提交。实际运行版本和业务结果仍须现场确认。
+
+[fw-v0.4.12](../plans/fw-v0.4.12.md) 继续使用原有角色、检查目标与环境。按模型验证强度，真实 QA 探测只在显式请求时运行。单项审批可以[复用原 Issue](../advanced-reference.md#issue-intake)。GitLab CI 可[锁定验证分支提交](../advanced-reference.md#ci-identity)，结合环境构建标识核验作业。已核实归属、MR 和候选的交付可更新一条 QA 摘要，按需附上本次作业的截图目录。合并条件仍由原有证据和审批流程决定。
+
+## v3.0 及 ADR-002 历史基线
 
 > **当前架构演进增补（相对下方 v3.0 终审基线，详见 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)）**：
 > 1. **顶层对话总控层**：新增第 7、8 套双宿主 Skill——[project-orchestrator](../../.agents/skills/project-orchestrator/SKILL.md)（结合 [AGENTS.md](../../AGENTS.md) 默认自动路由，分流新功能与 `bug_fix` 快捷流、纯人话汇报）与 [project-ops](../../.agents/skills/project-ops/SKILL.md)。

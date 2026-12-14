@@ -31,11 +31,13 @@ export class ClaudeAdapter implements AgentAdapter {
     if (request.runtime.args?.length) throw new Error('Claude uses fixed arguments; use GenericCli for a custom launcher');
     const writable = request.toolProfile.allowed_tools.includes('workspace-write') ? await nativeWriteAllowed(request) : false;
     const tools = writable ? ['Read', 'Edit', 'Write', 'Glob', 'Grep'] : request.toolProfile.allowed_tools;
-    const env = await claudeProviderEnv();
+    const env = await claudeProviderEnv() ?? (request.effort ? { ...process.env } : undefined);
+    if (env && request.effort) delete env.CLAUDE_CODE_EFFORT_LEVEL;
     return runNative(request, () => ({
       args: [
         '--print', '--restricted', '--strict-mcp-config', '--no-chrome', ...(retain ? [] : ['--no-session-persistence']),
         '--disable-slash-commands', ...(writable ? ['--permission-mode', 'acceptEdits'] : []),
+        ...(request.effort ? ['--effort', request.effort] : []),
         '--tools', tools.join(','), '--model', request.model, '--output-format', 'stream-json', '--verbose'
       ],
       stdin: request.prompt, env, from: 'stdout'

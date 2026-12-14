@@ -7,14 +7,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { readRemoteIntent, runRemoteIntent, type RemoteIntentObservation } from '../dist/engine/dispatcher.js';
-import { GitLabCIExecutor } from '../dist/executors/gitlab-ci.js';
+import { remoteCheck } from '../dist/cli/workflows.js';
+import { GitLabCIExecutor, screenshotLink } from '../dist/executors/gitlab-ci.js';
 import type { ExecutionRequest, GitLabCiTarget, RemoteStatus } from '../src/executors/interface.ts';
 
 const sha = 'a'.repeat(40);
-const ref = 'workflow-verify';
+const ref = 'workflow/verify';
+const refSha = 'b'.repeat(40);
 const secret = 'glpat-this_is_a_mock_secret_only';
 const tokenEnv = 'WORKFLOW_CI_MOCK_UNUSED_CREDENTIAL';
-const prefix = '/api/v4/projects/group%2Fproject/';
 const defaultArtifacts = [
   { path: 'workflow/receipt.json', level: 1 },
   { path: 'workflow/failure.txt', level: 2 },
@@ -23,24 +24,32 @@ const defaultArtifacts = [
   { path: 'workflow/binary.bin', level: 3 },
 ] as const;
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, projectId: string | number = 'group%2Fproject') {
+  const prefix = '/api/v4/projects/' + projectId + '/';
   assert.equal(process.env[tokenEnv], undefined);
   const projectRoot = await mkdtemp(join(tmpdir(), 'workflow-gitlab-ci-'));
   t.after(() => rm(projectRoot, { recursive: true, force: true }));
   const state = {
+    preflights: 0, branchSha: refSha, pipelineSha: refSha as string | undefined, listingSha: refSha,
+    jobSha: refSha, jobStatus: '', marker: '', project: 'group/project',
     triggered: 0, status: 'running', exitCode: 0, responseSha: sha, discoveryError: false, hidden: false,
     buildId: undefined as string | undefined, commandId: 'verify',
     cancellations: [] as string[], variables: [] as { key: string; value: string }[], read: [] as string[],
   };
   const errors: unknown[] = [];
   const json = (res: ServerResponse, body: unknown) => res.setHeader('content-type', 'application/json').end(JSON.stringify(body));
-  const pipeline = () => ({ id: 41, ref, status: state.status, sha: 'b'.repeat(40) });
+  const pipeline = () => ({ id: 41, ref, status: state.status, sha: state.pipelineSha });
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url!, 'http://127.0.0.1');
-      assert.ok(url.pathname.startsWith(prefix), url.pathname);
       assert.equal(req.headers['private-token'], undefined);
+      if (projectId === 7 && url.pathname === '/api/v4/projects/7') return json(res, { id: 7, path_with_namespace: state.project });
+      assert.ok(url.pathname.startsWith(prefix), url.pathname);
       const path = url.pathname.slice(prefix.length);
+      if (path === 'repository/branches/' + encodeURIComponent(ref)) {
+        state.preflights++;
+        return json(res, { name: ref, commit: { id: state.branchSha } });
+      }
       if (req.method === 'POST' && path === 'pipeline') {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
@@ -62,19 +71,20 @@ async function setup(t: TestContext) {
         assert.equal(url.searchParams.get('ref'), ref);
         assert.equal(url.searchParams.get('source'), 'api');
         if (state.discoveryError) return res.writeHead(503).end(secret);
-        return json(res, state.triggered && !state.hidden ? [pipeline()] : []);
+        return json(res, state.triggered && !state.hidden ? [{ ...pipeline(), sha: state.listingSha }] : []);
       }
       if (path === 'pipelines/41' && !state.hidden) return json(res, pipeline());
       if (path === 'pipelines/41/variables') return json(res, state.variables);
       if (path === 'pipelines/41/jobs') {
         return json(res, [
-          { id: 57, name: 'workflow-verify', status: state.status, pipeline: { id: 41 } },
+          { id: 57, name: 'workflow-verify', status: state.jobStatus || state.status, pipeline: { id: 41, sha: state.jobSha } },
           { id: 58, name: 'unrelated', status: 'success', pipeline: { id: 41 } },
         ]);
       }
       if (path.startsWith('jobs/57/artifacts/')) {
         const artifact = path.slice('jobs/57/artifacts/'.length);
         state.read.push(artifact);
+        if (artifact === 'workflow/screenshots.txt' && state.marker) return res.end(state.marker);
         if (artifact === 'workflow/receipt.json') return json(res, {
           candidate_sha: state.responseSha, client_request_id: state.variables[1]?.value,
           verify_command_id: state.commandId, build_id: state.buildId, exit_code: state.exitCode,
@@ -103,7 +113,7 @@ async function setup(t: TestContext) {
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
   const target: GitLabCiTarget = {
-    kind: 'gitlab-ci', api_base_url: 'http://127.0.0.1:' + address.port, project_id: 'group%2Fproject',
+    kind: 'gitlab-ci', api_base_url: 'http://127.0.0.1:' + address.port, project_id: projectId,
     token_env: tokenEnv, ref, job_name: 'workflow-verify', artifact_paths: [...defaultArtifacts],
   };
   const request: ExecutionRequest = {
@@ -148,6 +158,7 @@ test('GitLab CI triggers a controlled pipeline, checks exact job receipt, and ca
   const direct = await executor.execute({ ...request, clientRequestId: 'other-request' });
   assert.equal(direct.exitCode, 0);
   assert.equal(direct.jobId, '57');
+  assert.equal(state.preflights, 0);
   assert.equal(state.triggered, 1);
 });
 
@@ -228,4 +239,99 @@ test('GitLab CI fetches only allowlisted artifact tiers, redacts text, and refus
   t.after(() => rm(redirected, { recursive: true, force: true }));
   await symlink(join(request.projectRoot, 'workflow'), join(redirected, 'workflow'), 'junction');
   await assert.rejects(executor.downloadArtifacts('57', redirected, 1), /artifact directory/);
+});
+
+test('pinned CI checks the branch before sending, the created pipeline and both restore paths', async t => {
+  const { request, state, target } = await setup(t);
+  for (const expected_ref_sha of ['HEAD', refSha.toUpperCase(), refSha + '\n', 'a'.repeat(39)]) {
+    assert.throws(() => new GitLabCIExecutor({ ...target, expected_ref_sha }), /Invalid GitLab CI/);
+  }
+  const executor = new GitLabCIExecutor({ ...target, expected_ref_sha: refSha });
+  assert.equal((await executor.start(request)).state, 'unknown');
+  request.expectedBuildId = 'custom-environment';
+  state.branchSha = sha;
+  assert.equal((await executor.start(request)).state, 'unknown');
+  assert.equal(state.triggered, 0);
+  state.branchSha = refSha;
+  state.pipelineSha = sha;
+  assert.equal((await executor.start(request)).state, 'unknown');
+  assert.equal(state.triggered, 1);
+  assert.equal(await executor.cancel(request, '41'), false);
+  for (const observed of [sha, undefined]) {
+    state.pipelineSha = observed;
+    assert.equal((await executor.query(request, '41')).state, 'unknown');
+    assert.equal((await executor.query(request)).state, 'unknown');
+  }
+  state.pipelineSha = refSha;
+  state.listingSha = sha;
+  assert.equal((await executor.query(request)).state, 'unknown');
+  state.listingSha = refSha;
+  state.jobSha = sha;
+  assert.equal((await executor.query(request)).state, 'unknown');
+  state.jobSha = refSha;
+  assert.equal((await executor.query(request)).state, 'running');
+  state.status = 'success';
+  for (const build of [undefined, '', 'other']) {
+    state.buildId = build;
+    assert.equal((await executor.query(request, '41')).state, 'unknown');
+    assert.equal((await executor.query(request)).state, 'unknown');
+  }
+  state.buildId = request.expectedBuildId;
+  state.jobStatus = 'failed';
+  assert.equal((await executor.query(request)).state, 'unknown');
+  state.jobStatus = 'success';
+  assert.equal((await executor.execute(request)).refSha, refSha);
+  assert.equal(state.triggered, 1);
+});
+
+test('pinned CI resumes a completed intent only when its original job still matches', async t => {
+  const { request, state, target } = await setup(t);
+  const executor = new GitLabCIExecutor({ ...target, expected_ref_sha: refSha });
+  state.status = 'success';
+  request.expectedBuildId = state.buildId = 'verified';
+  const check = () => remoteCheck(request.projectRoot, 'resume', executor, request, {
+    ...request, commandId: 'verify', stage: 'Testing', resumePaused: true,
+  });
+  state.branchSha = sha;
+  await assert.rejects(check, /branch SHA/);
+  assert.equal(state.triggered, 0);
+  state.branchSha = refSha;
+  assert.equal((await check()).refSha, refSha);
+  assert.equal((await check()).jobId, '57');
+  state.buildId = undefined;
+  await assert.rejects(check, /Saved GitLab CI receipt/);
+  state.buildId = 'verified';
+  state.pipelineSha = sha;
+  await assert.rejects(check, /Saved GitLab CI receipt/);
+  assert.equal(state.triggered, 1);
+  assert.equal(state.preflights, 2);
+});
+
+test('screenshot browser links use only the configured project, command and exact export marker', async t => {
+  const { state, target } = await setup(t);
+  const enabled = { ...target, screenshot_checks: ['browser'] };
+  assert.throws(() => new GitLabCIExecutor({ ...target, screenshot_checks: ['https://elsewhere'] }));
+  assert.equal(await screenshotLink(target, 'browser', '57'), undefined);
+  assert.equal(await screenshotLink(enabled, 'verify', '57'), undefined);
+  assert.equal(await screenshotLink(enabled, 'browser', '57/../58'), undefined);
+  assert.deepEqual(state.read, []);
+  for (const marker of ['', 'SCREENSHOTS_EXPORTED=0', 'SCREENSHOTS_EXPORTED=1\nhttps://elsewhere', 'A'.repeat(129)]) {
+    state.marker = marker;
+    assert.equal(await screenshotLink(enabled, 'browser', '57'), undefined);
+  }
+  state.marker = 'SCREENSHOTS_EXPORTED=1\n';
+  const link = target.api_base_url + '/group/project/-/jobs/57/artifacts/browse/workflow/screenshots/';
+  assert.equal(await screenshotLink({ ...enabled, api_base_url: target.api_base_url + '/api/v4/' }, 'browser', '57'), link);
+  assert.deepEqual(new Set(state.read), new Set(['workflow/screenshots.txt']));
+});
+
+test('numeric project screenshot links resolve the trusted project namespace', async t => {
+  const { state, target } = await setup(t, 7);
+  const enabled = { ...target, screenshot_checks: ['browser'] };
+  state.marker = 'SCREENSHOTS_EXPORTED=1\n';
+  const link = target.api_base_url + '/group/project/-/jobs/57/artifacts/browse/workflow/screenshots/';
+  assert.equal(await screenshotLink(enabled, 'browser', '57'), link);
+  state.project = '../redirect/path';
+  assert.equal(await screenshotLink(enabled, 'browser', '57'), undefined);
+  assert.deepEqual(new Set(state.read), new Set(['workflow/screenshots.txt']));
 });

@@ -4,9 +4,11 @@ import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { probeQa } from './probe-qa.js';
 import { createAgentAdapter, probeRuntime } from '../adapters/index.js';
+import { optionError, runtimeAdvice } from '../adapters/options.js';
 import { environmentSecrets, redactText, runProcess } from '../adapters/process-tree.js';
-import { assertAgentHost, defaultGlobalConfig, exampleAgentsPath, loadConfig, readData, type AgentConfig } from '../config/loader.js';
+import { assertAgentHost, defaultGlobalConfig, exampleAgentsPath, loadConfig, quotaAdvice, readData, type AgentConfig } from '../config/loader.js';
 import { type ContractName, validateContract } from '../contracts/validator.js';
 import { buildPrompt } from '../engine/prompt-builder.js';
 import { FileStateStore, transcriptSink } from '../engine/store.js';
@@ -24,14 +26,16 @@ import { gitlabCli } from './gitlab.js';
 import { lifecycle } from './lifecycle.js';
 import { ops } from './ops.js';
 
-const usage = `agent-workflow doctor [--project DIR] [--global FILE] [--override FILE] [--check-remote]
+const usage = `agent-workflow --version
+agent-workflow doctor [--project DIR] [--global FILE] [--override FILE] [--check-remote] [--probe-qa]
 agent-workflow validate CONTRACT FILE
 agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix] [--orca-bot NAME [--project DIR]]
 agent-workflow init DIR [--dry-run] [--minimal]
 agent-workflow sync DIR [--dry-run]
 agent-workflow migrate --cleanup-legacy [--project DIR] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]
 agent-workflow gitlab bootstrap|next|branches|close [--project DIR] [--run [--drain]]
-agent-workflow approve [--request FILE] | --merge --run ID [--close]
+agent-workflow approve [--request FILE] [--brief] [--issue IID (--preview | --issue-digest HEX)]
+agent-workflow approve --merge --run ID [--close]
 agent-workflow submit --run ID --commit SHA
 agent-workflow dispatch --once [--plan-key KEY | --recipe FILE] [--notes FILE] [--project DIR]
 agent-workflow run test --request FILE [--plan-key KEY | --recipe FILE]
@@ -48,6 +52,11 @@ const configOptions = {
   global: { type: 'string' },
   override: { type: 'string' },
 } as const;
+
+async function frameworkVersion(): Promise<string> {
+  const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'));
+  return `fw-v${pkg.version}`;
+}
 
 function selectExecutor(target: ExecutionTarget): ExecutionAdapter {
   switch (target.kind) {
@@ -90,19 +99,71 @@ async function probeRemoteTargets(config: AgentConfig, cwd: string): Promise<{ o
   return { ok: results.every(r => r.ok), lines: ['Remote check:', ...results.map(r => r.line)] };
 }
 
+function showRoles({ config, sources }: Awaited<ReturnType<typeof loadConfig>>): boolean {
+  const secrets = environmentSecrets();
+  const show = (value: string) => console.log(redactText(value, secrets));
+  const gl = config.gitlab;
+  if (gl) show(`业务项目 ${gl.project_id} · 默认基线 ${gl.base_branch ?? '按任务确定'} · 默认目标分支 ${gl.target_branch ?? '按任务确定'}`);
+  else console.log('本地项目，未配置 GitLab 工单');
+  show(`调度机 ${config.dispatcher_host} · 本机 ${hostname()}`);
+  if (gl) console.log('GitLab 调度 · --drain 顺序处理，--max-tasks 限制任务总数。');
+  console.log('角色请求（模型别名对应的后端及实际推理强度未知）');
+  let valid = true;
+  for (const role of ['dev', 'qa', 'fix']) {
+    const name = config.profiles[role] ? role : role === 'fix' ? 'dev' : config.default_profile;
+    const profile = config.profiles[name];
+    if (!profile) { console.log(`${role}: 未配置`); continue; }
+    const { runtime, model, effort } = profile;
+    const spec = config.runtimes[runtime]!, tools = config.tool_profiles[profile.tool_profile]!.allowed_tools;
+    const source = { ...(role === 'fix' ? sources.get('dev') : {}), ...sources.get(name) };
+    const via = !sources.has(name) || role !== name ? ` 继承 ${sources.has(name) ? name : 'dev'}` : '';
+    const disabled = role === 'fix' && config.auto_fix === false;
+    const issue = optionError(spec, effort, tools, model) ?? (role === 'qa' && (profile.persist_session ||
+      tools.some(tool => !['Read', 'Glob', 'Grep'].includes(tool))) ? 'QA requires a read-only tool profile and a fresh session' : '');
+    if (issue && !disabled) valid = false;
+    const label = `${role}: ${runtime}:${model} (${spec.kind}) effort=${effort ?? '客户端默认'}${via}${disabled ? ' 自动返修已关闭' : ''}`;
+    const origin = `runtime=${source.runtime}, model=${source.model}${effort || source.effort === 'override' ? `, effort=${source.effort}` : ''}`;
+    const agent = config.agent_hosts[profile.agent_host]!;
+    const target = config.execution_targets[profile.execution_target]!;
+    show(`${label} 来源 [${origin}]${issue ? ` 不支持：${issue}` : ''}`);
+    show(`  模型主机 ${profile.agent_host} (${agent.host ?? '本机'}) · 检查 ${profile.execution_target} (${target.kind}) · 环境 ${profile.environment_target}`);
+    if (role === 'qa') {
+      const checks = target.kind === 'gitlab-ci' ? target.parallel_checks : undefined;
+      show(`  QA 固定检查 · ${checks?.length ? '相邻命令最多 2 路并行 · parallel_checks ' + checks.join(', ') : '串行'}`);
+    }
+  }
+  console.log('已登记执行目标（仅配置，未运行测试）');
+  for (const [id, target] of Object.entries(config.execution_targets)) {
+    const ci = target.kind === 'gitlab-ci' ? ` · 验证项目 ${target.project_id} · 验证分支 ${target.ref} · 作业 ${target.job_name}` : '';
+    show(`  ${id} (${target.kind}) · ${target.environment_target ? '绑定环境 ' + target.environment_target : '环境按角色配置'}${ci}`);
+  }
+  console.log('单次选择用 --override FILE，文件内容如 qa: { where: 目标名 }。未绑定环境时请核对角色的 environment_target。');
+  if (['local', 'ssh', 'gitlab-ci'].some(alias => Object.hasOwn(config.execution_targets, alias))) {
+    console.log('目标名与 local、ssh 或 gitlab-ci 简写重名时，用 profiles: { qa: { execution_target: 目标名 } } 指定原名。');
+  }
+  console.log('--check-remote 仅探测已登记的远端连接与入口，实际验收以候选版本的测试回执为准。');
+  return valid;
+}
+
 async function doctor(argv: string[]): Promise<number> {
-  const { values } = parseArgs({ args: argv, options: { ...configOptions, 'check-remote': { type: 'boolean' } } });
+  const { values } = parseArgs({ args: argv, options: { ...configOptions, 'check-remote': { type: 'boolean' }, 'probe-qa': { type: 'boolean' } } });
+  console.log(`agent-workflow ${await frameworkVersion()}`);
   const cwd = resolve(values.project ?? '.');
+  let rolesValid = true;
   let runtimes: Record<string, RuntimeSpec>, keepSkills: string[] | undefined, loadedConfig: AgentConfig | undefined;
-  if (values.project || values.global || values.override || values['check-remote']) {
+  if (values.project || values.global || values.override || values['check-remote'] || values['probe-qa']) {
     try {
-      ({ config: loadedConfig } = await loadConfig({ projectRoot: cwd, globalPath: values.global, overridePath: values.override }));
+      const loaded = await loadConfig({ projectRoot: cwd, globalPath: values.global, overridePath: values.override });
+      loadedConfig = loaded.config;
+      rolesValid = showRoles(loaded);
       runtimes = loadedConfig.runtimes;
       keepSkills = loadedConfig.keep_skills;
     } catch (error) {
       const hasGlobal = await lstat(defaultGlobalConfig().path).then(() => true, () => false);
       const hasAgents = await lstat(join(cwd, '.workflow/agents.yaml')).then(() => true, () => false);
-      if (values['check-remote'] || values.global || values.override || hasGlobal || hasAgents ||
+      const project = await readData(join(cwd, '.workflow/project.yaml'), true);
+      const hasRoles = project && ['profiles', 'dev', 'qa', 'fix'].some(key => Object.hasOwn(Object(project), key));
+      if (values['probe-qa'] || values['check-remote'] || values.global || values.override || hasGlobal || hasAgents || hasRoles ||
           !(error instanceof Error) || !error.message.startsWith('Invalid agent-config:')) {
         throw error;
       }
@@ -113,24 +174,31 @@ async function doctor(argv: string[]): Promise<number> {
     ({ runtimes } = await readData(exampleAgentsPath) as { runtimes: Record<string, RuntimeSpec> });
   }
   console.log(`Node ${process.version} (${process.platform}/${process.arch})`);
-  const checks = await Promise.all(Object.entries(runtimes).map(async ([name, runtime]) => ({
-    name, runtime, result: await probeRuntime(runtime, cwd),
-  })));
-  for (const { name, runtime, result } of checks) {
-    const label = runtime.kind === 'mock' ? 'fixture' : result.available ? 'help/version OK' : 'unavailable';
-    console.log(`${name}: ${label} (${result.detail})`);
+  if (values['probe-qa'] && loadedConfig) {
+    console.log('QA 只读客户端探测可能消耗模型额度，仅使用临时合成文件，不代表项目验收。');
+    const result = rolesValid ? await probeQa(loadedConfig, cwd) : { ok: false, detail: '角色配置无效，未发起请求。' };
+    console.log(`QA probe: ${result.ok ? 'OK' : 'FAIL'} (${result.detail})`);
+    if (!result.ok) return 1;
+  } else {
+    const checks = await Promise.all(Object.entries(runtimes).map(async ([name, runtime]) => ({
+      name, runtime, result: await probeRuntime(runtime, cwd),
+    })));
+    for (const { name, runtime, result } of checks) {
+      const label = runtime.kind === 'mock' ? 'fixture' : result.available ? 'help/version OK' : 'unavailable';
+      console.log(redactText(`${name}: ${label} (${result.detail})`, environmentSecrets()));
+    }
+    console.log('Help/version checks do not verify sign-in, model access, or File-Out.');
   }
-  console.log('Help/version checks do not verify sign-in, model access, or File-Out.');
   if (values.project) {
     const legacy = await inspectLegacy(cwd, { keepSkills });
     for (const line of formatLegacyDoctorWarning(legacy, values.project)) console.log(line);
   }
   if (values['check-remote'] && loadedConfig) {
     const remote = await probeRemoteTargets(loadedConfig, cwd);
-    for (const line of remote.lines) console.log(line);
+    for (const line of remote.lines) console.log(redactText(line, environmentSecrets()));
     if (!remote.ok) return 1;
   }
-  return 0;
+  return rolesValid ? 0 : 1;
 }
 
 async function run(argv: string[]): Promise<number> {
@@ -206,7 +274,8 @@ async function run(argv: string[]): Promise<number> {
   try {
     if (values.check) {
       const executor = selectExecutor(target);
-      const request = { projectRoot: cwd, commandId: values.check, candidateSha, clientRequestId: requestId, timeoutMs };
+      const request = { projectRoot: cwd, commandId: values.check, candidateSha, clientRequestId: requestId, timeoutMs,
+        expectedBuildId: environment.expected_build_id };
       const result = executor instanceof SSHExecutor || executor instanceof GitLabCIExecutor
         ? await remoteCheck(cwd, runId, executor, request, { ...request, stage: 'SelfChecking' })
         : await executor.execute(request);
@@ -219,13 +288,17 @@ async function run(argv: string[]): Promise<number> {
     const adapter = createAgentAdapter(runtime.kind);
     const transcript = transcriptSink(store, runId);
     const result = await adapter.run({
-      runtime, model: profile.model, toolProfile: tools, prompt: prompt!, cwd, outputPath, timeoutMs,
+      runtime, model: profile.model, effort: profile.effort, toolProfile: tools,
+      ...(profileName === 'qa' ? { stage: 'test', persistSession: profile.persist_session } : {}),
+      prompt: prompt!, cwd, outputPath, timeoutMs,
       mockFileOut: values.fixture ? await readFile(values.fixture, 'utf8') : undefined,
       onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
     }).finally(transcript.flush);
     sessionId = result.sessionId;
     if (result.exitCode !== 0 || !result.fileOut) {
-      const detail = result.timedOut ? 'timed out' : result.stderr.trim() || result.stdout.trim() || 'no File-Out result';
+      if (result.quotaExceeded) throw new Error(quotaAdvice(config, profileName));
+      if (result.runtimeFailure) throw new Error(runtimeAdvice[result.runtimeFailure]);
+      const detail = result.timedOut ? 'timed out' : 'no File-Out result';
       throw new Error(`${runtime.kind} exit ${result.exitCode ?? 'unavailable'}: ${detail}`);
     }
     if (redactText(result.fileOut, environmentSecrets()) !== result.fileOut) {
@@ -258,6 +331,7 @@ async function run(argv: string[]): Promise<number> {
 }
 
 async function main([command, ...argv]: string[]): Promise<number> {
+  if (command === '--version') { console.log(await frameworkVersion()); return 0; }
   if (!command || command === '--help') {
     console.log(usage);
     return 0;

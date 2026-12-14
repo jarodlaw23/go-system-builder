@@ -19,13 +19,15 @@
 - 文件名命中 `/(issue|bug|fix|bugfix|pr|ticket)-?\d+|\d{8}/i` 属命名失败（未来门禁 `exit 1`）。
 - 删除既有测试文件、新增 `.skip` / `.only` / `t.Skip`，或无合法依据删改弱原有断言，触发红线（未来门禁 `exit 2`，`PausedRedline`）。
 - 规格确需调整断言时，提供锚定已批准设计变更的 `test_diff_justification`，交人工裁决。
-- QA 发现缺口时独立记录。产品失败按 `product_defect` 在授权业务路径修复，测试缺陷按 `test_defect` 限 `tests/`。
+- QA 发现缺口时独立记录。产品失败按 `product_defect` 在授权业务路径修复。
+- `test_defect` 只能修改本轮授权路径内可识别的测试文件或夹具，例如根目录 `tests/` 下的既有夹具、`web/test/` 下的 `*.spec.ts` 和同包的 `*_test.go`。禁改规则优先，严禁修改生产代码。
 - 禁止为迁就实际输出降低断言、把失败改为跳过或在同一次返修中混改产品和测试以制造通过。
 - 修复和人工提交后的新 SHA 重新核对静态门禁与受影响 AC。旧 SHA 证据不能替代复验。
 
 ## 独立验收
 
 - 从新会话对照批准 AC、候选 SHA、Build ID 与脱敏证据。开发自测只作为已有证据输入。
+- 浏览器回归、Ego 探索和独立 CDP 诊断分别留证。注明测试环境、候选版本、模拟或真实接口、操作与观察结果。Playwright 结果不能代替另两项的实测。
 - 漏测时用白名单里的脚本或用例 ID 补测同一 `candidate_sha`，归属为 `qa_supplement`。
 - 每条必测 AC 记录 `acceptance_id`、`executed`、`status`、`producer`、`runner_host`、`actual_runtime`、`actual_model`、`evidence_ref`。
 - 证据归属可为 `dev_self_check`、`ci_fixed`、`qa_supplement`。逐条核实证据存在且 `tested_commit` 与候选相同。

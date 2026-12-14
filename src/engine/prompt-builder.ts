@@ -6,6 +6,7 @@ import { git, gitDiffEntries, isSha, readBlob } from '../integrations/git.js';
 import type { TaskSpec } from '../integrations/task-backend.js';
 import type { WorkflowTask } from '../types/index.js';
 import type { DesignApproval } from './gates.js';
+import { deliveryClientId, type DeliveryState } from './runner-delivery.js';
 import { routeDesign } from './router.js';
 import type { FileStateStore } from './store.js';
 
@@ -130,13 +131,14 @@ async function loadCompoundSolutions(repo: string, task: TaskSpec, secrets: read
     const keywords = [...new Set([
       ...task.risks, ...pathTokens, ...(task.title ?? '').split(/[\s,.;:/\\()\[\]{}<>]+/),
     ].map(w => w.trim().toLowerCase()).filter(w => w.length >= 2))];
+    if (!keywords.length) return [];
     const hits: { path: string; content: string; score: number }[] = [];
     for (const file of files) {
       const body = await readLocalMarkdown(file.full);
       if (!body) continue;
       const hay = `${file.rel}\n${body}`.toLowerCase();
-      const score = keywords.length ? keywords.reduce((n, kw) => n + (hay.includes(kw) ? 1 : 0), 0) : 1;
-      if (score > 0 || files.length <= 2) hits.push({ path: file.rel, content: safePromptText(body, secrets), score });
+      const score = keywords.reduce((n, kw) => n + (hay.includes(kw) ? 1 : 0), 0);
+      if (score > 0) hits.push({ path: file.rel, content: safePromptText(body, secrets), score });
     }
     hits.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
     const selected: { path: string; content: string }[] = [];
@@ -152,16 +154,19 @@ async function loadCompoundSolutions(repo: string, task: TaskSpec, secrets: read
 }
 
 async function buildFailureDossier(
-  repo: string, runId: string, store: FileStateStore, secrets: readonly string[],
+  { repo, runId, store, candidateSha }: StageContextOptions, secrets: readonly string[],
 ): Promise<StageContextPack['failure_dossier']> {
+  const state = await store.readState<DeliveryState>(runId);
+  if (!state?.requestId || state.candidateSha !== candidateSha) return;
   const dossier: NonNullable<StageContextPack['failure_dossier']> = {};
   try {
-    const rawResult = await store.readArtifact(runId, 'result.json');
+    const rawResult = state.editKind !== 'self_check' && await store.readArtifact(runId, 'result.json');
     if (rawResult) {
       const parsed = JSON.parse(rawResult) as {
-        status?: string; failure_kind?: string; summary?: string;
+        status?: string; failure_kind?: string; summary?: string; tested_commit?: string; request_id?: string;
         acceptance?: { acceptance_id?: string; status?: string; evidence_ref?: string | null }[];
       };
+      if (parsed.tested_commit !== candidateSha || parsed.request_id !== state.requestId) return;
       const failedAcc = Array.isArray(parsed.acceptance)
         ? parsed.acceptance.filter(a => a?.status && a.status !== 'passed').slice(0, 12) : [];
       dossier.previous_result = {
@@ -174,7 +179,8 @@ async function buildFailureDossier(
   } catch { /* ignore unreadable prior result */ }
   try {
     const dir = join(repo, '.agent-runtime', 'runs', runId);
-    const files = (await readdir(dir)).filter(name => /^(?:fixed|supplement)-.*\.json$/i.test(name)).sort();
+    const selected = state.editKind === 'self_check' ? /^self-/ : /^(?:fixed|supplement)-/;
+    const files = (await readdir(dir)).filter(name => selected.test(name) && name.endsWith('.json')).sort();
     const failedChecks: NonNullable<StageContextPack['failure_dossier']>['failed_checks'] = [];
     let budget = 6_000;
     for (const file of files) {
@@ -182,24 +188,32 @@ async function buildFailureDossier(
       const body = await store.readArtifact(runId, file);
       if (!body) continue;
       const parsed = JSON.parse(body) as {
-        commandId?: string; exitCode?: unknown; exit_code?: unknown; stderr?: unknown; stdout?: unknown;
+        candidateSha?: string; clientRequestId?: string; command_id?: string; commandId?: string; exitCode?: unknown; exit_code?: unknown; stderr?: unknown; stdout?: unknown;
       };
+      const command = parsed.command_id ?? parsed.commandId;
+      const stage = file.startsWith('self-') ? 'SelfChecking' : file.startsWith('fixed-') ? 'ReadyForTest' : 'Testing';
+      if (!command || parsed.candidateSha !== candidateSha ||
+          parsed.clientRequestId !== deliveryClientId(state.requestId, stage, command)) continue;
       const code = typeof parsed.exitCode === 'number' ? parsed.exitCode
         : typeof parsed.exit_code === 'number' ? parsed.exit_code : 0;
       if (code === 0) continue;
       const stderrText = typeof parsed.stderr === 'string' && parsed.stderr.trim()
-        ? safePromptText(parsed.stderr.slice(-1500), secrets, Math.min(2_000, budget)) : undefined;
+        ? clipUtf8(safePromptText(parsed.stderr, secrets).slice(-1500), Math.min(2_000, budget)) : undefined;
       const stdoutText = typeof parsed.stdout === 'string' && parsed.stdout.trim()
-        ? safePromptText(parsed.stdout.slice(-1500), secrets, Math.min(2_000, budget)) : undefined;
+        ? clipUtf8(safePromptText(parsed.stdout, secrets).slice(-1500), Math.min(2_000, budget)) : undefined;
       const entry = {
         evidence_ref: file,
-        ...(parsed.commandId ? { command_id: parsed.commandId } : {}),
+        command_id: command,
         exit_code: code,
         ...(stderrText ? { stderr_tail: stderrText } : {}),
         ...(stdoutText ? { stdout_tail: stdoutText } : {}),
       };
       budget -= Buffer.byteLength(JSON.stringify(entry));
       failedChecks.push(entry);
+      if (stage === 'SelfChecking') {
+        dossier.previous_result = { status: 'failed', failure_kind: 'self_check',
+          summary: stderrText || stdoutText || `${command} exited with code ${code}` };
+      }
     }
     if (failedChecks.length) dossier.failed_checks = failedChecks;
   } catch { /* ignore unreadable check receipts */ }
@@ -272,7 +286,7 @@ export async function assembleStageContext(options: StageContextOptions): Promis
   }
 
   if (options.stage === 'fix') {
-    const dossier = await buildFailureDossier(options.repo, options.runId, options.store, secrets);
+    const dossier = await buildFailureDossier(options, secrets);
     if (dossier) pack.failure_dossier = dossier;
   } else if (options.stage === 'test') {
     let changedFiles: { path: string; status: string }[] = [], diffText = '';

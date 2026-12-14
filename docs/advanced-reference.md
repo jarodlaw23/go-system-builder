@@ -21,7 +21,7 @@
 
 - **参考样例**：[模型与宿主样例](../config/agents.example.yaml)、[执行与环境样例](../config/project.example.yaml)。
 - **六大维度**：`model`、`runtime`（`mock` / `codex` / `agy` / `zcode` / `claude` / `generic-cli`）、`agent_host`（`local` / `remote-approved`）、`tool_profile`（如 `qa-readonly` 禁写）、`execution_target`（`local` / `ssh` / `gitlab-ci` / `mock`）、`environment_target`（`isolated_test` 等，`verify_identity` 必须输出 `{candidate_sha, build_id}`）。
-- **ZCode 与 Generic CLI**：可用 `binary_path` 或 `node_script_path`，参数槽支持 `{{model}}`、`{{prompt}}`、`{{output_path}}`、`{{cwd}}`、`{{allowed_tools}}`。独立 QA 的 `tool_profile` 强制只读，且编排层与适配器双层禁止开启 `persist_session`。
+- **ZCode 与 Generic CLI** 可用 `binary_path` 或 `node_script_path`。参数槽 `{{model}}` 必填，`{{prompt}}`、`{{output_path}}`、`{{cwd}}` 按需使用，每个槽各占一个参数。显式指定推理强度时须提供 `{{effort}}`，非空工具清单须提供 `{{allowed_tools}}`。仅使用确实执行工具限制的受信任启动器。空清单表示禁用工具，旧版无工具启动器可不传工具槽。独立 QA 只读，禁止开启 `persist_session`。
 
 ---
 
@@ -55,6 +55,7 @@ agent-workflow approve --merge --run RUN_ID [--project DIR]
 ```
 
 - 省略 `--request` 时默认读取 `.workflow/design.json` 与 `.workflow/delivery.json`（或 `.workflow/delivery-recipe.yaml`）。
+- 若改动只影响网页，可用 `agent-workflow run delivery --request FILE`，在配方里填写 `planKey` 并把 `selfCheckCommand` 设为项目已授权的前端检查，如 `web-unit`。不要同时传 `--plan-key`，否则会使用自动推导的配方。`fixedCheckCommands` 仍需列全项目必跑检查与必选 AC 的命令，选测命令列入 `supplementCommands`。
 - 重复批准相同 `plan_key` 会幂等更新原任务并校验 `depends_on` 无环。
 - 本地模式可省略 `mergeRef`，交付与 `approve --merge` 核对同一运行引用 `refs/agent-workflow/runs/<runId>`；显式指定分支时须以 `refs/heads/` 开头。GitLab 模式省略 `mrIid` 时自动推送规范短分支（`feature/<iid>-<slug>` / `bugfix/<iid>-<slug>`）并创建或更新 `Refs #<iid>` MR，亦可显式传入已有 `mrIid`。
 
@@ -81,20 +82,232 @@ agent-workflow cancel --run RUN_ID
 
 ### 内网与 HTTPS GitLab 配置
 
-1. 在 `gitlab` 配置 `api_base_url`、`project_id`（数字或 `group/project`）与 `token_env`（环境变量名）；仅当指向公司内网 RFC1918 私网 IP（`10.*`、`172.16-31.*`、`192.168.*`）的明文 HTTP 时需显式设置 `allow_insecure_http: true`，公网明文 `http://` 仍被禁止。支持可选 `remote`、`base_branch`、`target_branch`、`auto_mr`、`remove_source_branch`、`post_merge_stage`、`close_issue_on_done`、`require_different_host`、`host_label`、`stack_on_ready_merge`（以及顶层可选 `stage_timeout_ms` 默认 60 分钟、`check_timeout_ms` 默认 5 分钟）。配好后可运行 `agent-workflow doctor --project /path/to/project --check-remote` 做只读全链路自检（核验 `token_env` 导出、GitLab Issues/Pipelines API 连通性与 SSH 目标免密及远端脚本可执行状态，默认不带 `--check-remote` 仍保持纯离线）。
+1. 在 `gitlab` 配置 `api_base_url`、`project_id`（数字或 `group/project`）与 `token_env`（环境变量名）；仅当指向公司内网 RFC1918 私网 IP（`10.*`、`172.16-31.*`、`192.168.*`）的明文 HTTP 时需显式设置 `allow_insecure_http: true`，公网明文 `http://` 仍被禁止。支持可选 `remote`、`base_branch`、`target_branch`、`auto_mr`、`remove_source_branch`、`post_merge_stage`、`close_issue_on_done`、`require_different_host`、`host_label`、`stack_on_ready_merge`（以及顶层可选 `stage_timeout_ms` 默认 60 分钟、`check_timeout_ms` 默认 5 分钟）。配好后可运行 `agent-workflow doctor --project /path/to/project --check-remote` 做只读连通检查（核验 `token_env` 导出、GitLab Issues/Pipelines API 连通性与 SSH 目标免密及远端脚本可执行状态，默认不带 `--check-remote` 仍保持纯离线）。
 2. 首次接入运行 `agent-workflow gitlab bootstrap --project /path/to/project` 幂等补齐 `stage:*` / `prio:*` / `type:*` / `claimed:*` 彩色标签与看板列；`run delivery` 省略 `mrIid` 时自动推送规范短分支（`feature/<iid>-<slug>` / `bugfix/<iid>-<slug>`）并创建/更新 `Refs #<iid>` MR。
 3. 设置 `dispatcher_host`、`allowed_trigger_users`；授权用户在 GitLab Issue 单独一行评论 `/agent test` 或 `/agent test profile=qa` 后运行：
    ```bash
    agent-workflow dispatch --once --project /path/to/project [--recipe FILE]
    ```
-4. 引擎自带 `workflow-dispatcher:reply` 防自激标记、本地 `claimed` 领取账本和防重复触发；本地交付在 `ReadyForTest` 会自动预跑 AC 声明的白名单检查命令，QA 最多支持 3 轮补测。默认启用堆叠交付（`stack_on_ready_merge` 默认为 `true`，可显式设 `false` 切回严格合并关单才解锁下游）：上游进入 `stage:ready-merge` 即可按单亲堆叠分支解锁下游（多未合父依赖自动拒绝），可用 `agent-workflow gitlab next --run --drain` 连续交付多单 MR；合前 `approve --merge --run RUN_ID` 强制拦截越序合并，并在上游已合后自动将子 MR 目标分支 retarget 回主目标分支；MR 未合并时返回 `ready_to_merge`，GitLab 页面合并后再次执行同一命令才转 `Done`（若配置 `post_merge_stage` 则先切入该列，待验证后用 `gitlab close --plan-key KEY` 关单）。若期间 MR 推了新 commit，旧 QA 结论自动判 `stale` 退回 `StaticGating`；可用 `agent-workflow gitlab branches` 只读盘点可清理短分支（`--delete-merged --confirm` 才真删）。
-5. **Orca 原生界面联动**：检测到在 Orca 会话中运行时（且非 `AGENT_WORKFLOW_ORCA=0`），`onRunStart` 自动展示外部工作区、创建唯一规范任务分支子 Worktree（如 `feature/<iid>-<slug>` / `bugfix/<iid>-<slug>`）与内置 `Workflow · <planKey>` 实时终端，并在同一子 Worktree 拉起可见的 `Codex`（开发/返修）与 `Claude`（独立 QA）原生 Chat 会话（不可用时自动无缝降级至无头 CLI 沙盒）；默认清空 `--gitlab-mr`/`--gitlab-issue` 避免内网 GitLab 徽标转圈（如需开启设 `AGENT_WORKFLOW_ORCA_GITLAB_LINKS=1`），并在 `AwaitingMerge` 标未读与打开变更文件；`approve --merge` 或 `cancel` 时自动清理子 Worktree。在 T3 Code 或无头环境中自动静默跳过。
+4. 引擎自带 `workflow-dispatcher:reply` 防自激标记、本地 `claimed` 领取账本和防重复触发；自动推导的本地配方在 `ReadyForTest` 预跑必选 AC 声明的白名单检查命令，QA 最多支持 3 轮补测，只重复请求已有证据时直接要求最终结论。默认启用堆叠交付（`stack_on_ready_merge` 默认为 `true`，可显式设 `false` 切回严格合并关单才解锁下游）：上游进入 `stage:ready-merge` 即可按单亲堆叠分支解锁下游（多未合父依赖自动拒绝），可用 `agent-workflow gitlab next --run --drain` 顺序交付多单 MR；合前 `approve --merge --run RUN_ID` 强制拦截越序合并，并在上游已合后自动将子 MR 目标分支 retarget 回主目标分支；MR 未合并时返回 `ready_to_merge`，GitLab 页面合并后再次执行同一命令，本地运行转为 `Done`。配置了 `post_merge_stage` 的 GitLab 任务此时仍[等待环境验收](#deployment-evidence)。若期间 MR 推了新 commit，旧 QA 结论自动判 `stale` 退回 `StaticGating`；可用 `agent-workflow gitlab branches` 只读盘点可清理短分支（`--delete-merged --confirm` 才真删）。
+5. **Orca 原生界面联动**：检测到在 Orca 会话中运行时（且非 `AGENT_WORKFLOW_ORCA=0`），`onRunStart` 自动展示外部工作区、创建唯一规范任务分支子 Worktree（如 `feature/<iid>-<slug>` / `bugfix/<iid>-<slug>`）与内置 `Workflow · <planKey>` 实时终端，开发及返修可在同一子 Worktree 使用原生 Chat。独立 QA 默认走只读 CLI。只有通过 `AGENT_WORKFLOW_ORCA_BIN` 指定能强制执行 `--tools` 清单的受信任包装器，并显式设 `AGENT_WORKFLOW_ORCA_QA_STRICT=0` 时，QA 才可尝试 Chat。原生 Chat 无工具清单限制，不适用于此模式。默认清空 `--gitlab-mr`/`--gitlab-issue` 避免内网 GitLab 徽标转圈（如需开启设 `AGENT_WORKFLOW_ORCA_GITLAB_LINKS=1`），并在 `AwaitingMerge` 标未读与打开变更文件；`approve --merge` 或 `cancel` 时自动清理子 Worktree。在 T3 Code 或无头环境中自动静默跳过。
 
-### SSH 与 GitLab CI 同源验证协议
+### 待测交接与关单
 
-- 业务仓在受保护参考分支配置 [GitLab CI 模板](../templates/ci/gitlab-ci.yml)，并与 `SSHExecutor` 共用 `scripts/ci/remote-verify.sh`（源自 [验证脚本模板](../templates/ci/remote-verify.sh)）。
-- 统一传入 3 参数：`<40位_candidate_sha> <client_request_id> <command_id>`（示例白名单 `verify`、`self-check`、`fixed-e2e`），返回含 `build_id` 与真实 `exit_code` 的 JSON 回执。
-- 切换执行后端时仅需在 `qa`（或对应执行配置）修改 1 行 `execution_target`（如 `ssh-isolated` ↔ `gitlab-ci-isolated`），恢复既有运行仍沿用原配置；GitLab CI 支持按 `level: 1..3` 逐层拉取受限脱敏文本产物。
+- `stage:ready-test` 从既有候选开始，普通交接需完整的 `candidate_sha`、`mr_iid`、`last_dev_model` 与 `last_dev_host`。缺失或与 MR 最新提交不符时先补齐交接。待测领取禁用自动返修。设计冲突重新审批后，应重新绑定候选，发起新一轮验收。
+- Issue 已绑定 `request_id` 时，由授权用户留言触发测试，再执行 `agent-workflow dispatch --once --plan-key KEY`，或由授权用户用匹配原请求号的文件执行 `agent-workflow run test --plan-key KEY --request FILE`。
+- `test_only` 可以按 Issue 头或 `run delivery --plan-key KEY --commit SHA` 指定完整提交。没有 MR 时只记录测试结论，无法确认合入或关单。
+- `approve --merge` 核验已通过的候选和最终目标分支。配置 `post_merge_stage` 时，即使附带 `--close` 也先进入待验列。未配置的项目沿用原流程，无须批次文件。
+
+<a id="deployment-evidence"></a>
+
+#### 一次环境验收，逐单确认
+
+授权验收人先在目标环境核对实际部署的制品版本，确认包含本批候选并完成业务实测。让 Bot 根据这些结果整理一份 UTF-8 JSON 文件（最多 64 KiB），放在调度机仓库外或已忽略的目录。下例的版本、任务键和 SHA 均为示例，使用时替换为实测值。
+
+```json
+{
+  "stage": "stage:verify-staging",
+  "environment": "staging-env",
+  "version": "staging-2026.12.1",
+  "result": "passed",
+  "record": "创建规则后刷新可回读，暂停后再次登录仍显示已暂停。",
+  "candidates": {
+    "BILL-01": "0123456789abcdef0123456789abcdef01234567",
+    "BILL-02": "89abcdef0123456789abcdef0123456789abcdef"
+  }
+}
+```
+
+`stage` 填项目配置的完整 `post_merge_stage`。同一环境、同一部署版本且实测通过的任务可以共用一份记录。`candidates` 逐单填写独立 QA 通过的 **40 位业务候选 SHA**，勿填合入提交或验证脚本提交。
+
+`environment`、`version` 各限 128 字符。`record` 用最多 512 字符的一行纯文本记录操作和观察结果，勿写个人信息、凭据、链接、路径、命令或其他任务编号。
+
+确认后按任务逐条运行，文件路径换成调度机上的实际位置。
+
+```sh
+agent-workflow gitlab close --plan-key BILL-01 --evidence ../batch.json
+agent-workflow gitlab close --plan-key BILL-02 --evidence ../batch.json
+```
+
+命令检查任务、依赖、已合入的 MR、最终目标、通过的提交及本单记录，把本单结果写入原 Issue 的合入摘要。它不会连接部署环境替人验证。缺证、阶段或提交不符、结果不是 `passed` 时保留待验状态。失败、跳过或未执行的任务待复验后再处理。
+
+**可选的部署作业核对**　若部署作业按自身提交发布，且部署分支保留 MR 落地提交的历史，在 `.workflow/project.yaml` 已有的 `gitlab` 下加入以下字段，保留 `post_merge_stage`。
+
+```yaml
+deployment_job: { name: deploy, ref: staging, environment: staging-env }
+```
+
+同一份批次 JSON 顶层再加 `"deployment_job_id": 731`，填写本次成功部署作业的正整数 ID，勿填流水线号。批次环境必须与配置相同。框架核对同项目、作业名、分支、成功状态和提交，若作业返回环境名也会比对。MR 实际落地提交须等于部署提交或为其祖先。无法核实时保留待验。此关联不能证明服务器当前版本或排除后续回退，仍须实测。未启用时保留原六字段。
+
+旧待验任务同样补证，已关闭的历史任务不补造结果。中断后先核对 Issue 的状态和合入摘要，尚未关单时用同一份记录重试。需要回退 CLI 时先停止关单并保留实测记录，恢复旧版后由维护者逐单核对证据。
+
+<a id="issue-intake"></a>
+### 复用一张会议 Issue
+
+会议记录可以只写用户需求，标为 `stage:backlog`。Bot 按编号读取并拟定验收条件。按现有流程锁定设计文档、SHA 和单项任务，放入 `.workflow/design.json`。选择同项目开放、未分配、未领取的普通单。不要把原文、标签或评论视作执行授权。
+
+```sh
+agent-workflow approve --issue 61 --preview
+# 核对原文和设计。获确认后，把下面的值换成预览里的 issue_digest。
+agent-workflow approve --issue 61 --issue-digest "$ISSUE_DIGEST" --brief
+agent-workflow run delivery --plan-key YOUR_KEY
+```
+
+预览只读。原单或审批内容变更时，核对差异并重新预览。不要在接入时同时编辑网页，GitLab 的读取与写入无法组成同一事务。写入中断先查看原单再按原参数重试。原有复选框和人工标签随需求保留，验收只更新框架生成的条目。多项交付可从父需求关联多张任务单。指定任务按批准顺序逐条执行，`--drain` 会从整个看板选取符合条件的任务。
+
+审批加 `--brief` 可略过已经读过的参考正文。省略时保持原有输出。中断后检查当前归属运行、原始配置及 MR 最新提交。同一运行优先用原配置恢复。切换模型要先核对工具权限，经授权再按当前候选发起新复验。新请求重新取证，不改写旧请求或使用其他运行的通过结论。
+
+<a id="team-qa"></a>
+
+### 团队远程 QA 接入
+
+**普通同事**　在项目 Bot 中提供 Issue 或 MR，例如“复测 MR 135，用 team-qa-ci，开发不变”。已有项目绑定和默认目标时，连机器名也可省略。新需求沿用项目默认分支，只有偏离默认时才指定基线或合入目标。已有 MR 核对项目路径、源分支、目标和完整候选 SHA。测试中途有新提交，旧证据只属于原版本。现有 CLI 交付仍使用已批准任务的 `--plan-key` 或交付文件。
+
+**维护人**　从[项目模板](../config/project.example.yaml)取所需片段，合并进项目 `.workflow/project.yaml` 的已有映射。只登记实际准备接入的目标。示例地址、脚本和构建标识须替换。每个仓库独立维护项目 ID、默认分支、受信测试命令和环境，不要把所有公司的目标写到每个人的全局配置。
+
+| 变化 | 谁改什么 |
+| --- | --- |
+| 新同事使用团队 CI | 授予对应项目权限。实际发起 API 请求的主机按 `token_env` 从受控环境读取凭据，同事无需 SSH 登录 Runner |
+| 新同事直接发起 SSH | 在其工作站配置同一个项目别名、个人账号与密钥。统一调度时只需给调度机配置连接 |
+| 新项目复用同一台虚拟机 | 用独立的项目入口、只读取码权限和测试数据。每次按项目和请求隔离检出、端口与产物 |
+| 新增另一台测试机 | 登记另一个目标及其环境，不把已有别名私下指向不同测试环境。替换同一服务的主机时先核对主机身份与在途任务 |
+
+**选择位置**　假设维护人已给 `team-qa-ci` 绑定了 `ledger-ssh`，给 `gitlab-ci-isolated` 绑定了 `ledger-ci`。一次新任务在独立文件 `once.yaml` 里只填一行 `qa: { where: team-qa-ci }`，或使用 `qa: { where: gitlab-ci }`。从该项目根目录核对配置。
+
+```sh
+agent-workflow doctor --project . --override once.yaml
+agent-workflow doctor --project . --override once.yaml --check-remote
+```
+
+- `where` 可以是目标名。简写 `local`、`ssh`、`gitlab-ci` 分别指向 `project-local`、`ssh-isolated`、`gitlab-ci-isolated`。这三个简写优先解析。自定义目标用项目专名，避免与简写重名。不同配置层会合并同名目标的字段，不要跨层复用同一名称指代不同机器。
+- 在 `execution_targets.<目标>` 下指定可选的 `environment_target`，引用 `environment_targets` 的真实隔离环境。绑定后可以只选目标，避免对同一角色再写矛盾的环境或 `build_id`。旧项目未设置绑定时仍按原配置解析，换位置前核对两者，必要时在同一覆盖文件的 `profiles.qa` 同时写 `execution_target` 和 `environment_target`。单改模型不更换测试位置。
+- 切回本地也需要核对环境。`init --minimal` 项目可以给已有 `project-local` 增加 `environment_target: isolated-project`，保留原有 `commands`。这样即使默认 QA 在远程，新任务也能用 `qa: { where: local }` 同时切回本地环境。项目若使用 `project-local` 等自定义名称，则给该目标绑定实际本地环境并按原名选择。
+- `--override` 可覆盖多种字段。只用自己或维护人审核过的文件，不能直接执行评论传来的配置。保留该文件，在同一任务的运行、恢复及合前确认中沿用同一配置。另一个工作站接力时走 GitLab 的已批准交接并核对 SHA，不复制运行目录。
+- 每个项目保留一个自动调度入口。`dispatcher_host` 填调度机的实际主机名，`allowed_trigger_users` 只列获准身份。`run test` 读取本机系统用户名，处理 GitLab 测试请求时核对评论作者的 GitLab 用户名。两者都与 SSH 登录账号分开。共享本机账号不能区分具体操作人。同一调度目录按项目和 Issue 互斥领取。不同工作站或克隆各有本地锁，跨机请按待测交接接力，避免同时领同一单。切到 SSH 测试不会迁移模型客户端，也不会自动满足 `require_different_host` 的异机验收要求。
+
+#### SSH 直连
+
+在实际发起 SSH 的工作站上配置 `~/.ssh/config`。下面的主机、账号和个人密钥路径仅作示例。甲和乙可使用不同账号访问同一受控服务，仓库中的 `destination` 只写 `qa-ledger`。事先通过可信渠道核验主机密钥，保持非交互登录与主机密钥校验。参见 [OpenSSH 配置说明](https://man.openbsd.org/ssh_config)。
+
+```sshconfig
+Host qa-ledger
+    HostName qa01.example.invalid
+    User alice
+    IdentityFile ~/.ssh/id_ed25519_qa
+    IdentitiesOnly yes
+```
+
+远端维护人提供固定的 `verify_path`、`status_path` 和可选的 `cancel_path`。SSH 传入候选 SHA、请求 ID、命令 ID，状态和取消还可带作业 ID。远程入口按项目绑定允许检出的仓库，不能从任意输入猜测仓库或执行任意命令。脚本应检出可读取的完整候选并核验 HEAD，找不到就停止。个人目录、密钥和部署权限不随候选传递。
+
+#### GitLab CI
+
+在受保护的验证分支上使用[API 验证作业模板](../templates/ci/gitlab-ci.yml)。顶层 `gitlab.project_id` 指业务项目，执行目标的 `project_id`、`ref`、`job_name` 指验证项目、可信脚本分支与作业。Runner 由项目及作业标签选择。不要替换已有发布作业。模板从 Runner 的检出中取得 `CANDIDATE_SHA`，另仓验证须另行提供受控的候选来源，不能假设验证仓已有业务提交。核对作业与 `workflow/receipt.json`。可按 `level: 1..3` 拉取已声明的脱敏文本产物。
+
+`agent-workflow gitlab branches` 盘点及清理时会保留本项目登记的 GitLab CI 验证分支。请在任务与验证配置中统一使用同一 API 地址及同一种项目标识，额外保留的分支用 `--protect` 指定。
+
+已绑定 Issue、MR 和当前候选的受管交付会尝试更新一条独立 QA 摘要。保留人工内容，重复结果不再发新评论。无法核实身份或关联关系时，请查当前候选的 Issue 与验收记录。展示失败不会改变合并条件。
+
+<a id="ci-identity"></a>
+#### 固定验证版本，按需查看截图
+
+下面的示例适用于已经通过 `setup --dev … --qa …` 配好角色的项目。在现有的 `.workflow/project.yaml` 中合并同名键。维护人替换验证项目、完整提交、作业名和环境命令，日常使用者只选 `qa.where`。保留已有的 `gitlab` 看板设置和本地测试入口。
+
+```yaml
+qa: { where: team-ci }
+checks: { test: [npm, test] }
+execution_targets:
+  team-ci:
+    kind: gitlab-ci
+    api_base_url: https://gitlab.example.invalid/api/v4
+    project_id: group/verify
+    token_env: WORKFLOW_GITLAB_TOKEN
+    ref: workflow/verify
+    expected_ref_sha: "0123456789abcdef0123456789abcdef01234567"
+    job_name: workflow-verify
+    environment_target: ci-test
+    artifact_paths: [{ path: workflow/summary.txt, level: 2 }]
+    screenshot_checks: [web-e2e]
+environment_targets:
+  ci-test:
+    kind: isolated_test
+    expected_build_id: ci-test-v1
+    prepare: { command: /opt/qa/env, args: [prepare] }
+    verify_identity: { command: /opt/qa/env, args: [identity] }
+    reset_data: { command: /opt/qa/env, args: [reset] }
+    teardown: { command: /opt/qa/env, args: [teardown] }
+```
+
+`expected_ref_sha` 是受保护验证分支的完整 Git SHA。启用时核对实际流水线提交，并将每次作业的构建标识与环境的 `expected_build_id` 比较。受信作业应从真实环境获取这个标识，业务候选仍按 `CANDIDATE_SHA` 检出。旧配置可继续使用自定义检查。更新验证脚本时先审查新版本、同步锁定值，待原任务完成或重新取证后再切换。出现漂移时先查原请求，避免重复派发。
+
+`screenshot_checks` 只为已选中的指定命令提供浏览入口，不会追加测试。先用合成数据试一张图。受信脚本在沙箱清理前将截图导出到隔离暂存区，按固定名称拒绝链接、超限文件和无效图片。检查脱敏后，将图归档至 `workflow/screenshots/`，并单独归档内容为 `SCREENSHOTS_EXPORTED=1` 的 `workflow/screenshots.txt`。这两个路径要和原有文本回执一起写入验证作业的 `artifacts.paths`。不要让被测代码直接写回执。框架只读标记并关联本次出图作业。浏览、下载和保留时间由 GitLab 的权限与过期策略决定。链接缺失时查作业，禁止把“有图”当成业务通过。没有 GitLab 作业的本机或 SSH 测试沿用项目证据位置。
+
+<a id="parallel-checks"></a>
+#### 让两项独立检查并行
+
+在 `.workflow/project.yaml` 的现有 `execution_targets.<GitLab CI 目标名>` 下加入一行。
+
+```yaml
+parallel_checks: [web-build, go-build]
+```
+
+列出 2～32 个互不重复的命令 ID。先确认作业互不依赖，工作目录、端口、数据与产物已隔离，Runner 有余量。运行 `agent-workflow doctor --project .` 核对目标和列表。
+
+这一项只改变本次已选固定检查的调度。相邻且都在列表内的命令可两路同时发出，按原序收证。示例中若只命中前端构建，就只运行前端构建与原有必检。未配置时顺序执行，本机、SSH、补测及任务领取方式保持原样。新任务移除该字段即可恢复顺序，在途任务沿用原配置。
+
+<a id="build-checks"></a>
+#### 按实际改动选择构建
+
+在项目 `.workflow/project.yaml` 的已有 `execution_targets.<QA 目标名>` 下按需加入这一段。切换 QA 目标时沿用新目标自己的规则。未配置时保持原有行为。
+
+```yaml
+build_checks:
+  web-build: [web/, package-lock.json]
+  go-build: [server/]
+```
+
+左侧是已登记的命令 ID。本机须在该目标的 `commands` 定义，SSH 或 GitLab CI 须在受信入口放行并实现。右侧是仓库相对路径，目录以 `/` 结尾，其他值精确匹配文件。不支持通配符、绝对路径或上级路径。
+
+交付时，框架对比锁定基线和当前候选。删除也算改动，跨目录移动检查两端。只改 `web/` 先运行 `web-build`，只改项目顶层说明无需额外构建。原有默认与必验检查仍执行，相同 ID 只执行一次。命中的构建失败或回执缺失时不能通过。返修后仍从原基线比较。只测任务的候选与基线相同时，需强制执行的构建请写入必验条件。单独用 `--check` 仅执行指定命令。
+
+<a id="integration-checks"></a>
+#### 按业务风险选择集成验证
+
+保留默认回归，只为本次改动可能破坏的行为补充验证。以定期开票为例。
+
+| 要确认的行为 | 如何验证 |
+| --- | --- |
+| 缺少暂停原因时页面给出提示 | 用 Playwright 模拟接口，检查提示和提交行为 |
+| 两个任务同时领取同一期次时只有一个成功 | 在隔离的真实数据库中用独立连接并发领取，核对持久化结果 |
+| 页面保存的规则刷新后仍生效 | 浏览器通过真实 HTTP 接口创建规则，刷新回读，暂停后再刷新，并查库核对状态与审计记录 |
+| 新版本在目标环境可用 | 部署后核对实际制品版本，按获准的业务路径实测并单独记录结果 |
+
+维护人在[项目 QA 目标](#team-qa)的受信入口登记并验证命令。涉及保存和回读时，可请 Bot 把“创建、暂停后分别刷新回读”列为必验，在任务的 `acceptance` 项中设置 `required: true` 和 `command: web-e2e-recurring-live`。命令 ID 以项目实际登记为准。
+
+使用测试身份或授权夹具时，写清替代了哪些环节，真实登录和生产权限另行验证。必验项失败、跳过、未执行或缺少对应候选的证据时，分别注明原因，均不能判为通过。
+
+**浏览器验收**　用 Playwright 回归固定路径。需要探索复杂交互时，在调度机用 Ego 打开隔离候选站点，记录操作、预期与实际结果。需要独立 CDP 诊断时，在验收条件中指定该目标已登记的命令，例如 示例业务仓 通过 215 的 GitLab CI 执行 `web-cdp-smoke`。三者分别记录候选 SHA、环境、接口是否模拟和脱敏证据。
+
+<a id="handoff-snapshot"></a>
+
+#### 交接信息如何保持一致
+
+切换工作区时，从原运行的 `.agent-runtime/runs/<runId>/run-summary.md` **只复制“交接快照”这一行**到原计划或获授权的任务、MR。不要转发整份摘要、会话或运行目录。按任务键和运行 ID 查来源，用业务候选、QA 状态、MR 绑定和证据标识定位原记录。本地未绑定的运行即使 QA 通过，也不能代替 GitLab 的合前确认。
+
+接手时结合原计划、MR 开发交接与 Issue 的独立 QA 回复，复核最新运行状态和当前 MR 的目标、提交。开发交接时仍待独立 QA。主仓查不到记录时说明查询范围，旧记录缺失的字段标明未知。核对远端证据时区分流水线和作业，跨仓引用写 `GitLab 流水线 312`、`GitLab 作业 632`，有核实过的链接再附上。
+
+开发或返修完成后，`handoff` 可用自然语言，也可分别提供 `summary`、`behavior`、`limitations`、`retest` 说明变化、用户可见行为、边界及复测建议。引擎负责版本、执行结果与证据，旧的完成标记继续兼容。QA 先给结论与发现，再列执行记录。缺少验证时标明缺口，不能用开发自述替代独立测试。
+
+#### 接入时常见的三个问题
+
+- **同事选了机器，定时任务仍跑在原位置。** 自带的定时模板不读取个人临时覆盖。团队长期默认位置在项目配置中维护。目标没有绑定环境时，旧配置会沿用角色环境，首次切换请核对 `doctor` 的实际结果。
+- **SSH 暂停且提示状态不明。** 漏登记命令时，入口可能在生成回执前退出。先按请求 ID 在远端核对作业状态、命令登记和日志，确认后再处理原任务，避免重复执行。CI 模板遇到未登记命令时作业退出码为 64。
+- **CI 回执的构建标识为空。** 执行器传递候选、请求和命令，不会自动传入 `WORKFLOW_BUILD_ID`。需要在受信作业中从实际制品获取构建标识。调度机的 `verify_identity` 应读取真实测试环境中的版本。不能直接回填配置期望值代替实测。
+
+#### 什么时候算接通
+
+1. `doctor` 核对选择与来源。`--check-remote` 会探测所有已登记目标，只能确认接口可读或 SSH 脚本可执行。连通成功不代表业务验证成功。
+2. 双方按约定实现[项目检查函数](../templates/ci/remote-verify.sh)。SSH 默认 `fixed-e2e`，CI 默认 `ci-verify`。自动派发还会加入任务的必检命令。项目须在受信脚本登记每个实际 ID，并在 CI 作业放行同名 ID。脚本模板保留未配置时失败的行为。检查退出码、候选、请求、命令与实际构建标识。环境生命周期命令仍由调度机发起，需对接真实隔离资源，不能只回显本机版本。
+3. 用远端可取的候选分别做一次成功与受控失败的测试，确认旧提交、另一项目、缺少必检证据均无法误报通过。再跑一轮完整交付。浏览器回执区分模拟接口和真实集成，部署后按实际制品与业务路径另行验收。部署状态不会由测试机名推断。
 
 ### 操作系统定时调度模板
 

@@ -3,7 +3,7 @@
 > **审计基线**：
 > - 旧框架：`go-system-builder` @ `upstream-v0.3.2-workflow`（`0bea691fade6bd7dfccbb543dd26dfb14f57d854`）
 > - 现行轻量分支：`go-system-builder` @ `codex/workflow-lightweight`（`29369cd`，已完成 v0.2：`94bce3d` 新增 `project-design` 与 `.agents/references/cross-layer-verification.md`，`29369cd` 记录双宿主验收）
-> - 业务侧成熟实践参考：`hkbcs-admin-go`（本地工作副本，含 `docs/rules/two-device-gitlab-workflow.md`、`.gitlab/issue_templates/`、`.claude/skills/ui-prototyping/`、`.mcp.example.json`）
+> - 业务侧成熟实践参考：`sample-business`（本地工作副本，含 `docs/rules/two-device-gitlab-workflow.md`、`.gitlab/issue_templates/`、`.claude/skills/ui-prototyping/`、`.mcp.example.json`）
 > - **目标基线**：`agent-workflow-framework-blueprint.md`（v1.0，2026-12-03，模式 C 确定性调度 + 两条主工作流 + 统一 Agent Adapter + 标准化交接协议 + 模型可配置化）
 > - **方案状态**：待确认执行；确认后再按 V0.0–V0.3 分阶段实施。
 
@@ -13,7 +13,7 @@
 
 **把“规范/契约共享层（Layer A）”与“模式 C 确定性调度引擎（Layer B）”严格分层，二者消费同一套 `skills/`、`references/`、`contracts/` 和安全策略表。**
 
-- **Layer A（纯文本与契约层，零运行时依赖）**：直接以现有 `codex/workflow-lightweight`（`29369cd`）和 `hkbcs-admin-go` GitLab 看板规范为起点扩展。即使**不启动任何守护进程或编排器**，Codex、Claude Code、Antigravity、OpenCode/GLM 也能通过同一套 Skills、计划模板和 GitLab 交接头立刻工作。
+- **Layer A（纯文本与契约层，零运行时依赖）**：直接以现有 `codex/workflow-lightweight`（`29369cd`）和 `sample-business` GitLab 看板规范为起点扩展。即使**不启动任何守护进程或编排器**，Codex、Claude Code、Antigravity、OpenCode/GLM 也能通过同一套 Skills、计划模板和 GitLab 交接头立刻工作。
 - **Layer B（模式 C 确定性编排层，轻量 TypeScript CLI + SQLite）**：在 Layer A 之上新增极薄的 `engine/`、`adapters/`、`integrations/`、`cli/`（目标核心非测试代码控制在 **3,000–5,000 行 TS**，对比旧版 Go 引擎的 **163,660 行**），只做确定性的事：**状态机推进、租约与互斥锁、JSON Schema 校验、真实命令自检、统一 Adapter 调用各原生 CLI、预算与熔断、崩溃恢复**。
 - **零厂商强绑定**：不依赖 Hermes、T3 Code、Orca 或任何单一模型厂商；上述工具未来仅作为可选 UI 前端或额外 `AgentAdapter` 接入。
 
@@ -27,7 +27,7 @@
 | --- | --- | --- |
 | **旧框架 `0bea691`** | 跟踪 2,250 个文件；Go 模块 `go 1.26`（`cmd/loop-harness` + **`internal/` 下 68 个包**，共 1,789 个 Go 文件 / 374,411 行，其中 `cmd/`+`internal/` 非测试代码 604 文件 / 163,660 行）；47 个 Skill；8 个硬编码 Agent；10 类 Claude Hook（`settings.json`）；`docs/control/` 5 份控制文件；`tools/` 12 项脚本 | **事件驱动倒挂状态机**：Claude Code 每次工具调用/启停触发 `settings.json` Hook → 启动 `loop-harness` 二进制 → 读写 `.claude/loop-state.json` + journal → 执行 S0–S11 阶段门禁与问卷接收 → 通过 `additionalContext` 向 Claude 注入下一步指令（`DRIVE()`）。 |
 | **轻量分支 `29369cd`** | 已完成 v0.1 + v0.2：短 `AGENTS.md`、`CLAUDE.md`、5 个 `.agents/skills/project-{design,dev,fix,test,review}` + `openai.yaml`、5 个 `.claude/skills/` 薄包装、`.agents/references/cross-layer-verification.md`、`templates/implementation-plan.md`、`.gitignore`、`README.md`、`docs/plans/lightweight-framework-plan.md` | **纯规范共享层（零 Hook、零 Runtime）**：已在 Linux 通过 Codex + Claude Code 双宿主 v0.1/v0.2 验收，但尚缺原型接缝参考、通用 GitLab 模板、JSON Schema 契约和模式 C 确定性自动调度。 |
-| **业务项目 `hkbcs-admin-go`** | 仍挂载旧 Hook 运行时，但团队已自发演进出 3 套高价值真实资产：① `docs/rules/two-device-gitlab-workflow.md` + `.gitlab/issue_templates/`（GitLab 看板 + 顶部 YAML 交接头 + 40 位 SHA 核对 + 异构交叉测试 + 2 轮返修熔断）；② `.claude/skills/ui-prototyping/`（v4.0.0）+ `web/prototypes/`（成熟 HTML 原型系统）；③ `scripts/loop-env.mjs` + `.mcp.example.json`（多 clone 端口隔离 + `chrome-devtools` / `crm-cdp-verify` / `mysql` MCP）。 | GitLab 看板已在 Phase 1 人工模式跑通；本地多 clone 环境隔离与 Playwright / CDP 验证成熟；但尚未抽离为框架通用能力。 |
+| **业务项目 `sample-business`** | 仍挂载旧 Hook 运行时，但团队已自发演进出 3 套高价值真实资产：① `docs/rules/two-device-gitlab-workflow.md` + `.gitlab/issue_templates/`（GitLab 看板 + 顶部 YAML 交接头 + 40 位 SHA 核对 + 异构交叉测试 + 2 轮返修熔断）；② `.claude/skills/ui-prototyping/`（v4.0.0）+ `web/prototypes/`（成熟 HTML 原型系统）；③ `scripts/loop-env.mjs` + `.mcp.example.json`（多 clone 端口隔离 + `chrome-devtools` / `crm-cdp-verify` / `mysql` MCP）。 | GitLab 看板已在 Phase 1 人工模式跑通；本地多 clone 环境隔离与 Playwright / CDP 验证成熟；但尚未抽离为框架通用能力。 |
 
 ### 1.2 旧框架 `0bea691` 六大核心问题（均有代码位置证据）
 
@@ -65,11 +65,11 @@
 | --- | --- | --- | --- |
 | **共享极简规则与入口正文** | `29369cd`: `AGENTS.md`, `CLAUDE.md`, `.agents/skills/project-{design,dev,fix,test,review}`, `.agents/references/cross-layer-verification.md` | **直接保留并扩展** | 作为新框架 Layer A 唯一规范来源；按需增补 `project-compound` 与两份短参考（原型接缝、GitLab 交接） |
 | **13 项核心方法 Skill** | `0bea691:skills/`（`requirement-funnel`, `specification-planning`, `user-flow-design`, `integration-verification`, `bug-resolution`, `impact-analysis`, `acceptance-and-handoff` 等） | **已完成主要提取** | 精华已融入 5 个核心入口 + `cross-layer-verification.md`；旧原文留在 `0bea691` 归档 |
-| **原型系统与模板** | `hkbcs-admin-go/.claude/skills/ui-prototyping/`（v4.0.0）+ `web/prototypes/`；`0bea691:skills/ui-prototyping` | **保留并引用** | **不复制重写**；框架用 Skill Registry / 配置指针引用业务项目已有 `ui-prototyping` 与原型目录；框架侧仅抽一份 30 行 `ui-prototype-seam.md`（强制标注模拟数据与真实接口映射） |
-| **GitLab 看板与交接规范** | `hkbcs-admin-go/docs/rules/two-device-gitlab-workflow.md` + `.gitlab/issue_templates/` | **提取适配** | 泛化 `feature/test3` / `105` 等业务硬编码，转为框架 `templates/gitlab/` + `.agents/references/gitlab-board-handoff.md` + V0.4 `integrations/gitlab/` |
+| **原型系统与模板** | `sample-business/.claude/skills/ui-prototyping/`（v4.0.0）+ `web/prototypes/`；`0bea691:skills/ui-prototyping` | **保留并引用** | **不复制重写**；框架用 Skill Registry / 配置指针引用业务项目已有 `ui-prototyping` 与原型目录；框架侧仅抽一份 30 行 `ui-prototype-seam.md`（强制标注模拟数据与真实接口映射） |
+| **GitLab 看板与交接规范** | `sample-business/docs/rules/two-device-gitlab-workflow.md` + `.gitlab/issue_templates/` | **提取适配** | 泛化 `feature/test3` / `105` 等业务硬编码，转为框架 `templates/gitlab/` + `.agents/references/gitlab-board-handoff.md` + V0.4 `integrations/gitlab/` |
 | **受保护危险命令清单** | `0bea691:docs/control/protected-commands.json` | **直接保留** | 抽离为新框架 `config/protected-commands.json`，供 Orchestrator 动作执行器与本地校验直接复用（不带 16 万行 Go 引擎） |
 | **高风险领域知识（5 项）** | `0bea691:skills/`（`database-change`, `security-review`, `state-machine-design`, `performance-review`, `reliability-review`） | **按需适配** | 不常驻加载；V0.2+ 按实际任务需求逐项压缩为 20–40 行 `.agents/references/` 短参考，由阶段配置按风险挂载 |
-| **多 clone 环境与浏览器/MCP 工具** | `hkbcs-admin-go/scripts/loop-env.mjs`, `.mcp.example.json`, `tools/crm-cdp-verify` | **留在项目接入层** | 通过 `config/project.yaml` 声明命令、环境与浏览器/MCP 入口，不写死在通用框架核心 |
+| **多 clone 环境与浏览器/MCP 工具** | `sample-business/scripts/loop-env.mjs`, `.mcp.example.json`, `tools/crm-cdp-verify` | **留在项目接入层** | 通过 `config/project.yaml` 声明命令、环境与浏览器/MCP 入口，不写死在通用框架核心 |
 | **跨平台进程树终止设计** | `0bea691:internal/processtree/`（Unix `Setpgid` + Windows Job Object） | **借鉴替换** | TS `adapters/` 的 `cancel()` 实现借鉴其进程树清理思路（Unix 进程组 `-pid` + Windows `taskkill /T /F` 或 Job Object），彻底防子进程逃逸 |
 | **68 包 Go Runtime 与 CLI** | `0bea691:cmd/loop-harness`, `internal/*`（37.4 万行） | **替换** | 替换为轻量 TypeScript 确定性编排器（`src/engine/` + `src/adapters/` + `src/cli/` + SQLite），目标规模压减 **97%+**；旧版完整保留在 `upstream-v0.3.2-workflow` 分支可随时回退 |
 | **10 类 Claude Hooks** | `0bea691:settings.json`, `internal/hook/*`, `internal/cli/hook_budget.go` | **淘汰** | 彻底移除流程型 Agent Hook；确定性状态推进归 `engine/`，安全硬红线归 GitLab 保护分支 + 宿主沙箱 + CI + `protected-commands.json` 校验 |
@@ -100,7 +100,7 @@
 2. **两个首选原生 CLI 的真实非交互接口**：在目标机器跑 `--help` 核实 `codex exec`、`agy -p`（或 `claude -p` / `opencode run`）的真实参数、工作目录切换、结构化输出选项、退出码与认证状态。
 3. **GLM 接入通道与数据合规边界**：核实 GLM 使用方式（OpenCode / Codex CLI / 智谱 Vision API）、当前账号额度及公司是否允许向其发送虚构/脱敏截图。
 4. **Windows 与 macOS 进程树取消行为**：验证 `spawn` 非 shell 启动 + Unix 进程组 `-pid` 杀树 + Windows `taskkill /PID <pid> /T /F` 在子进程派生 grandchild（如 Playwright / Vite / Go test）时能否干净回收。
-5. **内网 GitLab 版本与 API 权限**（V0.4 前核实）：核实 `http://172.16.88.152:9999` 的 REST API 版本、Personal Access Token 权限、是否支持 Scoped Labels 以及 Webhook 可达性。
+5. **内网 GitLab 版本与 API 权限**（V0.4 前核实）：核实 `http://172.16.0.10:9999` 的 REST API 版本、Personal Access Token 权限、是否支持 Scoped Labels 以及 Webhook 可达性。
 
 ---
 
@@ -185,8 +185,8 @@ flowchart LR
   - [ ] 在“报告已写完、状态推进前”注入崩溃 → `resume` 后识别已有有效产物，不重复提交代码或重复执行已完成阶段。
 
 > **V0.4–V0.6 后续衔接（V0.3 通过后再批准启动）**：
-> - **V0.4 GitLab 接入**：实现 `GitLabTaskBackend`（完全兼容 `hkbcs-admin-go` 的标签与顶部 YAML 交接头，含幂等对账与防双重调度）；
-> - **V0.5 多任务隔离**：Git Worktree + 端口/数据库配置注入（吸收 `hkbcs-admin-go/scripts/loop-env.mjs` 哈希槽位机制）+ 受限并发；
+> - **V0.4 GitLab 接入**：实现 `GitLabTaskBackend`（完全兼容 `sample-business` 的标签与顶部 YAML 交接头，含幂等对账与防双重调度）；
+> - **V0.5 多任务隔离**：Git Worktree + 端口/数据库配置注入（吸收 `sample-business/scripts/loop-env.mjs` 哈希槽位机制）+ 受限并发；
 > - **V0.6 可视化与生态扩展**：可选轻量 Vue 管理面板、更多 Runtime Adapter（OpenCode / Claude / Hermes / T3 / Orca 按实测按需接入）。
 
 ---
@@ -281,7 +281,7 @@ go-system-builder/
 
 ## 6. 虚构项目验证路径：先 Mock 证流转，再真 CLI 证多模型
 
-验证固定在独立虚构项目 `examples/demo-todo-app/`（极简前后端待办/登记收款演示应用，纯本地假数据，**绝不触碰 `hkbcs-admin-go` 与公司内网**），按以下 7 步递增推进：
+验证固定在独立虚构项目 `examples/demo-todo-app/`（极简前后端待办/登记收款演示应用，纯本地假数据，**绝不触碰 `sample-business` 与公司内网**），按以下 7 步递增推进：
 
 1. **Step 1（零 Token，Mock 全路径）**：用 `MockAdapter` 跑通 `system-design`（审批拒绝修改 → 审批通过 → 拆任务）与 `feature-delivery`（自测失败 1 次自修 → 通过 → 交接 → 独立测试失败 → Fix → 重测通过 → 人工审核完成）。
 2. **Step 2（零 Token，Mock 故障注入）**：依次注入环境阻塞、非法 JSON、缺失必测 AC、工作区代码漂移、超时杀树、并发重复启动、进程崩溃恢复、连续 2 轮修复熔断，全部断言状态落入预期终态/暂停态。

@@ -4,8 +4,9 @@ import { homedir, hostname, userInfo } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
-import { protectProcessEnvironment } from '../adapters/process-tree.js';
-import { validateContract, validateGitLabConfig } from '../contracts/validator.js';
+import { optionError } from '../adapters/options.js';
+import { environmentSecrets, protectProcessEnvironment, redactText } from '../adapters/process-tree.js';
+import { validateContract, validateGitLabConfig, validateGitLabTarget } from '../contracts/validator.js';
 import type { ExecutionTarget } from '../executors/interface.js';
 import type { GitLabConfig } from '../integrations/gitlab.js';
 import type { AgentHost, EnvironmentTarget, Profile, RuntimeSpec, ToolProfile } from '../types/index.js';
@@ -76,7 +77,10 @@ export function defaultGlobalConfig(): { home: string; path: string } {
   return { home, path: resolve(home, '.config/agent-workflow/config.yaml') };
 }
 
-async function readEffectiveConfig(options: ConfigOptions): Promise<RecordValue> {
+type ProfileSources = Map<string, Partial<Record<'runtime' | 'model' | 'effort' | 'environment_target', string>> &
+  { inheritsDev?: boolean }>;
+
+async function readEffectiveConfig(options: ConfigOptions, sources?: ProfileSources): Promise<RecordValue> {
   const global = options.globalPath ?? defaultGlobalConfig().path;
   const [globalConfig, agents, project, task] = await Promise.all([
     readMapping(global, options.globalPath === undefined),
@@ -84,15 +88,61 @@ async function readEffectiveConfig(options: ConfigOptions): Promise<RecordValue>
     readMapping(resolve(options.projectRoot, '.workflow/project.yaml'), true),
     options.overridePath === undefined ? {} : readMapping(options.overridePath),
   ]);
-  return merge(merge(globalConfig, merge(agents, project)), task);
+  const layers: Record<string, RecordValue> = { global: globalConfig, 'agents.yaml': agents, 'project.yaml': project, override: task };
+  let raw: RecordValue = {};
+  for (const [name, layer] of Object.entries(layers)) {
+    if (sources) {
+      const record = (role: string, spec: unknown) => {
+        if (!isRecord(spec)) return;
+        const fields = sources.get(role) ?? {};
+        // Remember the baseline before the override can obscure an implicit fix role.
+        if (name === 'override' && role === 'fix' && !(isRecord(raw.profiles) && Object.hasOwn(raw.profiles, 'fix')) &&
+            (!isRecord(raw.fix) || !raw.fix.runtime || !raw.fix.model)) fields.inheritsDev = true;
+        for (const key of ['runtime', 'model', 'effort'] as const) if (Object.hasOwn(spec, key)) fields[key] = name;
+        // A target switch may replace an older environment, never a conflicting explicit pair.
+        if (fields.environment_target !== name && (Object.hasOwn(spec, 'execution_target') || Object.hasOwn(spec, 'where'))) {
+          delete fields.environment_target;
+        }
+        if (Object.hasOwn(spec, 'environment_target') || Object.hasOwn(spec, 'build_id')) fields.environment_target = name;
+        sources.set(role, fields);
+      };
+      if (isRecord(layer.profiles)) for (const [role, profile] of Object.entries(layer.profiles)) record(role, profile);
+      for (const role of shorthandRoles) record(role, layer[role]);
+    }
+    // A later full profile supersedes matching shorthand fields from earlier layers only.
+    for (const role of shorthandRoles) {
+      const prior = raw[role], profile = isRecord(layer.profiles) && layer.profiles[role];
+      if (!isRecord(prior) || !isRecord(profile)) continue;
+      const aliases: Record<string, string> = { execution_target: 'where', agent_host: 'host', environment_target: 'build_id' };
+      for (const key of Object.keys(profile)) delete prior[aliases[key] ?? key];
+    }
+    raw = merge(raw, layer);
+  }
+  return raw;
 }
 
-export async function loadTaskBackendConfig(options: ConfigOptions): Promise<Pick<AgentConfig, 'gitlab'>> {
-  const { gitlab } = await readEffectiveConfig(options);
+// Match offline without fetching credentials or requiring developer model configuration.
+function gitLabProject(api: string, project: unknown): string {
+  const url = new URL(api);
+  const prefix = url.pathname.replace(/(?:\/api\/v4)?\/?$/, '');
+  return `${url.origin}${prefix}/api/v4/projects/${decodeURIComponent(String(project)).toLowerCase()}`;
+}
+
+export async function loadTaskBackendConfig(options: ConfigOptions, auditBranches = false):
+    Promise<{ gitlab?: GitLabConfig; protectedRefs?: string[] }> {
+  const { gitlab, execution_targets } = await readEffectiveConfig(options);
   if (gitlab === undefined) return {};
   validateGitLabConfig(gitlab);
   protectProcessEnvironment([gitlab.token_env]);
-  return { gitlab };
+  if (!auditBranches) return { gitlab };
+  const refs = [gitlab.base_branch, gitlab.target_branch, gitlab.deployment_job?.ref];
+  const project = gitLabProject(gitlab.api_base_url, gitlab.project_id);
+  for (const target of Object.values(isRecord(execution_targets) ? execution_targets : {})) {
+    if (!isRecord(target) || target.kind !== 'gitlab-ci') continue;
+    validateGitLabTarget(target);
+    if (gitLabProject(target.api_base_url as string, target.project_id) === project) refs.push(target.ref as string);
+  }
+  return { gitlab, protectedRefs: refs.filter((ref): ref is string => !!ref) };
 }
 
 export async function loadTriggerActors(options: ConfigOptions): Promise<string[] | undefined> {
@@ -118,7 +168,7 @@ export function localEnvironment(buildId: string): EnvironmentTarget {
 }
 
 const shorthandRoles = ['dev', 'qa', 'fix'] as const;
-const shorthandKeys = new Set(['runtime', 'model', 'where', 'host', 'persist_session', 'build_id']);
+const shorthandKeys = new Set(['runtime', 'model', 'effort', 'where', 'host', 'persist_session', 'build_id']);
 const shorthandRuntimes = new Set(['codex', 'claude', 'agy', 'zcode']);
 const targetAliases: Record<string, string> = { local: 'project-local', ssh: 'ssh-isolated', 'gitlab-ci': 'gitlab-ci-isolated' };
 const sections = ['profiles', 'runtimes', 'agent_hosts', 'tool_profiles', 'execution_targets', 'environment_targets'] as const;
@@ -154,11 +204,34 @@ function expandChecks(checks: unknown, executionTargets: RecordValue): void {
   }
   const prev = existing?.commands;
   if (prev !== undefined && !isRecord(prev)) throw new Error('Expected object for execution_targets.project-local.commands');
-  executionTargets['project-local'] = { kind: 'local', commands: { ...(prev ?? {}), ...commands } };
+  executionTargets['project-local'] = { ...existing, kind: 'local', commands: { ...(prev ?? {}), ...commands } };
 }
 
-function expandShorthand(raw: RecordValue): RecordValue {
-  if (!['dev', 'qa', 'fix', 'checks'].some(k => Object.hasOwn(raw, k))) return raw;
+function expandShorthand(raw: RecordValue, sources: ProfileSources): RecordValue {
+  // Resolve against the declared environments before shorthand generates local defaults.
+  const bindings = new Map<string, string>();
+  if (isRecord(raw.execution_targets)) for (const [id, target] of Object.entries(raw.execution_targets)) {
+    if (!isRecord(target) || target.environment_target === undefined) continue;
+    const env = nonEmpty(target.environment_target, 'execution target environment_target');
+    if (!isRecord(raw.environment_targets) || !Object.hasOwn(raw.environment_targets, env)) {
+      throw new Error(`Invalid agent-config: execution target "${id}" has an unknown environment_target`);
+    }
+    bindings.set(id, env);
+  }
+  if (isRecord(raw.profiles)) for (const [role, profile] of Object.entries(raw.profiles)) {
+    if (!isRecord(profile) || typeof profile.execution_target !== 'string') continue;
+    const env = bindings.get(profile.execution_target);
+    if (env && !sources.get(role)?.environment_target) profile.environment_target = env;
+  }
+  const inheritFix = (profiles: RecordValue) => {
+    if (sources.get('fix')?.inheritsDev && isRecord(profiles.dev) && (profiles.fix === undefined || isRecord(profiles.fix))) {
+      profiles.fix = { ...profiles.dev, ...profiles.fix };
+    }
+  };
+  if (!['dev', 'qa', 'fix', 'checks'].some(k => Object.hasOwn(raw, k))) {
+    if (isRecord(raw.profiles)) inheritFix(raw.profiles);
+    return raw;
+  }
   const effective: RecordValue = { ...raw };
   const cloned = Object.fromEntries(sections.map(key => {
     const val = effective[key];
@@ -169,34 +242,56 @@ function expandShorthand(raw: RecordValue): RecordValue {
   const { profiles, runtimes, agent_hosts: agentHosts, tool_profiles: toolProfiles,
     execution_targets: executionTargets, environment_targets: environmentTargets } = cloned;
 
-  if (effective.checks !== undefined) expandChecks(effective.checks, executionTargets);
+  if (effective.checks !== undefined) {
+    expandChecks(effective.checks, executionTargets);
+    // A bare setup has only the demo profile. Keep its project identity check available before role setup.
+    if (effective.default_profile === 'demo' && !shorthandRoles.some(role => effective[role] || profiles[role]) &&
+        !Object.hasOwn(environmentTargets, 'isolated-project')) {
+      environmentTargets['isolated-project'] = localEnvironment('local-project');
+    }
+  }
   for (const role of shorthandRoles) {
+    if (role === 'fix') inheritFix(profiles); // dev is now fully expanded.
     const spec = effective[role];
     if (spec === undefined) continue;
     if (!isRecord(spec)) throw new Error(`Expected object for shorthand ${role}`);
     for (const k of Object.keys(spec)) if (!shorthandKeys.has(k)) throw new Error(`Unknown shorthand key in ${role}: ${k}`);
-    if (role === 'qa' && spec.persist_session === true) throw new Error('Independent QA cannot enable persist_session');
-    const prev = isRecord(profiles[role]) ? profiles[role] : undefined;
+    const prev = isRecord(profiles[role]) ? profiles[role]
+      : role === 'fix' && (!spec.runtime || !spec.model) && isRecord(profiles.dev) ? profiles.dev : undefined;
     const runtime = nonEmpty(spec.runtime ?? prev?.runtime, `Shorthand ${role}.runtime`);
     const model = nonEmpty(spec.model ?? prev?.model, `Shorthand ${role}.model`);
     ensureBuiltinRuntime(runtimes, runtime);
-    const where = nonEmpty(spec.where ?? prev?.execution_target ?? 'local', `Shorthand ${role}.where`);
-    const targetName = Object.hasOwn(targetAliases, where) ? targetAliases[where]! : where;
+    const where = nonEmpty(spec.where ?? 'local', `Shorthand ${role}.where`);
+    const targetName = spec.where === undefined && typeof prev?.execution_target === 'string'
+      ? prev.execution_target : Object.hasOwn(targetAliases, where) ? targetAliases[where]! : where;
     if (targetName === 'project-local' && !Object.hasOwn(executionTargets, 'project-local')) {
       throw new Error(`Shorthand ${role}.where="local" requires checks or execution_targets.project-local`);
     }
     const hostName = nonEmpty(spec.host ?? prev?.agent_host ?? 'developer', `Shorthand ${role}.host`);
     if (hostName === 'developer' && !Object.hasOwn(agentHosts, 'developer')) agentHosts.developer = { kind: 'local' };
-    const toolProfile = role === 'qa' ? 'qa-readonly' : 'dev-write';
-    if (!Object.hasOwn(toolProfiles, toolProfile)) toolProfiles[toolProfile] = { allowed_tools: role === 'qa' ? ['Read', 'Glob', 'Grep'] : ['workspace-write'] };
-    const envName = spec.build_id !== undefined ? `isolated-${role}`
-      : (typeof prev?.environment_target === 'string' ? prev.environment_target : 'isolated-project');
-    if (spec.build_id !== undefined) environmentTargets[envName] = localEnvironment(nonEmpty(spec.build_id, `Shorthand ${role}.build_id`));
-    else if (!Object.hasOwn(environmentTargets, envName)) environmentTargets[envName] = localEnvironment('local-project');
+    const toolProfile = nonEmpty(prev?.tool_profile ?? (role === 'qa' ? 'qa-readonly' : 'dev-write'), `Shorthand ${role}.tool_profile`);
+    if (!prev?.tool_profile && !Object.hasOwn(toolProfiles, toolProfile)) {
+      toolProfiles[toolProfile] = { allowed_tools: role === 'qa' ? ['Read', 'Glob', 'Grep'] : ['workspace-write'] };
+    }
+    const bound = bindings.get(targetName);
+    const explicit = sources.get(role)?.environment_target;
+    if (bound && explicit && (spec.build_id !== undefined || prev?.environment_target !== bound)) {
+      throw new Error(`Invalid agent-config: profile "${role}" conflicts with target environment_target`);
+    }
+    const envName = bound ?? (spec.build_id !== undefined ? `isolated-${role}`
+      : (typeof prev?.environment_target === 'string' ? prev.environment_target : 'isolated-project'));
+    if (!bound && spec.build_id !== undefined) {
+      if ([...bindings.values()].includes(envName)) throw new Error(`Cannot replace bound environment "${envName}" with build_id`);
+      environmentTargets[envName] = localEnvironment(nonEmpty(spec.build_id, `Shorthand ${role}.build_id`));
+    } else if (!Object.hasOwn(environmentTargets, envName) && prev?.environment_target === undefined) {
+      environmentTargets[envName] = localEnvironment('local-project');
+    }
     const persist = spec.persist_session ?? prev?.persist_session;
+    if (role === 'qa' && persist === true) throw new Error('Independent QA cannot enable persist_session');
     profiles[role] = {
-      model, runtime, agent_host: hostName, tool_profile: toolProfile, execution_target: targetName,
-      environment_target: envName, ...(role !== 'qa' && persist !== undefined ? { persist_session: persist } : {}),
+      ...prev, model, runtime, agent_host: hostName, tool_profile: toolProfile, execution_target: targetName,
+      environment_target: envName, ...(persist !== undefined && (role !== 'qa' || prev?.persist_session !== undefined) ? { persist_session: persist } : {}),
+      ...(spec.effort !== undefined ? { effort: spec.effort } : {}),
     };
   }
   if (effective.dev !== undefined && effective.fix === undefined && !Object.hasOwn(profiles, 'fix')) {
@@ -212,15 +307,38 @@ function expandShorthand(raw: RecordValue): RecordValue {
   return effective;
 }
 
-export async function loadConfig(options: ConfigOptions): Promise<{ config: AgentConfig; config_hash: string }> {
-  const effective = expandShorthand(await readEffectiveConfig(options));
+export async function loadConfig(options: ConfigOptions) {
+  const sources: ProfileSources = new Map();
+  const effective = expandShorthand(await readEffectiveConfig(options, sources), sources);
+  // Only the one-shot layer can remove an inherited setting. Resolve implicit fix inheritance first.
+  if (options.overridePath && isRecord(effective.profiles)) {
+    for (const [role, profile] of Object.entries(effective.profiles)) {
+      const source = sources.get(role)?.effort ?? (role === 'fix' ? sources.get('dev')?.effort : undefined);
+      if (isRecord(profile) && profile.effort === null && source === 'override') delete profile.effort;
+    }
+  }
   validateContract('agent-config', effective);
   const config = effective as unknown as AgentConfig;
   const tokenNames = Object.values(config.execution_targets).flatMap(target => target.kind === 'gitlab-ci' ? [target.token_env] : []);
   if (config.gitlab) tokenNames.push(config.gitlab.token_env);
   protectProcessEnvironment(tokenNames);
   const hash = createHash('sha256').update(JSON.stringify(canonical(config))).digest('hex');
-  return { config, config_hash: hash };
+  return { config, config_hash: hash, sources };
+}
+
+export function quotaAdvice(config: AgentConfig, profileName: string, qa = profileName === 'qa'): string {
+  const current = config.profiles[profileName];
+  const opposite = qa ? [config.profiles.dev, config.profiles.fix] : [config.profiles.qa];
+  const candidate = current && Object.values(config.profiles).find(other => {
+    const runtime = config.runtimes[other.runtime]!;
+    return other.runtime !== current.runtime && runtime.kind !== 'mock' &&
+      other.tool_profile === current.tool_profile && other.agent_host === current.agent_host &&
+      other.execution_target === current.execution_target && other.environment_target === current.environment_target &&
+      !opposite.some(p => p?.model === other.model) && !(qa && other.persist_session) &&
+      !optionError(runtime, current.effort, config.tool_profiles[current.tool_profile]!.allowed_tools, other.model);
+  });
+  const alternative = candidate ? `可考虑 ${candidate.runtime}:${candidate.model}（访问权限和额度未验证）` : '选择有额度的通道';
+  return redactText(`模型额度不足，请等待恢复后按原配置重试。新任务${alternative}，用 --override 修改 profiles.${profileName} 的 runtime 和 model，先运行 doctor 核对。`, environmentSecrets());
 }
 
 export function assertAgentHost(host: AgentHost): void {

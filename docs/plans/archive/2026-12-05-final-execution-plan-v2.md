@@ -277,7 +277,7 @@ go-system-builder/docs/
   - 施工进度/阶段验收摘要 → 更新 `docs/plans/active-v0-execution-plan.md` 对应里程碑小节；
   - **不再每次讨论都新建一个按日期命名的巨型 plan 文件**，彻底杜绝多份方案口径打架。
 
-### 4.3 接入任意业务项目（如 `hkbcs-admin-go` / 新 ERP）时的产出归属表
+### 4.3 接入任意业务项目（如 `sample-business` / 新 ERP）时的产出归属表
 
 | 产出物 | 放在业务项目 `docs/`（入 Git） | 放在 GitLab（Issue / MR / Artifacts） | 放在本地忽略区（`.agent-runtime/`） |
 | --- | --- | --- | --- |

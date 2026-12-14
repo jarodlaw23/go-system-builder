@@ -11,32 +11,57 @@ allowed_trigger_users: []
 execution_targets:
   deterministic-mock:
     kind: mock
-  # An approved local target maps stable IDs to fixed executable argv.
-  # ssh-isolated:
+  # 仅在已有 project-local 和 isolated-project 时，把下面的绑定合入本地目标，保留其 commands。
+  # project-local:
+  #   kind: local
+  #   environment_target: isolated-project
+  # 只把已部署目标合并进对应项目，详见 docs/advanced-reference.md 的团队远程 QA。
+  # 新任务可用 qa: { where: team-qa-ci }。qa-ledger 是发起机的 SSH Host 别名。
+  # team-qa-ci:
   #   kind: ssh
+  #   environment_target: ledger-ssh
   #   binary_path: ssh
-  #   destination: workflow@runner.example.invalid
-  #   verify_path: /opt/workflow/bin/start-verify
-  #   status_path: /opt/workflow/bin/verify-status
-  #   cancel_path: /opt/workflow/bin/cancel-verify
+  #   destination: qa-ledger
+  #   verify_path: /opt/qa/ledger/bin/verify
+  #   status_path: /opt/qa/ledger/bin/status
+  #   cancel_path: /opt/qa/ledger/bin/cancel
   # gitlab-ci-isolated:
   #   kind: gitlab-ci
+  #   environment_target: ledger-ci
+  #   # 可选。在可信作业登记同名命令后再启用。目录以 / 结尾，文件按完整路径匹配。
+  #   build_checks:
+  #     web-build: [web/, package-lock.json]
+  #     go-build: [server/]
   #   api_base_url: https://gitlab.example.invalid/api/v4
-  #   project_id: example%2Fdemo-project
-  #   token_env: WORKFLOW_GITLAB_TOKEN
+  #   project_id: example/ledger-verify
+  #   token_env: LEDGER_QA_TOKEN
   #   ref: workflow-verify
   #   job_name: workflow-verify
   #   artifact_paths:
   #     - { path: workflow/receipt.json, level: 1 }
   #     - { path: workflow/failure.txt, level: 2 }
   #     - { path: workflow/junit.xml, level: 3 }
-# In the existing QA profile, switch only execution_target from ssh-isolated
-# to gitlab-ci-isolated. Resume an in-flight run using its original config.
 environment_targets:
+  # 以下命令是项目维护人提供的可信入口，运行于调度机，需替换成实际实现。
+  # 仅在一次性隔离资源上准备、重置和清理。identity 返回实际 candidate_sha 与 build_id。
+  # ledger-ssh:
+  #   kind: isolated_test
+  #   expected_build_id: ledger-ssh-v1
+  #   prepare: { command: /opt/qa/ledger/env, args: [ssh, prepare] }
+  #   verify_identity: { command: /opt/qa/ledger/env, args: [ssh, identity] }
+  #   reset_data: { command: /opt/qa/ledger/env, args: [ssh, reset] }
+  #   teardown: { command: /opt/qa/ledger/env, args: [ssh, teardown] }
+  # ledger-ci:
+  #   kind: isolated_test
+  #   expected_build_id: ledger-ci-v1
+  #   prepare: { command: /opt/qa/ledger/env, args: [ci, prepare] }
+  #   verify_identity: { command: /opt/qa/ledger/env, args: [ci, identity] }
+  #   reset_data: { command: /opt/qa/ledger/env, args: [ci, reset] }
+  #   teardown: { command: /opt/qa/ledger/env, args: [ci, teardown] }
   isolated-demo:
     kind: isolated_test
     expected_build_id: synthetic-demo
-    # These are contract examples. V0.1 does not run environment lifecycle stages.
+    # Mock fixture only. Do not select this placeholder for a remote QA run.
     prepare: { command: node, args: ['--version'] }
     verify_identity: { command: node, args: ['--version'] }
     reset_data: { command: node, args: ['--version'] }

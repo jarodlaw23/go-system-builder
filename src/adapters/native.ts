@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { assertIsolatedWorktree } from '../integrations/worktree.js';
 import type { RuntimeSpec } from '../types/index.js';
 import type { AgentRequest, AgentResult, TranscriptEntry } from './interface.js';
+import { optionError, runtimeAdvice, runtimeFailure, type RuntimeFailure } from './options.js';
 import { environmentSecrets, LOG_LIMIT_BYTES, REDACTED, TRUNCATED_LINE, redactText, runProcess } from './process-tree.js';
 
 const FILE_OUT_LIMIT_BYTES = 65_536;
@@ -26,6 +27,12 @@ export function retainSession(request: AgentRequest): boolean {
 
 export function validateRequest(request: AgentRequest): void {
   retainSession(request);
+  const { runtime, effort, toolProfile: { allowed_tools: tools } } = request;
+  if (request.stage === 'test' && tools.some(tool => !['Read', 'Glob', 'Grep'].includes(tool))) {
+    throw new Error('Independent QA tool profile must be read-only');
+  }
+  const issue = optionError(runtime, effort, tools, request.model);
+  if (issue) throw new Error(issue);
   const secrets = environmentSecrets();
   if (!request.model || request.model.startsWith('-') || /[\u0000-\u001f\u007f]/.test(request.model) ||
       redactText(request.model, secrets) !== request.model) {
@@ -53,6 +60,16 @@ export async function nativeWriteAllowed(request: AgentRequest): Promise<boolean
   if (await realpath(request.cwd) !== root) throw new Error('Agent cwd must equal the isolated worktree root');
   await assertIsolatedWorktree(root);
   return true;
+}
+
+// Keep workflow credentials and project-specific environment out of synthetic probes.
+function probeEnvironment(kind: RuntimeSpec['kind'], env = process.env): NodeJS.ProcessEnv {
+  const allowed = new Set(['PATH', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'LANG', 'LC_ALL', 'TMPDIR', 'TEMP', 'TMP']);
+  const provider = kind === 'codex' ? ['CODEX_HOME', 'OPENAI_API_KEY', 'OPENAI_BASE_URL']
+    : kind === 'claude' ? ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
+      'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL']
+    : kind === 'agy' ? ['GEMINI_API_KEY', 'GOOGLE_API_KEY'] : [];
+  return Object.fromEntries(Object.entries(env).filter(([key]) => allowed.has(key.toUpperCase()) || provider.includes(key)));
 }
 
 export async function probeRuntime(runtime: RuntimeSpec, cwd: string): Promise<{ available: boolean; detail: string }> {
@@ -126,10 +143,20 @@ export async function runNative(
         runtime: kind, model: request.model });
     let sessionId: string | undefined;
     let envelope = false;
+    let failure: RuntimeFailure | undefined, assistantFailure: RuntimeFailure | undefined;
+    const diagnose = (line: string) => {
+      const issue = runtimeFailure(line);
+      if (issue && failure !== 'quota') failure = issue;
+      return issue;
+    };
     let terminal: string | undefined;
     const onLine = (stream: 'stdout' | 'stderr', line: string) => {
       if (line === TRUNCATED_LINE) return emit('truncated', line);
-      if (stream === 'stderr' || (kind !== 'codex' && kind !== 'claude')) return emit(stream, line);
+      if (stream === 'stderr') {
+        const issue = diagnose(line);
+        return emit(stream, issue ? runtimeAdvice[issue] : line);
+      }
+      if (kind !== 'codex' && kind !== 'claude') return emit(stream, line);
       let event;
       try { event = JSON.parse(line); } catch { return emit('stdout', line); }
       const id = kind === 'codex' ? event?.thread_id : event?.session_id;
@@ -137,38 +164,58 @@ export async function runNative(
         sessionId = id;
         emit('session', undefined, id);
       }
+      if (kind === 'codex' && ['turn.failed', 'error'].includes(event?.type)) {
+        diagnose(line);
+        return emit('result', event.type);
+      }
       if (kind === 'claude') {
         envelope ||= ['system', 'assistant', 'user', 'result', 'stream_event'].includes(event?.type);
         if (event?.type === 'result') {
+          if (event.is_error) {
+            diagnose(JSON.stringify([event.result, event.error, event.errors]));
+            if (assistantFailure === 'quota' || !failure) failure = assistantFailure;
+          }
           terminal = !event.is_error && typeof event.result === 'string' ? event.result : undefined;
           return emit('result', event.is_error ? 'error' : 'completed');
         }
         if (Array.isArray(event?.message?.content)) for (const item of event.message.content) {
-          if (item?.type === 'text' && typeof item.text === 'string') emit('assistant', item.text);
+          if (item?.type === 'text' && typeof item.text === 'string') {
+            // Some providers put the only error details in the preceding assistant event.
+            assistantFailure = /^API Error:/iu.test(item.text) || event.error ? runtimeFailure(item.text) : undefined;
+            emit('assistant', assistantFailure ? runtimeAdvice[assistantFailure] : item.text);
+          }
           if (item?.type === 'tool_use' || item?.type === 'tool_result') emit('tool', typeof item.name === 'string' ? item.name : item.type);
         }
         if (!envelope) emit('stdout', line);
       } else if (event?.item?.type === 'agent_message' && typeof event.item.text === 'string') emit('assistant', event.item.text);
       else if (event?.item && typeof event.item.type === 'string') emit('tool', event.item.type);
-      else if (event?.type === 'turn.completed' || event?.type === 'turn.failed') emit('result', event.type);
+      else if (event?.type === 'turn.completed') emit('result', event.type);
       else if (event?.type !== 'thread.started' && event?.type !== 'turn.started') emit('stdout', line);
     };
     const result = await runProcess({
       binary, args, cwd: request.cwd,
-      stdin: invocation.stdin, env: invocation.env, signal: request.signal, timeoutMs: request.timeoutMs,
+      stdin: invocation.stdin, signal: request.signal, timeoutMs: request.timeoutMs,
+      env: request.qaProbe ? probeEnvironment(kind, invocation.env) : invocation.env,
       stdoutLimitBytes: invocation.from === 'stdout' ? FILE_OUT_LIMIT_BYTES : LOG_LIMIT_BYTES,
-      onLine: request.onTranscript || kind === 'codex' || kind === 'claude' ? onLine : undefined,
+      onLine,
     });
     const fileOut = result.exitCode === 0 && !result.timedOut && !result.aborted
       ? invocation.from === 'file'
         ? await readFileOut(output, secrets)
         : envelope ? safeFileOut(terminal ?? '', secrets) : result.stdoutTruncated ? undefined : safeFileOut(result.stdout, secrets)
       : undefined;
+    if (fileOut || result.timedOut || result.aborted) failure = undefined;
+    else if (!failure) {
+      diagnose(result.stderr);
+      if (!failure && result.exitCode !== 0 && !envelope && kind !== 'codex') diagnose(result.stdout);
+    }
     const stdoutOversize = Buffer.byteLength(result.stdout) > LOG_LIMIT_BYTES;
     // A structured response has a separate bounded data channel. It is not a diagnostic log.
     return {
       ...result, stdout: envelope || stdoutOversize || fileOut === result.stdout.trim() ? '' : result.stdout,
-      truncated: result.truncated || stdoutOversize, fileOut, sessionId
+      truncated: result.truncated || stdoutOversize, fileOut, sessionId,
+      quotaExceeded: failure === 'quota',
+      ...(failure ? { runtimeFailure: failure, stdout: '', stderr: runtimeAdvice[failure] } : {}),
     };
   } finally {
     await rm(scratch, { recursive: true, force: true });
@@ -177,12 +224,9 @@ export async function runNative(
 
 export function templateInvocation(request: AgentRequest, output: string): NativeInvocation {
   const template = request.runtime.args ?? [];
-  if (!template.includes('{{model}}')) throw new Error('Runtime args must contain a standalone {{model}} slot');
-  if (request.toolProfile.allowed_tools.length && !template.includes('{{allowed_tools}}')) {
-    throw new Error('Runtime args must map the requested Tool Profile via {{allowed_tools}}');
-  }
   const substitutions: Record<string, string> = {
     '{{model}}': request.model,
+    '{{effort}}': request.effort ?? '',
     '{{prompt}}': request.prompt,
     '{{output_path}}': output,
     '{{cwd}}': request.cwd,

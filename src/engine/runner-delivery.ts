@@ -2,14 +2,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { redactText, environmentSecrets } from '../adapters/process-tree.js';
-import { validateContract } from '../contracts/validator.js';
-import type { ExecutionResult } from '../executors/interface.js';
-import { assertCleanCandidate, assertDescendant, git, headSha, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
+import { validateBuildChecks, validateContract } from '../contracts/validator.js';
+import { safeExecutionId, type BuildChecks, type ExecutionResult } from '../executors/interface.js';
+import { assertCleanCandidate, assertDescendant, git, gitDiffEntries, headSha, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
 import { LocalTaskBackend, type DesignApproval, type TaskSpec, type TaskBackend } from '../integrations/task-backend.js';
 import { recoverOwnedWorktree, withWorktree } from '../integrations/worktree.js';
 import {
   acceptanceGate, assertDesignUnchanged, checkStaticDelta, designGate, evidenceReceiptGate,
-  handoffGate, mergeHeadGate, selfCheckGate,
+  handoffGate, mergeHeadGate, selfCheckGate, testRepairPaths,
 } from './gates.js';
 import { FileStateStore } from './store.js';
 import { ManualPause, withCancellation, withLease, type Lease } from './lease.js';
@@ -22,16 +22,22 @@ export type DeliveryContext = {
   cwd: string; candidateSha: string; requestId: string; task: TaskSpec;
   approval: DesignApproval; signal?: AbortSignal;
   runId: string; stage: DeliveryStage; lease: Lease;
+  failureKind?: FixKind | 'self_check'; retryFromRequestId?: string;
   humanInterventions?: string[]; worktreeWipSummary?: string;
   recordSession?(runtime: string, sessionId: string): Promise<void>;
 };
 type EvidenceProducer = 'ci_fixed' | 'qa_supplement';
-type IssuedProof = { producer: EvidenceProducer; exitCode: number; commandId?: string };
-type EvidenceReceipt<P extends EvidenceProducer> = { evidence_ref: string; producer: P; exit_code: number; command_id?: string };
+type IssuedProof = { producer: EvidenceProducer; exitCode: number; commandId?: string; jobId?: string };
+type ProofSeal = {
+  digest: string; requestId: string;
+  proofs?: Record<string, IssuedProof | string | null>; files?: string[];
+};
+type EvidenceReceipt<P extends EvidenceProducer> = { evidence_ref: string; producer: P; exit_code: number; command_id?: string; jobId?: string };
 export type Supplement = EvidenceReceipt<'qa_supplement'>;
 export type QaContext = DeliveryContext & {
   buildId: string; sessionId: string; evidenceRoot: string; handoff: AgentIdentity;
   fixedEvidence: readonly EvidenceReceipt<'ci_fixed'>[];
+  supplementCommands: readonly string[];
   supplement(commandId: string, candidateSha: string): Promise<Supplement>;
 };
 export interface DeliveryActions {
@@ -41,6 +47,10 @@ export interface DeliveryActions {
   prepareEnvironment?(context: DeliveryContext): Promise<void>;
   teardownEnvironment?(context: DeliveryContext): Promise<void>;
   inspectEnvironment(context: DeliveryContext): Promise<{ candidateSha: string; buildId: string }>;
+  // Executor capabilities come from the trusted QA target, never a delivery recipe.
+  parallelChecks?: readonly string[];
+  expectedRefSha?: string;
+  beforeQa?(handoff: AgentIdentity): void;
   test(context: QaContext): Promise<unknown>;
   afterSelfCheck?(context: DeliveryContext & { developer?: AgentIdentity; round: number }): Promise<void>;
   onRework?(context: DeliveryContext, state: Readonly<DeliveryState>): Promise<void>;
@@ -51,6 +61,7 @@ export interface DeliveryActions {
 export interface DeliveryInput {
   repo: string; task: TaskSpec; approval: DesignApproval; baseSha: string; expectedBuildId: string;
   selfCheckCommand: string; supplementCommands: readonly string[]; fixedCheckCommands?: readonly string[];
+  buildChecks?: BuildChecks;
   runId?: string; candidateSha?: string; developer?: AgentIdentity; allowedFiles?: readonly string[];
   signal?: AbortSignal; requestId?: string; configHash?: string; recipe?: object; backend?: TaskBackend;
   resumeStage?: PauseSource | 'ReadyForDev'; recoverUnstarted?: boolean;
@@ -62,29 +73,45 @@ export interface DeliveryState {
   paused_from_stage?: PauseSource; pausedFrom?: DeliveryStage; reason?: string; exitCode: 0 | 1 | 2;
   specRevision?: string;
   gateBase?: string; scopeKind?: 'development' | 'manual' | FixKind; developer?: AgentIdentity;
-  editKind?: FixKind | 'self_check';
+  editKind?: FixKind | 'self_check'; retryFromRequestId?: string;
   pause_reason?: 'budget' | 'manual'; worktreePreserved?: boolean; consumedInterventionIds?: string[];
   sessionId?: string; sessions?: { runtime: string; sessionId: string }[];
 }
 type QaResult = AgentIdentity & {
   request_id: string; tested_commit: string; build_id?: string;
-  status: 'passed' | 'failed' | 'blocked' | 'inconclusive';
-  failure_kind?: FixKind | 'design_defect'; summary?: string;
+  summary?: string;
   acceptance: { acceptance_id: string; executed: boolean; producer: string; evidence_ref: string | null }[];
-};
+} & (
+  | { status: 'passed' }
+  | { status: 'failed'; failure_kind: FixKind | 'design_defect' }
+  | { status: 'blocked'; failure_kind: string }
+  | { status: 'inconclusive'; failure_kind: string }
+);
 
 export async function assertPassingDeliveryEvidence(
   result: unknown, options: Parameters<typeof acceptanceGate>[1], proofs: ReadonlyMap<string, IssuedProof>,
-  requiredCommands?: ReadonlyMap<string, string>,
+  requiredCommands?: ReadonlyMap<string, string>, fixedCommands: readonly string[] = [],
 ): Promise<void> {
   await acceptanceGate(result, options);
+  for (const command of new Set(fixedCommands)) {
+    const clientId = deliveryClientId((result as QaResult).request_id, 'ReadyForTest', command);
+    const proof = proofs.get(`fixed-${clientId}.json`);
+    if (proof?.producer !== 'ci_fixed' || proof.commandId !== command) {
+      throw new Error(`Missing or mismatched fixed check receipt: ${command}`);
+    }
+  }
+  for (const proof of proofs.values()) {
+    if (proof.producer === 'ci_fixed' && proof.exitCode !== 0) {
+      throw new Error(`Failed QA evidence cannot support a passing result: ${proof.commandId}`);
+    }
+  }
   for (const ac of (result as QaResult).acceptance) {
     if (!ac.executed && ac.evidence_ref === null) continue;
     const proof = ac.evidence_ref && proofs.get(ac.evidence_ref);
     if (!proof || proof.producer !== ac.producer) throw new Error('Unissued QA evidence or mismatched producer');
     if (proof.exitCode !== 0) throw new Error('Failed QA evidence cannot support a passing result');
     const expectedCmd = requiredCommands?.get(ac.acceptance_id);
-    if (expectedCmd && proof.commandId && proof.commandId !== expectedCmd) {
+    if (expectedCmd && proof.commandId !== expectedCmd) {
       throw new Error(`Acceptance ${ac.acceptance_id} requires evidence from command ${expectedCmd}, got ${proof.commandId}`);
     }
   }
@@ -95,6 +122,61 @@ const digest = (value: string) => createHash('sha256').update(value).digest('hex
 
 export function deliveryClientId(requestId: string, stage: string, command: string): string {
   return `client-${digest(JSON.stringify([requestId, stage, command])).slice(0, 32)}`;
+}
+
+// A repair's gateBase covers only the last edit. Recompute against the locked task
+// baseline on every attempt, including a replay of a previously sealed QA report.
+async function candidateChecks(input: DeliveryInput, base: string, candidate: string) {
+  const fixed = input.fixedCheckCommands ?? [];
+  const supplements = input.supplementCommands;
+  const builds = new Set<string>();
+  if (input.buildChecks) {
+    const changes = await gitDiffEntries(input.repo, base, candidate);
+    for (const [command, paths] of Object.entries(input.buildChecks)) {
+      if (paths.some(rule => changes.some(({ path }) => rule.endsWith('/') ? path.startsWith(rule) : path === rule))) {
+        builds.add(command);
+      }
+    }
+  }
+  return {
+    fixedCheckCommands: [...new Set([...builds, ...fixed])],
+    supplementCommands: supplements.filter(id => !builds.has(id)),
+  };
+}
+
+// Bind both new and legacy seals to the command that produced the receipt, even when
+// older seal entries only recorded the producer. Never infer commands from QA text.
+async function verifiedProofs(
+  ctx: DeliveryContext, store: FileStateStore, input: Pick<DeliveryInput, 'fixedCheckCommands' | 'supplementCommands'>, seal: ProofSeal,
+  expectedRefSha: string | undefined, expectedBuildId: string,
+): Promise<Map<string, IssuedProof>> {
+  const verified = new Map<string, IssuedProof>();
+  const entries = seal.proofs ?? Object.fromEntries((seal.files ?? []).map(name => [name, 'qa_supplement']));
+  for (const [producer, stage, prefix, commands] of [
+    ['ci_fixed', 'ReadyForTest', 'fixed', input.fixedCheckCommands ?? []],
+    ['qa_supplement', 'Testing', 'supplement', input.supplementCommands],
+  ] as const) {
+    for (const commandId of new Set(commands)) {
+      const clientRequestId = deliveryClientId(ctx.requestId, stage, commandId);
+      const name = `${prefix}-${clientRequestId}.json`;
+      const entry = entries[name];
+      if ((typeof entry === 'string' ? entry : entry?.producer) !== producer) continue;
+      const receipt = JSON.parse(await store.readArtifact(ctx.runId, name) ?? 'null');
+      if (expectedRefSha && (receipt?.refSha !== expectedRefSha || receipt.buildId !== expectedBuildId ||
+          typeof entry !== 'object' || !entry?.jobId || entry.jobId !== receipt.jobId || entry.commandId !== commandId)) {
+        throw new Error('GitLab CI verification receipt drift');
+      }
+      if (receipt?.producer !== producer || receipt.evidence_ref !== name ||
+          (receipt.request_id !== undefined && receipt.request_id !== ctx.requestId) ||
+          (receipt.command_id !== undefined && receipt.command_id !== commandId) ||
+          (typeof entry === 'object' && entry?.commandId !== undefined && entry.commandId !== commandId)) continue;
+      const exitCode = evidenceReceiptGate({ ...receipt, exitCode: receipt.exitCode === undefined ? receipt.exit_code : receipt.exitCode },
+        { candidateSha: ctx.candidateSha, clientRequestId });
+      if ((receipt.exit_code === undefined || receipt.exit_code === exitCode) &&
+          (typeof entry === 'string' || entry?.exitCode === exitCode)) verified.set(name, { producer, exitCode, commandId });
+    }
+  }
+  return verified;
 }
 
 function redactEvidence(value: unknown, secrets = environmentSecrets()): unknown {
@@ -136,6 +218,70 @@ export async function checkDeliveryIdentity(ctx: DeliveryContext, buildId: strin
   await checkCheckout();
 }
 
+type SnapshotBinding = { planKey: string; gitlabIssue?: string | null; mrIid?: number };
+type SnapshotState = Pick<DeliveryState, 'runId' | 'candidateSha' | 'requestId' | 'qa' | 'passedQaSha' | 'stage'>;
+
+// Copy only this line. Session commands, logs, model prose and local paths stay in the workspace.
+function snapshotLine(binding: SnapshotBinding, state: SnapshotState, verdict: string, evidence: string): string {
+  const id = (v: unknown) => safeExecutionId(v) ? v : '未知';
+  const issue = binding.gitlabIssue;
+  const linked = typeof issue === 'string' && /^[1-9]\d*$/.test(issue);
+  const source = linked ? 'GitLab Issue ' + issue : issue === null ? '本地' : '来源未知';
+  const mr = linked && binding.mrIid && Number.isSafeInteger(binding.mrIid) && binding.mrIid > 0 ? binding.mrIid
+    : linked && verdict === '待测' ? '创建时待绑定' : issue === null || linked ? '未绑定' : '未知';
+  const sha = isSha(state.candidateSha) ? state.candidateSha : '未知';
+  return redactText(`- **交接快照**　任务 ${id(binding.planKey)} · 运行 ${id(state.runId)} · ${source} · MR ${mr}` +
+    ` · 候选 ${sha} · 独立 QA ${verdict} · 请求 ${id(state.requestId)} · 证据 ${evidence}`, environmentSecrets());
+}
+
+export function developmentSnapshot(binding: SnapshotBinding, state: SnapshotState): string {
+  return snapshotLine(binding, state, '待测', 'handoff.json（开发自测）');
+}
+
+// Do not infer proof from telemetry, free-form QA claims, or an earlier attempt's result.
+export async function runSnapshot(store: FileStateStore, state: SnapshotState, source?: SnapshotBinding | string): Promise<string> {
+  const read = (name: string) => store.readArtifact(state.runId, name);
+  let binding: SnapshotBinding;
+  if (typeof source === 'object') binding = source;
+  else {
+    const saved = await read('local-recipe.json').catch(() => undefined);
+    try {
+      const recipe = saved ? JSON.parse(saved).recipe : undefined;
+      binding = { planKey: source ?? recipe?.planKey, gitlabIssue: recipe ? recipe.gitlabIssue : source ? null : undefined, mrIid: recipe?.mrIid };
+    } catch { binding = { planKey: source ?? '' }; }
+  }
+  const absent = () => snapshotLine(binding, state, state.qa === 'stale' ? '候选已变更' : '未确认', '本轮未确认');
+  if (!state.requestId || !isSha(state.candidateSha)) return absent();
+  try {
+    const [body, sealBody] = await Promise.all([read('result.json'), read('result-seal.json')]);
+    if (!body || !sealBody) return absent();
+    const result = JSON.parse(body), seal = JSON.parse(sealBody);
+    if (result.request_id !== state.requestId || result.tested_commit !== state.candidateSha ||
+        seal.requestId !== state.requestId || seal.digest !== digest(body)) return absent();
+    const passed = state.stage === 'AwaitingMerge' && state.qa === 'passed' && state.passedQaSha === state.candidateSha;
+    const verdict = result.status === 'passed' && passed ? '通过' : result.status === 'failed' ? '失败'
+      : result.status === 'blocked' ? '阻断' : result.status === 'inconclusive' ? '待复验' : undefined;
+    if (!verdict) return absent();
+
+    // Index one sealed receipt. result-seal.json keeps the complete set for this request.
+    let evidence = 'result.json、result-seal.json';
+    const ref = Object.keys(seal.proofs ?? {}).find(key => /^(fixed|supplement)-client-[a-f0-9]{32}\.json$/.test(key));
+    if (ref) {
+      const receipt = JSON.parse(await read(ref) ?? 'null');
+      const producer = ref.startsWith('fixed-') ? 'ci_fixed' : 'qa_supplement';
+      const proof = seal.proofs[ref];
+      if (receipt?.request_id !== state.requestId || receipt.evidence_ref !== ref ||
+          receipt.producer !== producer || proof?.producer !== producer || typeof receipt.command_id !== 'string') return absent();
+      const clientRequestId = deliveryClientId(state.requestId, producer === 'ci_fixed' ? 'ReadyForTest' : 'Testing', receipt.command_id);
+      const code = evidenceReceiptGate(receipt, { candidateSha: state.candidateSha, clientRequestId });
+      if (!ref.endsWith(clientRequestId + '.json') || code !== proof.exitCode || code !== receipt.exit_code || (passed && code !== 0)) return absent();
+      evidence += ' · 首份回执 ' + ref;
+      if (typeof receipt.jobId === 'string' && /^[1-9]\d{0,18}$/.test(receipt.jobId)) evidence += ' · 作业 ' + receipt.jobId;
+    }
+    return snapshotLine(binding, state, verdict, evidence);
+  } catch { return absent(); }
+}
+
 export function sessionSummary(state: DeliveryState): string[] {
   return (state.sessions ?? []).flatMap(({ runtime, sessionId }) =>
     /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.exec(sessionId)?.[0] !== sessionId ? []
@@ -169,6 +315,7 @@ export async function runDelivery(input: DeliveryInput, actions: DeliveryActions
         await store.writeState(runId, next);
         await store.appendEvent(runId, { stage, fencing_token: lease.fencing_token });
         await store.writeArtifact(runId, 'run-summary.md', [`# Delivery ${runId}`, `- Stage: ${stage}`,
+          await runSnapshot(store, next, input.task.plan_key),
           `- Candidate: ${state.candidateSha}`, ...(manual ? [`- Paused from: ${state.stage}`,
             `- Draft preserved: ${Boolean(next.worktreePreserved)}`] : []), ...sessionSummary(next), ''].join('\n'));
       });
@@ -191,6 +338,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     }
   }
   if (!expectedBuildId || !input.selfCheckCommand) throw new Error('Expected Build ID and self-check command are required');
+  if (input.buildChecks !== undefined) validateBuildChecks(input.buildChecks);
   if (input.fixedCheckCommands !== undefined && (!Array.isArray(input.fixedCheckCommands) ||
       input.fixedCheckCommands.some(command => typeof command !== 'string' || !command.trim()))) {
     throw new Error('Fixed checks must be a list of command IDs');
@@ -198,6 +346,9 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   const required = task.acceptance?.filter(ac => ac.required).map(ac => ac.id) ?? [];
   const previous = await store.readState<DeliveryState>(runId);
   const resume = input.resumeStage;
+  if (!previous && task.task_mode === 'test_only' && (!input.candidateSha || !input.developer)) {
+    throw new Error('test_only requires a candidate SHA and developer identity');
+  }
   if (Boolean(previous) !== Boolean(resume)) throw new Error('Run existence does not match resume request');
   const evidenceRoot = await store.artifactDirectory(runId);
   const qaId = `qa-${digest(runId).slice(0, 32)}`;
@@ -216,7 +367,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   let storedCandidate = previous?.candidateSha;
   const context = (cwd: string): DeliveryContext => ({
     cwd, candidateSha: state.candidateSha, requestId: state.requestId ?? runId, task, approval, signal,
-    runId, stage: state.stage, lease,
+    runId, stage: state.stage, lease, retryFromRequestId: state.retryFromRequestId,
     async recordSession(runtime, sessionId) {
       if (!['codex', 'claude'].includes(runtime) || /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.exec(sessionId)?.[0] !== sessionId ||
           redactText(sessionId, environmentSecrets()) !== sessionId || state.sessions?.some(s => s.sessionId === sessionId && s.runtime === runtime)) return;
@@ -258,7 +409,8 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     });
   };
   const manifest = JSON.stringify({ base, task, approval, expectedBuildId, selfCheckCommand: input.selfCheckCommand,
-    supplementCommands: input.supplementCommands, fixedCheckCommands: input.fixedCheckCommands, allowedFiles: input.allowedFiles, configHash: input.configHash });
+    supplementCommands: input.supplementCommands, fixedCheckCommands: input.fixedCheckCommands,
+    buildChecks: input.buildChecks, allowedFiles: input.allowedFiles, configHash: input.configHash });
   if (previous && input.candidateSha !== undefined) {
     if (resume !== 'StaticGating') throw new Error('A new SHA must enter StaticGating');
     if (!isSha(input.candidateSha)) throw new Error('Submit requires a full candidate SHA');
@@ -286,7 +438,26 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       } else {
         await mark('StaticGating', { action: 'submit', candidateSha: input.candidateSha });
       }
-    } else if (previous.stage !== resume) {
+    } else if (previous.stage !== resume && !(previous.stage === 'ReadyForTest' && resume === 'Testing')) {
+      // An acknowledged QA pause starts a new attempt. A crash in Testing, manual
+      // pause, or uncertain remote dispatch must reconcile the original request.
+      if (previous.stage === 'Paused' && previous.paused_from_stage === 'Testing' && resume === 'Testing' &&
+          previous.pause_reason !== 'manual' && previous.requestId) {
+        const saved = await store.readArtifact(runId, 'result.json');
+        const seal = await store.readArtifact(runId, 'result-seal.json');
+        if (saved && seal) {
+          const report = JSON.parse(saved) as QaResult;
+          const proof = JSON.parse(seal) as ProofSeal;
+          if ((report.status === 'blocked' || report.status === 'inconclusive') &&
+              report.request_id === previous.requestId && report.tested_commit === previous.candidateSha &&
+              proof.requestId === previous.requestId && proof.digest === digest(saved)) {
+            await artifact(`qa-${digest(previous.requestId)}.json`, JSON.stringify({ report, seal: proof }, null, 2));
+            state.retryFromRequestId = previous.requestId;
+            state.requestId = randomUUID();
+            delete state.qa;
+          }
+        }
+      }
       await mark(resume!, { action: 'resume', designApproved: resume === 'ReadyForDev',
         redlineReviewed: previous.stage === 'PausedRedline' });
     }
@@ -320,8 +491,11 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       if (!actions.fix) throw new Error('No authorized fix action');
       gateBase = state.candidateSha;
       kind = failure === 'self_check' ? 'development' : failure;
-      const paths = failure === 'test_defect' ? ['tests/'] : (input.allowedFiles ?? task.write_paths);
-      developer = await actions.fix(await editContext(), failure, paths);
+      const paths = failure === 'test_defect' ? await testRepairPaths(repo, gateBase, {
+        kind, write_paths: task.write_paths, forbidden_paths: task.forbidden_paths, allowed_files: input.allowedFiles,
+      }) : (input.allowedFiles ?? task.write_paths);
+      if (!paths.length) throw new Error(`No authorized paths for ${failure} repair`);
+      developer = await actions.fix({ ...await editContext(), failureKind: failure }, failure, paths);
       pendingSha = await headSha(cwd);
       if (pendingSha === gateBase) throw new Error('Fix must produce a new candidate SHA');
     };
@@ -331,7 +505,8 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     };
     if (!previous && input.candidateSha) {
       if (!developer) throw new Error('Manual delivery requires developer runtime/model/host');
-      await mark('StaticGating', { action: 'submit', candidateSha: start });
+      await mark('StaticGating', task.task_mode === 'test_only' && start === base
+        ? { action: 'resume' } : { action: 'submit', candidateSha: start });
     } else if (!previous || resume === 'ReadyForDev') {
       state.candidateSha = start;
       gateBase = base;
@@ -362,7 +537,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
             { ...task.test_diff_justification, approved: approval } : undefined;
           const delta = await checkStaticDelta(repo, gateBase, state.candidateSha, {
             kind, write_paths: task.write_paths, forbidden_paths: task.forbidden_paths,
-            allowed_files: kind === 'test_defect' ? undefined : input.allowedFiles,
+            allowed_files: input.allowedFiles,
           }, justification);
           if (delta.exitCode === 2) {
             state.exitCode = 2;
@@ -375,7 +550,11 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       }
 
       const keepRequest = resumingQa || continueAt === 'SelfChecking';
-      if (!keepRequest) state.requestId = state.history.filter(stage => stage === 'SelfChecking').length ? randomUUID() : input.requestId ?? randomUUID();
+      if (!keepRequest) {
+        delete state.retryFromRequestId;
+        delete state.qa;
+        state.requestId = state.history.includes('SelfChecking') ? randomUUID() : input.requestId ?? randomUUID();
+      }
       if (!state.requestId) throw new Error('Missing persisted TestRequest');
       if (!resumingQa) {
         if (state.stage !== 'SelfChecking') await mark('SelfChecking');
@@ -390,12 +569,17 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
               return result;
             } finally { await actions.teardownEnvironment?.(ctx); }
           })();
-          if (check.exitCode === 1 && !check.transportUncertain && !check.timedOut && !check.aborted &&
-              check.candidateSha === state.candidateSha && check.clientRequestId === clientId &&
-              state.selfFixes < 1 && state.productFixes + state.testFixes < 3 && actions.fix) {
-            await mark('Developing');
-            await fix('self_check');
-            continue;
+          if (check.exitCode === 1) {
+            evidenceReceiptGate(check, { candidateSha: state.candidateSha, clientRequestId: clientId });
+            const evidence_ref = `self-${clientId}.json`;
+            await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...check, evidence_ref, producer: 'dev_self_check',
+              command_id: input.selfCheckCommand, request_id: state.requestId, exit_code: check.exitCode }), null, 2));
+            if (state.selfFixes < 1 && state.productFixes + state.testFixes < 3 && actions.fix) {
+              await mark('Developing');
+              await fix('self_check');
+              continue;
+            }
+            throw new Error(`Self-check ${input.selfCheckCommand} failed (exit 1): ${check.stderr || check.stdout || evidence_ref}`);
           }
           selfCheckGate(check, { candidateSha: state.candidateSha, clientRequestId: clientId });
         } catch (error) { await pause(error); break; }
@@ -411,13 +595,19 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           await actions.afterSelfCheck?.({ ...context(cwd), developer, round: state.productFixes + state.testFixes + 1 });
         } catch (error) { await pause(error); break; }
         await mark('ReadyForTest');
-        if (!input.fixedCheckCommands?.length) await mark('Testing');
       }
+      const checks = await candidateChecks(input, base, state.candidateSha);
+      if (state.stage === 'ReadyForTest' && !checks.fixedCheckCommands.length) await mark('Testing');
       const handoffBody = await store.readArtifact(runId, 'handoff.json');
       if (!handoffBody) throw new Error('Missing persisted handoff');
-      const handoff = JSON.parse(handoffBody) as AgentIdentity;
-      handoffGate(handoff, { requestId: state.requestId, candidateSha: state.candidateSha,
+      const handoff = JSON.parse(handoffBody) as AgentIdentity & { request_id: string };
+      const renewing = state.retryFromRequestId && handoff.request_id === state.retryFromRequestId;
+      handoffGate(handoff, { requestId: renewing ? handoff.request_id : state.requestId, candidateSha: state.candidateSha,
         specRevision: approval.specRevision, planKey: task.plan_key, expectedBuildId });
+      if (renewing) {
+        handoff.request_id = state.requestId;
+        await artifact('handoff.json', JSON.stringify(handoff, null, 2));
+      }
       await withWorktree(repo, qaId, state.candidateSha, async qaCwd => {
         const ctx = context(qaCwd);
         const proofs = new Map<string, IssuedProof>();
@@ -430,22 +620,27 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           const exitCode = evidenceReceiptGate(report, { candidateSha: ctx.candidateSha, clientRequestId: receiptId });
           await checkDeliveryIdentity(checkContext, expectedBuildId, actions);
           const evidence_ref = `${producer === 'ci_fixed' ? 'fixed' : 'supplement'}-${receiptId}.json`;
-          const proof = { evidence_ref, producer, exit_code: exitCode, command_id: command };
-          await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...report, ...proof }), null, 2));
-          proofs.set(evidence_ref, { producer, exitCode, commandId: command });
+          const proof = { evidence_ref, producer, exit_code: exitCode, command_id: command,
+            ...(report.jobId && { jobId: report.jobId }) };
+          await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...report, ...proof, request_id: ctx.requestId }), null, 2));
+          return proof;
+        };
+        const register = <P extends EvidenceProducer>(proof: EvidenceReceipt<P>) => {
+          proofs.set(proof.evidence_ref, { producer: proof.producer, exitCode: proof.exit_code,
+            ...(proof.jobId && { commandId: proof.command_id, jobId: proof.jobId }) });
           return proof;
         };
         const issued = new Map<string, Promise<Supplement>>();
         const supplement = (command: string, sha: string) => {
-          if (sha !== ctx.candidateSha || !input.supplementCommands.includes(command)) {
+          if (sha !== ctx.candidateSha || !checks.supplementCommands.includes(command)) {
             throw new Error('Supplement requires an allowlisted command and the same candidate SHA');
           }
-          const pending = issued.get(command) ?? executeProof(command, 'qa_supplement');
+          const pending = issued.get(command) ?? executeProof(command, 'qa_supplement').then(register);
           issued.set(command, pending);
           return pending;
         };
         let raw: unknown;
-        let reused = false;
+        let recovered: ProofSeal | undefined;
         try {
           try {
             await actions.prepareEnvironment?.(ctx);
@@ -453,39 +648,31 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
             const saved = continueAt === 'Testing' ? await store.readArtifact(runId, 'result.json') : undefined;
             const seal = saved ? await store.readArtifact(runId, 'result-seal.json') : undefined;
             if (saved && seal) {
-              const proof = JSON.parse(seal) as { digest: string; requestId: string;
-                proofs?: Record<string, IssuedProof | string | null>; files?: string[] };
+              const proof = JSON.parse(seal) as ProofSeal;
               if (proof.requestId === ctx.requestId && proof.digest === digest(saved)) {
                 raw = JSON.parse(saved);
-                // Recover the actual outcome from each receipt, including older seals that only stored provenance.
-                for (const [name, entry] of Object.entries(proof.proofs ??
-                    Object.fromEntries((proof.files ?? []).map(name => [name, 'qa_supplement'])))) {
-                  const producer = typeof entry === 'string' ? entry : entry?.producer;
-                  if (producer !== 'ci_fixed' && producer !== 'qa_supplement') continue;
-                  const clientRequestId = /^(?:fixed|supplement)-(client-[a-f0-9]{32})\.json$/.exec(name)?.[1];
-                  if (!clientRequestId) continue;
-                  const receipt = JSON.parse(await store.readArtifact(runId, name) ?? 'null');
-                  if (receipt?.producer !== producer || receipt.evidence_ref !== name) continue;
-                  const archivedCode = receipt.exitCode === undefined ? receipt.exit_code : receipt.exitCode;
-                  const exitCode = evidenceReceiptGate({ ...receipt, exitCode: archivedCode },
-                    { candidateSha: ctx.candidateSha, clientRequestId });
-                  const cmdId = typeof entry === 'object' && entry?.commandId ? entry.commandId
-                    : typeof receipt.command_id === 'string' ? receipt.command_id : undefined;
-                  if ((receipt.exit_code === undefined || receipt.exit_code === exitCode) && (typeof entry === 'string' || entry?.exitCode === exitCode)) {
-                    proofs.set(name, { producer, exitCode, ...(cmdId ? { commandId: cmdId } : {}) });
-                  }
-                }
-                reused = true;
+                recovered = proof;
               }
             }
-            if (!reused) {
+            if (!recovered) {
+              actions.beforeQa?.(handoff);
               const fixedEvidence = [];
-              for (const command of new Set(input.fixedCheckCommands)) {
-                fixedEvidence.push(await executeProof(command, 'ci_fixed'));
+              const parallel = new Set(actions.parallelChecks);
+              const commands = checks.fixedCheckCommands;
+              for (let i = 0; i < commands.length;) {
+                signal?.throwIfAborted();
+                const group = [commands[i++]!];
+                if (i < commands.length && parallel.has(group[0]!) && parallel.has(commands[i]!)) group.push(commands[i++]!);
+                // Drain the whole pair before teardown, then preserve the declared receipt order.
+                const results = await Promise.allSettled(group.map(id => executeProof(id, 'ci_fixed')));
+                for (const result of results) {
+                  if (result.status === 'rejected') throw result.reason;
+                  fixedEvidence.push(register(result.value));
+                }
               }
               if (state.stage === 'ReadyForTest') await mark('Testing');
               raw = await actions.test({ ...context(qaCwd), buildId: expectedBuildId, sessionId: randomUUID(),
-                evidenceRoot, handoff, fixedEvidence, supplement });
+                evidenceRoot, handoff, fixedEvidence, supplement, supplementCommands: checks.supplementCommands });
             }
             await checkDeliveryIdentity(ctx, expectedBuildId, actions);
           } finally { await actions.teardownEnvironment?.(ctx); }
@@ -499,16 +686,17 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           const result = raw as QaResult;
           if (result.request_id !== ctx.requestId || result.tested_commit !== ctx.candidateSha ||
               result.build_id !== expectedBuildId) throw new Error('QA report identity drift');
-          if (result.status === 'passed') {
-            const acCmds = new Map((task.acceptance ?? []).filter(ac => ac.command).map(ac => [ac.id, ac.command!]));
-            await assertPassingDeliveryEvidence(result, { candidateSha: ctx.candidateSha, expectedBuildId,
-              requiredAcceptanceIds: required, evidenceRoot, requestId: ctx.requestId }, proofs, acCmds);
-          }
           const body = JSON.stringify(result, null, 2);
           if (JSON.stringify(redactEvidence(result), null, 2) !== body) throw new Error('QA result contains sensitive data');
-          if (!reused) {
-            const sealProofs = Object.fromEntries([...proofs].map(([k, { producer, exitCode }]) => [k, { producer, exitCode }]));
-            await artifact('result-seal.json', JSON.stringify({ digest: digest(body), requestId: ctx.requestId, proofs: sealProofs }));
+          const seal = recovered ?? { digest: digest(body), requestId: ctx.requestId, proofs: Object.fromEntries(proofs) };
+          if (result.status === 'passed') {
+            const receipts = await verifiedProofs(ctx, store, checks, seal, actions.expectedRefSha, expectedBuildId);
+            const acCmds = new Map((task.acceptance ?? []).filter(ac => ac.command).map(ac => [ac.id, ac.command!]));
+            await assertPassingDeliveryEvidence(result, { candidateSha: ctx.candidateSha, expectedBuildId,
+              requiredAcceptanceIds: required, evidenceRoot, requestId: ctx.requestId }, receipts, acCmds, checks.fixedCheckCommands);
+          }
+          if (!recovered) {
+            await artifact('result-seal.json', JSON.stringify(seal));
             await artifact('result.json', body);
             if (actions.afterReport) {
               try { await actions.afterReport(state); }
@@ -516,7 +704,10 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
             }
           }
           if (result.status === 'blocked' || result.status === 'inconclusive') {
-            await pause(result.summary ?? result.status, result.status);
+            const reason = result.summary || result.status;
+            await pause(result.failure_kind === 'quota'
+              ? `额度不足，可等额度恢复后 resume，或在新运行用 --override 指定可用模型。 ${reason}`
+              : reason, result.status);
           } else if (result.status === 'passed') {
             state.qa = 'passed';
             await mark('AwaitingMerge', { passedQaSha: ctx.candidateSha });
@@ -563,6 +754,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   });
   await artifact('run-summary.md', [
     `# Delivery ${runId}`, `- Stage: ${state.stage}`, `- Candidate: ${state.candidateSha}`,
+    await runSnapshot(store, state, task.plan_key),
     `- Design revision: ${approval.specRevision}`, `- QA: ${state.qa ?? 'not run'}`,
     `- Request: ${state.requestId ?? 'not created'}`, `- Exit: ${state.exitCode}`,
     `- Developer: ${safeLine(JSON.stringify(developer ?? {}))}`,
