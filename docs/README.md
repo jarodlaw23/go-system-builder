@@ -6,6 +6,7 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
+| `fw-v0.4.14-rc.1`，起点 `2434bd7`，发布 `054dadd` | `config_dir` 多后端隔离（Claude 多后端与原生 Codex/ZCode 共存）、`agy` 只读无头修复、内置默认精简配置、`remote-checks/` 独立落盘与轻量 Compound/Bot 会话规约 | 沿用既有分层与状态机；新增可选 `RuntimeSpec.config_dir`、内置角色默认值及 `.agent-runtime/remote-checks/`（读取兼容旧路径） | [决策与复验](plans/fw-v0.4.14.md) · [安装与切换](../README.md) · [进阶配置](advanced-reference.md) · 已发布候选标签 |
 | `fw-v0.4.13-rc.1`，起点 `4cbe6a4`，验收 `fce1161` | 托管角色覆盖与 `role` 统一切换、授权 `reverify`、远端前 `--probe-qa`、告警误判修复、轻量 Effort/Token 遥测与精简 MR 摘要 | 沿用既有配置加载与指纹校验，新增项目私有 `.agent-runtime/overrides/`，不新增第二套配置层或状态 | [决策与复验](plans/fw-v0.4.13.md) · [安装与切换](../README.md) · [进阶配置](advanced-reference.md) · 已发布候选标签 |
 | `fw-v0.4.12-rc.1`，起点 `bd5377c`，发布 `4cbe6a4` | Codex 强度、按需 QA 探测、复用会议原单与 MR 验收摘要 | 沿用既有阶段，CI 可校验验证版本并关联截图，初始化和审批精简 | [决策与复验](plans/fw-v0.4.12.md) · [原单接入](advanced-reference.md#issue-intake) · [验证版本与截图](advanced-reference.md#ci-identity) · 已发布候选标签 |
 | `fw-v0.4.11-rc.1`，起点 `306cdd7`，验收 `46dd1ab` | 防重复交付、减少无关上下文、安装与分支保护 | 复用现有租约，可选作业关联与两路固定检查，默认顺序不变 | [决策与复验](plans/fw-v0.4.11.md) · [并行配置](advanced-reference.md#parallel-checks) · [部署作业](advanced-reference.md#deployment-evidence) · 本地候选 |

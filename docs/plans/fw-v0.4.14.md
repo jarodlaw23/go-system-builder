@@ -48,3 +48,9 @@
 - **AC3（必选 · `fixed-e2e`）**：`profiles` 引用内置 `developer` / `dev-write` / `qa-readonly` / `no-tools` / `isolated-project` 时省略样板段仍可被 `loadConfig` 自动补齐并通过校验，显式定义项不被覆盖；既有 `setup`、`init --minimal` 与合并示例契约测试零破坏。
 - **AC4（必选 · `fixed-e2e`）**：远端检查 `RemoteIntent` 新写入落盘至 `.agent-runtime/remote-checks/<key>/state.json`（不污染 `.agent-runtime/runs/`），读取优先查 `remote-checks/` 并兼容回退读取旧 `.agent-runtime/runs/remote-<key>/state.json`。
 - **AC5（必选 · `self-check` & `fixed-e2e`）**：版本升至 `0.4.14-rc.1`；更新 `bot-soul.md`、`project-orchestrator`、`project-compound`、`README.md`、`docs/advanced-reference.md` 与 `config/project.example.yaml`（含会话边界、返修后轻量 compound 提示与多后端极简范式，零业务/内网硬编码）；`npm run build` 与全量 `npm test` 全部通过，无删测或削弱断言。
+
+## 实施与验收记录
+
+- **交付基线与过程**：基于公开基线 `2434bd7`（`fw-v0.4.13-rc.1`），由 `fw-v0.4.13-rc.1` 锁定调度器在隔离工作树执行全流程交付（开发与返修：`gpt-6.2-sol`，独立只读 QA：限制仅暴露 `Read/Glob/Grep` 的独立客户端模型）。首轮独立 QA 精准捕获 1 处旧测试夹具路径迁移遗漏并归类为 `test_defect`，经自动测试返修后最终候选 `bd73e0d`（脱敏整理发布为 `054dadd`）通过静态门禁、全量回归与独立只读 QA（`AwaitingMerge` / `qa: "passed"`）。
+- **干净环境回归**：`npm ci && npm run build && npm test -- --test-concurrency=3` 全部通过（219 项中 218 项通过、0 失败、1 项默认跳过的 opt-in 真实客户端冒烟）；`git diff --check` 通过。
+- **使用说明**：`RuntimeSpec.config_dir` 允许同一 `claude` 壳挂载多个隔离配置目录（如不同 Anthropic 兼容供应商，支持 `effort: max` 与 `--probe-qa`），同时原生 `codex`（可选独立 `CODEX_HOME`）与原生 `zcode` 自由共存；回退至 `0.4.13` 前须确认无在途远端检查（因新状态写入 `.agent-runtime/remote-checks/`）。
