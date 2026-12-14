@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -23,6 +23,37 @@ test('run snapshots remain readable through concurrent replacements and reopen',
   const after = await new FileStateStore(project).readState<{ generation: number }>('run-one');
   assert.ok(after && after.generation >= 1 && after.generation <= 12);
   assert.equal(await store.readState('run-two'), undefined);
+});
+
+test('remote check state uses a private directory and prefers the new copy over legacy state', async t => {
+  const project = await temporaryProject(t), store = new FileStateStore(project);
+  const runtime = join(project, '.agent-runtime'), checks = join(runtime, 'remote-checks');
+  assert.equal(await store.readRemoteIntentState('check'), undefined);
+  await store.writeRemoteIntentState('check', { generation: 1 });
+  await assert.rejects(readdir(join(runtime, 'runs')), { code: 'ENOENT' });
+  assert.equal((await lstat(checks)).mode & 0o777, 0o700);
+  assert.equal((await lstat(join(checks, 'check'))).mode & 0o777, 0o700);
+  assert.equal((await lstat(join(checks, 'check/state.json'))).mode & 0o777, 0o600);
+  await store.writeState('remote-old', { generation: 0 });
+  assert.deepEqual(await store.readRemoteIntentState('old'), { generation: 0 });
+  await store.writeRemoteIntentState('old', { generation: 2 });
+  assert.deepEqual(await new FileStateStore(project).readRemoteIntentState('old'), { generation: 2 });
+  assert.deepEqual(await store.readState('remote-old'), { generation: 0 });
+  assert.deepEqual(await store.listRuns(), []);
+  await assert.rejects(store.readRemoteIntentState('../old'), /Invalid remote intent key/);
+  await assert.rejects(store.writeRemoteIntentState('../old', {}), /Invalid remote intent key/);
+
+  const path = join(checks, 'old/state.json'), legacy = join(runtime, 'runs/remote-old/state.json');
+  await rm(path);
+  await symlink(legacy, path);
+  await assert.rejects(store.readRemoteIntentState('old'), /Unsafe state file/);
+  await store.writeRemoteIntentState('old', { generation: 3 });
+  assert.deepEqual(await store.readRemoteIntentState('old'), { generation: 3 });
+  assert.deepEqual(await store.readState('remote-old'), { generation: 0 });
+
+  await symlink(join(checks, 'old'), join(checks, 'linked'), 'dir');
+  await assert.rejects(store.readRemoteIntentState('linked'), /Unsafe remote check directory/);
+  await assert.rejects(store.writeRemoteIntentState('linked', {}), /Unsafe remote check directory/);
 });
 
 test('concurrent event appends retain every JSONL record and run boundaries', async t => {

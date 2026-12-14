@@ -2,6 +2,7 @@ export type RuntimeKind = 'mock' | 'codex' | 'agy' | 'zcode' | 'claude' | 'gener
 
 export interface RuntimeSpec {
   kind: RuntimeKind;
+  config_dir?: string;
   binary_path?: string;
   node_script_path?: string;
   node_binary_path?: string;

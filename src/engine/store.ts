@@ -23,7 +23,7 @@ async function readText(path: string): Promise<string | undefined> {
   let file;
   try {
     if (!(await lstat(path)).isFile()) throw new Error(`Unsafe state file: ${path}`);
-    file = await open(path, constants.O_RDONLY | noFollow);
+    file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | noFollow);
     if (!(await file.stat()).isFile()) throw new Error(`Unsafe state file: ${path}`);
     return await file.readFile('utf8');
   } catch (error) { if (errorCode(error) !== 'ENOENT') throw error; }
@@ -36,12 +36,16 @@ export class FileStateStore {
 
   private async runDirectory(runId: string | undefined, create: boolean): Promise<string | undefined> {
     if (runId !== undefined && !isSafeId(runId)) throw new Error(`Invalid run ID: ${runId}`);
+    return this.stateDirectory('runs', runId, create);
+  }
+
+  private async stateDirectory(section: 'runs' | 'remote-checks', id: string | undefined, create: boolean): Promise<string | undefined> {
     let path = this.root;
     if (!(await lstat(path)).isDirectory()) throw new Error(`Unsafe project directory: ${path}`);
-    for (const directory of ['.agent-runtime', 'runs', ...(runId === undefined ? [] : [runId])]) {
+    for (const directory of ['.agent-runtime', section, ...(id === undefined ? [] : [id])]) {
       path = join(path, directory);
       if (create) await mkdir(path, { mode: 0o700 }).catch(error => { if (errorCode(error) !== 'EEXIST') throw error; });
-      try { if (!(await lstat(path)).isDirectory()) throw new Error(`Unsafe run directory: ${path}`); }
+      try { if (!(await lstat(path)).isDirectory()) throw new Error(`Unsafe ${section === 'runs' ? 'run' : 'remote check'} directory: ${path}`); }
       catch (error) { if (!create && errorCode(error) === 'ENOENT') return undefined; throw error; }
     }
     return path;
@@ -53,6 +57,24 @@ export class FileStateStore {
     return contents === undefined ? undefined : JSON.parse(contents) as T;
   }
   writeState(runId: string, state: unknown): Promise<void> { return this.writeArtifact(runId, 'state.json', jsonLine(state)); }
+
+  async readRemoteIntentState<T = unknown>(key: string): Promise<T | undefined> {
+    if (!isSafeId(key)) throw new Error('Invalid remote intent key');
+    const dir = await this.stateDirectory('remote-checks', key, false);
+    const contents = dir ? await readText(join(dir, 'state.json')) : undefined;
+    if (contents !== undefined) return JSON.parse(contents) as T;
+    const legacyId = 'remote-' + key;
+    return isSafeId(legacyId) ? this.readState<T>(legacyId) : undefined;
+  }
+
+  async writeRemoteIntentState(key: string, state: unknown): Promise<void> {
+    if (!isSafeId(key)) throw new Error('Invalid remote intent key');
+    const contents = jsonLine(state);
+    const dir = await this.stateDirectory('remote-checks', key, true);
+    if (!dir) throw new Error('Unable to create remote check directory');
+    await this.replaceArtifact(dir, 'state.json', contents);
+  }
+
   async artifactDirectory(runId: string): Promise<string> {
     const dir = await this.runDirectory(runId, true);
     if (!dir) throw new Error('Unable to create run directory');
@@ -68,9 +90,13 @@ export class FileStateStore {
   }
   async writeArtifact(runId: string, name: string, contents: string): Promise<void> {
     this.assertArtifactName(name);
-    const dir = await this.artifactDirectory(runId), scratch = await mkdtemp(join(dir, '.state-'));
+    await this.replaceArtifact(await this.artifactDirectory(runId), name, contents);
+  }
+  private async replaceArtifact(dir: string, name: string, contents: string): Promise<void> {
+    const scratch = await mkdtemp(join(dir, '.state-'));
     try {
-      const temporary = join(scratch, 'state.json'), file = await open(temporary, 'wx', fileMode);
+      const temporary = join(scratch, 'state.json');
+      const file = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow, fileMode);
       try { await file.writeFile(contents); await file.sync(); } finally { await file.close(); }
       await rename(temporary, join(dir, name));
     } finally { await rm(scratch, { recursive: true, force: true }); }

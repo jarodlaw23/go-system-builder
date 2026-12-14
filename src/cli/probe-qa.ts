@@ -3,7 +3,7 @@ import { lstat, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createAgentAdapter } from '../adapters/index.js';
-import { runtimeAdvice } from '../adapters/options.js';
+import { configDirectoryError, resolveConfigDirectory, runtimeAdvice } from '../adapters/options.js';
 import { assertAgentHost, type AgentConfig } from '../config/loader.js';
 import { parseJsonOutput } from '../integrations/orca.js';
 
@@ -23,6 +23,8 @@ export async function probeQa(config: AgentConfig, root: string,
     return fail('当前通道未经验证。仅支持使用固定参数的 Codex、Claude 或 agy 只读客户端。');
   }
   if (runtime.node_script_path) runtime.node_script_path = resolve(root, runtime.node_script_path);
+  if (configDirectoryError(runtime)) return fail('QA 通道的配置目录无效，未发起请求。');
+  if (runtime.config_dir !== undefined) runtime.config_dir = resolveConfigDirectory(runtime.config_dir, root);
   for (const key of ['binary_path', 'node_binary_path'] as const) {
     const path = runtime[key];
     if (path && /[\\/]/.test(path)) runtime[key] = resolve(root, path);

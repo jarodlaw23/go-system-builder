@@ -31,7 +31,7 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本轮候选为 `fw-v0.4.13-rc.1`，尚未对外发布。
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本轮候选为 `fw-v0.4.14-rc.1`，尚未对外发布。
 
 ```bash
 which agent-workflow
@@ -56,6 +56,8 @@ agent-workflow setup --orca-bot <bot名> [--project /path/to/your-project]
 ```
 
 > 已有全局配置需要更新时加 `--force`。CLI 凭据只通过本机客户端登录态或受控环境变量注入，**严禁**将 Token 或 API Key 写入配置文件。
+
+可在全局 `runtimes` 以不同名称登记多个 Claude 兼容后端，每个条目设自己的 `config_dir`。原生 Codex 可用独立 `CODEX_HOME`，原生 ZCode 可同时登记并保留自己的启动参数。项目通过角色引用运行时名称。经授权可用 `doctor --probe-qa` 预检当前 QA 的只读客户端。[多后端配置示例](docs/advanced-reference.md#runtime-config-dir)
 
 ### 第二步：绑定业务项目（`init` / `sync`）
 
@@ -88,6 +90,8 @@ checks:
 
 Go 对应 `test: [go, test, ./...]`。先确认命令在本项目可用。其他技术栈请替换占位命令。本地默认校验 Git 候选，临时库和服务由项目自己隔离。
 
+需要显式定义角色时，可沿用全局运行时，把 `.workflow/project.yaml` 控制在约 15–25 行。完整 `profiles` 也可直接引用内置 `developer`、`dev-write`、`qa-readonly`、`no-tools` 和本地 `isolated-project`。同名显式定义优先。[精简项目示例](config/project.example.yaml)
+
 需要区分自测和独立回归时，可把上面的 `checks` 换成下例。这里假设已有 `test:e2e` 脚本，接入看板时选填下面的 GitLab 配置。
 
 ```yaml
@@ -100,7 +104,7 @@ checks:
 
 # 可选：需要对接公司 GitLab Issue / MR 看板时再取消下面注释（纯本地开发可完全不写）
 # gitlab:
-#   api_base_url: http://172.16.0.10:9999/api/v4
+#   api_base_url: https://gitlab.example.invalid/api/v4
 #   project_id: group/project
 #   token_env: WORKFLOW_GITLAB_TOKEN
 #   allow_insecure_http: true   # 仅允许内网 RFC1918 私网 HTTP，禁止公网明文 HTTP
@@ -191,6 +195,7 @@ qa: { runtime: review, model: review-model, effort: medium }
 - **显式调用单一阶段**：也可以按需直接点名 `$project-orchestrator`（或 `/project-orchestrator`）以及其余单阶段入口（`project-design`、`project-dev`、`project-fix`、`project-test`、`project-review`、`project-ops`、`project-compound`）。
 - **通过 Orca Bot 总控（支持多项目隔离与设计期原型混合接力）**：执行 `agent-workflow setup --orca-bot <bot名> [--project /path/to/your-project]` 无损生成/升级托管说明书（[templates/orca/bot-soul.md](templates/orca/bot-soul.md)）。
   - **多项目隔离**：1～2 个关联仓可共用 1 个 Bot；多个独立主力业务推荐 **一项目一 Bot**——加 `--project <目录>` 首次创建时自动生成单项目专管顶部骨架（防串台与记忆污染，也方便在 Orca 直接整仓挂载该项目 Skill），后续统一用 `--orca-bot` 升级托管区块。
+  - 独立需求建议各开一个 Bot 会话，Home Chat 汇总进度。只有经历返修或合后实测发现问题时，Bot 才在收尾询问是否沉淀为硬测试或一页经验。未回复就跳过。
   - **设计期原型混合接力**：先由擅长架构推理的模型在 Bot 定稿 `docs/plans/<topic>.md`；确认后由 Bot 按三级优先级（当次点名 > `SOUL.md` 顶部自定义偏好 > 按需向用户确认）执行 `orca agent launch --surface chat --focus` 拉起擅长 UI 的独立可见会话仅在原型草稿目录高频微调（零传话、不碰正式代码）；定稿后回 Bot 比对差异并回填唯一设计基线锁 SHA，再交由 `agent-workflow` 确定性引擎完成开发、防删测门禁、独立只读 QA 与 MR 交付。
   - 顶部自定义保留区示例（`~/.orca/bots/<bot名>/SOUL.md`，托管块升级绝不覆盖）：
     ```markdown

@@ -1,7 +1,24 @@
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import type { RuntimeSpec } from '../types/index.js';
+import { environmentSecrets, redactText } from './process-tree.js';
+
+export function configDirectoryError(runtime: RuntimeSpec): string | undefined {
+  const dir = runtime.config_dir;
+  if (dir === undefined) return;
+  if (runtime.kind !== 'claude' && runtime.kind !== 'codex') return 'config_dir is only supported for claude and codex';
+  if (typeof dir !== 'string' || !dir.trim() || /[\u0000-\u001f\u007f-\u009f]/u.test(dir) ||
+      redactText(dir, environmentSecrets()) !== dir) return 'Invalid or sensitive config_dir';
+}
+
+export function resolveConfigDirectory(dir: string, cwd: string): string {
+  return dir.startsWith('~/') ? resolve(join(process.env.HOME || homedir(), dir.slice(2))) : resolve(cwd, dir);
+}
 
 // The adapter knows which arguments it can send, not which models the account can access.
 export function optionError(runtime: RuntimeSpec, effort?: string, tools: readonly string[] = [], model?: string): string | undefined {
+  const configIssue = configDirectoryError(runtime);
+  if (configIssue) return configIssue;
   const { kind, args = [] } = runtime;
   if (effort !== undefined && !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) return 'Invalid effort level';
   if (args.length && (kind === 'codex' || kind === 'claude')) return 'Use generic-cli for custom arguments';

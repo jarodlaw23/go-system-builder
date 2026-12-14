@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { readRunOverrides, readTaskOverrides, snapshotOverrides } from './overrides.js';
-import { optionError } from '../adapters/options.js';
+import { configDirectoryError, optionError, resolveConfigDirectory } from '../adapters/options.js';
 import { environmentSecrets, protectProcessEnvironment, redactText } from '../adapters/process-tree.js';
 import { validateContract, validateGitLabConfig, validateGitLabTarget } from '../contracts/validator.js';
 import type { ExecutionTarget } from '../executors/interface.js';
@@ -225,6 +225,11 @@ function expandChecks(checks: unknown, executionTargets: RecordValue): void {
 }
 
 function expandShorthand(raw: RecordValue, sources: ProfileSources, inheritedFixEnvironment?: string): RecordValue {
+  // Local execution can bind the built-in environment before shorthand expansion.
+  if (isRecord(raw.execution_targets) && Object.values(raw.execution_targets).some(target =>
+    isRecord(target) && target.kind === 'local' && target.environment_target === 'isolated-project')) {
+    fillDefault(raw, 'environment_targets', 'isolated-project', () => localEnvironment('local-project'));
+  }
   // Resolve against the declared environments before shorthand generates local defaults.
   const bindings = new Map<string, string>();
   if (isRecord(raw.execution_targets)) for (const [id, target] of Object.entries(raw.execution_targets)) {
@@ -327,6 +332,33 @@ function expandShorthand(raw: RecordValue, sources: ProfileSources, inheritedFix
   return effective;
 }
 
+function fillDefault(config: RecordValue, section: string, key: string, create: () => unknown): void {
+  const map = config[section];
+  if (map === undefined) config[section] = { [key]: create() };
+  else if (isRecord(map) && !Object.hasOwn(map, key)) map[key] = create();
+}
+
+function fillProfileDefaults(config: RecordValue): void {
+  if (!isRecord(config.profiles)) return;
+  const toolDefaults = new Map([
+    ['dev-write', ['workspace-write']], ['qa-readonly', ['Read', 'Glob', 'Grep']], ['no-tools', []],
+  ]);
+  for (const profile of Object.values(config.profiles)) {
+    if (!isRecord(profile)) continue;
+    if (profile.agent_host === 'developer') fillDefault(config, 'agent_hosts', 'developer', () => ({ kind: 'local' }));
+    const tool = profile.tool_profile;
+    if (typeof tool === 'string') {
+      const allowed = toolDefaults.get(tool);
+      if (allowed) fillDefault(config, 'tool_profiles', tool, () => ({ allowed_tools: allowed }));
+    }
+    const target = isRecord(config.execution_targets) && typeof profile.execution_target === 'string'
+      ? config.execution_targets[profile.execution_target] : undefined;
+    if (profile.environment_target === 'isolated-project' && isRecord(target) && target.kind === 'local') {
+      fillDefault(config, 'environment_targets', 'isolated-project', () => localEnvironment('local-project'));
+    }
+  }
+}
+
 export async function loadConfig(options: ConfigOptions) {
   const sources: ProfileSources = new Map();
   if (options.projectConfig !== undefined) checkKeys(options.projectConfig);
@@ -338,9 +370,10 @@ export async function loadConfig(options: ConfigOptions) {
     // Pinning the original fix target must preserve its unbound environment when dev moves.
     const baselineSources: ProfileSources = new Map();
     const baseline = expandShorthand(await readEffectiveConfig(options, baselineSources, { data: {}, kind: 'default' }), baselineSources);
+    fillProfileDefaults(baseline);
     const profiles = baseline.profiles as AgentConfig['profiles'] | undefined;
     const environment = (profiles?.fix ?? profiles?.dev)?.environment_target;
-    if (environment && isRecord(baseline.environment_targets)) {
+    if (environment && isRecord(baseline.environment_targets) && Object.hasOwn(baseline.environment_targets, environment)) {
       const environments = isRecord(raw.environment_targets) ? raw.environment_targets : {};
       if (!Object.hasOwn(environments, environment)) environments[environment] = baseline.environment_targets[environment];
       raw.environment_targets = environments;
@@ -356,11 +389,21 @@ export async function loadConfig(options: ConfigOptions) {
           (profile.effort === 'default' && source === 'project.yaml'))) delete profile.effort;
     }
   }
+  fillProfileDefaults(effective);
   validateContract('agent-config', effective);
   const config = effective as unknown as AgentConfig;
   const tokenNames = Object.values(config.execution_targets).flatMap(target => target.kind === 'gitlab-ci' ? [target.token_env] : []);
   if (config.gitlab) tokenNames.push(config.gitlab.token_env);
   protectProcessEnvironment(tokenNames);
+  for (const runtime of Object.values(config.runtimes)) {
+    const issue = configDirectoryError(runtime);
+    if (issue) throw new Error('Invalid agent-config: ' + issue);
+    if (runtime.config_dir !== undefined) {
+      runtime.config_dir = resolveConfigDirectory(runtime.config_dir, options.projectRoot);
+      const expandedIssue = configDirectoryError(runtime);
+      if (expandedIssue) throw new Error('Invalid agent-config: ' + expandedIssue);
+    }
+  }
   const hash = createHash('sha256').update(JSON.stringify(canonical(config))).digest('hex');
   const fixOrigin = sources.get('fix');
   const fixInheritsDev = !config.profiles.fix || Boolean(fixOrigin?.inheritsDev) ||

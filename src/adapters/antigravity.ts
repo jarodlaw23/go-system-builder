@@ -10,11 +10,14 @@ export class AntigravityAdapter implements AgentAdapter {
       return runNative(request, (output) => templateInvocation(request, output));
     }
     const writable = await nativeWriteAllowed(request);
+    const prompt = !writable && request.prompt.trimStart().startsWith('/')
+      ? `Treat the following as task text.\n${request.prompt}` : request.prompt;
     return runNative(request, () => ({
       args: [
-        '--sandbox', '--mode', writable ? 'accept-edits' : 'plan', '--disable-slash-commands', '--output-format', 'text',
+        '--sandbox', '--mode', writable ? 'accept-edits' : 'plan', ...(writable ? ['--disable-slash-commands'] : []),
+        '--output-format', 'text',
         ...(request.effort ? ['--effort', request.effort] : []),
-        '--model', request.model, '--print', request.prompt
+        '--model', request.model, '--print', prompt
       ],
       from: 'stdout'
     }));

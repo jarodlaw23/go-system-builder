@@ -1,6 +1,32 @@
 # 临时角色切换用 role set --plan-key KEY。用 role show 核对，role clear 恢复任务默认。
 # 项目默认变更用 role default 预览，确认后加 --apply。用 --effort default 选择客户端默认。
 # 用户授权后可在交付或复验时加 --probe-qa，在远端 CI 前检查 QA 通道。
+# 业务项目可单独使用下面的本地示例。claude-primary、codex-isolated 在全局 runtimes 登记，
+# 可各设 config_dir。其他后端可用独立 Claude 目录或独立的原生 ZCode 条目。
+# default_profile: dev
+# dispatcher_host: configure-dispatcher-host
+# allowed_trigger_users: []
+# profiles:
+#   dev:
+#     runtime: codex-isolated
+#     model: replace-with-dev-model
+#     agent_host: developer
+#     tool_profile: dev-write
+#     execution_target: project-local
+#     environment_target: isolated-project
+#   qa:
+#     runtime: claude-primary
+#     model: replace-with-qa-model
+#     effort: max
+#     agent_host: developer
+#     tool_profile: qa-readonly
+#     execution_target: project-local
+#     environment_target: isolated-project
+# checks:
+#   self-check: [npm, test]
+#   fixed-e2e: [npm, run, test:e2e]
+#
+# 下方配置与 agents.example.yaml 合并可运行随包 mock 示例。
 # Replace with the exact hostname of the sole dispatcher.
 dispatcher_host: configure-dispatcher-host
 allowed_trigger_users: []

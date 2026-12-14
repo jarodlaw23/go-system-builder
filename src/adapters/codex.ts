@@ -1,5 +1,6 @@
 import type { AgentAdapter, AgentRequest, AgentResult } from './interface.js';
 import { nativeWriteAllowed, retainSession, runNative } from './native.js';
+import { resolveConfigDirectory } from './options.js';
 
 export class CodexAdapter implements AgentAdapter {
   async run(request: AgentRequest): Promise<AgentResult> {
@@ -18,7 +19,11 @@ export class CodexAdapter implements AgentAdapter {
         ...(request.effort ? ['--config', `model_reasoning_effort="${request.effort}"`] : []),
         '--color', 'never', '--model', request.model, '--output-last-message', output, '-'
       ],
-      stdin: request.prompt, from: 'file'
+      stdin: request.prompt, from: 'file',
+      env: request.runtime.config_dir === undefined ? undefined : {
+        ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'CODEX_HOME')),
+        CODEX_HOME: resolveConfigDirectory(request.runtime.config_dir, request.cwd),
+      },
     }));
   }
 }

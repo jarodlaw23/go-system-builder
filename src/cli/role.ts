@@ -27,7 +27,7 @@ function describe(loaded: Loaded) {
     const dev = role === 'fix' && loaded.fixInheritsDev ? sources.get('dev') : undefined;
     const tools = config.tool_profiles[profile.tool_profile]!.allowed_tools;
     const opposite = role === 'qa' ? [config.profiles.dev, effectiveRole(loaded, 'fix')] : [config.profiles.qa];
-    const candidates = Object.entries(config.profiles).flatMap(([name, other]) => {
+    const profileCandidates = Object.entries(config.profiles).flatMap(([name, other]) => {
       const runtime = config.runtimes[other.runtime]!;
       if (other.runtime === profile.runtime || runtime.kind === 'mock' ||
           other.tool_profile !== profile.tool_profile || other.agent_host !== profile.agent_host ||
@@ -39,13 +39,21 @@ function describe(loaded: Loaded) {
         basis: '同一主机、工具权限和执行环境，请求强度受适配器支持', verified: false,
         detail: '模型访问权限与额度未验证' }];
     });
+    const represented = new Set(profileCandidates.map(candidate => candidate.runtime));
+    const runtimeCandidates = Object.entries(config.runtimes).flatMap(([name, runtime]) => {
+      if (name === profile.runtime || runtime.kind === 'mock' || represented.has(name) ||
+          (role === 'qa' && (profile.persist_session || !qaTools(tools))) ||
+          optionError(runtime, profile.effort, tools, profile.model)) return [];
+      return [{ runtime: name, basis: '已登记的运行时，可沿用当前工具配置', verified: false,
+        detail: '请选择模型，客户端可用性、模型访问权限与额度未验证' }];
+    });
     return [role, {
       runtime: profile.runtime, model: profile.model, requestedEffort: profile.effort ?? null,
       where: profile.execution_target, environment: profile.environment_target, host: profile.agent_host,
       allowedTools: tools, persistSession: profile.persist_session ?? false,
       source: Object.fromEntries(['runtime', 'model', 'effort', 'execution_target', 'environment_target'].map(key =>
         [key, fields?.[key as keyof typeof fields] ?? dev?.[key as keyof typeof dev] ?? 'default'])),
-      candidates,
+      candidates: [...profileCandidates, ...runtimeCandidates],
     }];
   }));
 }

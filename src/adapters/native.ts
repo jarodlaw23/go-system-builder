@@ -63,11 +63,12 @@ export async function nativeWriteAllowed(request: AgentRequest): Promise<boolean
 }
 
 // Keep workflow credentials and project-specific environment out of synthetic probes.
-function probeEnvironment(kind: RuntimeSpec['kind'], env = process.env): NodeJS.ProcessEnv {
+function probeEnvironment({ kind, config_dir }: RuntimeSpec, env = process.env): NodeJS.ProcessEnv {
   const allowed = new Set(['PATH', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'LANG', 'LC_ALL', 'TMPDIR', 'TEMP', 'TMP']);
   const provider = kind === 'codex' ? ['CODEX_HOME', 'OPENAI_API_KEY', 'OPENAI_BASE_URL']
     : kind === 'claude' ? ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
-      'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL']
+      'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+      ...(config_dir === undefined ? [] : ['CLAUDE_CODE_EFFORT_LEVEL'])]
     : kind === 'agy' ? ['GEMINI_API_KEY', 'GOOGLE_API_KEY'] : [];
   return Object.fromEntries(Object.entries(env).filter(([key]) => allowed.has(key.toUpperCase()) || provider.includes(key)));
 }
@@ -136,14 +137,14 @@ function usageFields(usage: Record<string, unknown> | undefined, cached: string)
 
 export async function runNative(
   request: AgentRequest,
-  makeInvocation: (privateOutputPath: string) => NativeInvocation
+  makeInvocation: (privateOutputPath: string) => NativeInvocation | Promise<NativeInvocation>
 ): Promise<AgentResult> {
   validateRequest(request);
   const { binary, prefix } = launcher(request.runtime, request.cwd);
   const scratch = await mkdtemp(join(tmpdir(), 'agent-workflow-fileout-'));
   try {
     const output = join(scratch, 'reply.json');
-    const invocation = makeInvocation(output);
+    const invocation = await makeInvocation(output);
     const secrets = environmentSecrets(invocation.env);
     const args = [...prefix, ...invocation.args];
     if ([binary, ...args].some(arg => redactText(arg, secrets) !== arg)) throw new Error('Runtime arguments contain sensitive text');
@@ -229,7 +230,7 @@ export async function runNative(
     const result = await runProcess({
       binary, args, cwd: request.cwd,
       stdin: invocation.stdin, signal: request.signal, timeoutMs: request.timeoutMs,
-      env: request.qaProbe ? probeEnvironment(kind, invocation.env) : invocation.env,
+      env: request.qaProbe ? probeEnvironment(request.runtime, invocation.env) : invocation.env,
       stdoutLimitBytes: invocation.from === 'stdout' ? FILE_OUT_LIMIT_BYTES : LOG_LIMIT_BYTES,
       onLine,
     });

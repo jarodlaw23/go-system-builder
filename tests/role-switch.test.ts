@@ -24,7 +24,7 @@ test('role commands isolate pending switches by task and project and preserve in
   const global = join(root, 'global.yaml');
   const config = [
     'dev: { runtime: codex, model: baseline, effort: medium }',
-    'qa: { runtime: claude, model: reviewer, effort: high }',
+    'qa: { runtime: claude, model: reviewer, effort: max }',
     'runtimes: { agy: { kind: agy, binary_path: agy } }',
     'checks: { test: [node, --version] }',
     'execution_targets: { other: { kind: local, commands: {} } }',
@@ -106,6 +106,31 @@ test('role commands isolate pending switches by task and project and preserve in
   const blockRole = (await run('show')).roles.qa;
   assert.equal(blockRole.runtime, 'agy');
   assert.equal(blockRole.where, 'other');
+});
+
+test('role show lists registered runtime candidates from both layers without exposing configuration directories', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'workflow-runtime-candidates-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const global = join(root, 'global.yaml');
+  await mkdir(join(root, '.workflow'));
+  await writeFile(global, `
+qa: { runtime: primary, model: reviewer }
+checks: {}
+runtimes:
+  primary: { kind: claude, binary_path: claude, config_dir: ~/private-primary }
+  secondary: { kind: claude, binary_path: claude, config_dir: ~/private-secondary }
+  fixture: { kind: mock }
+`);
+  await writeFile(join(root, '.workflow/project.yaml'), `
+runtimes:
+  codex-native: { kind: codex, binary_path: codex, config_dir: ~/private-codex }
+  zcode-native: { kind: zcode, binary_path: zcode, args: ['{{model}}', '{{allowed_tools}}'] }
+`);
+  const { stdout } = await exec(process.execPath, [cli, 'role', 'show', '--project', root, '--global', global, '--json']);
+  assert.doesNotMatch(stdout, /private-primary|private-secondary|private-codex|config_dir/);
+  const { candidates } = JSON.parse(stdout).roles.qa;
+  assert.deepEqual(candidates.map(({ runtime, verified }) => [runtime, verified]),
+    [['secondary', false], ['codex-native', false], ['zcode-native', false]]);
 });
 
 

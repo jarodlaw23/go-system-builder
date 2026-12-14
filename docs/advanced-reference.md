@@ -23,6 +23,28 @@
 - **六大维度**：`model`、`runtime`（`mock` / `codex` / `agy` / `zcode` / `claude` / `generic-cli`）、`agent_host`（`local` / `remote-approved`）、`tool_profile`（如 `qa-readonly` 禁写）、`execution_target`（`local` / `ssh` / `gitlab-ci` / `mock`）、`environment_target`（`isolated_test` 等，`verify_identity` 必须输出 `{candidate_sha, build_id}`）。
 - **ZCode 与 Generic CLI** 可用 `binary_path` 或 `node_script_path`。参数槽 `{{model}}` 必填，`{{prompt}}`、`{{output_path}}`、`{{cwd}}` 按需使用，每个槽各占一个参数。显式指定推理强度时须提供 `{{effort}}`，非空工具清单须提供 `{{allowed_tools}}`。仅使用确实执行工具限制的受信任启动器。空清单表示禁用工具，旧版无工具启动器可不传工具槽。独立 QA 只读，禁止开启 `persist_session`。
 
+<a id="runtime-config-dir"></a>
+
+### 在全局登记多个后端
+
+将这些条目合入全局配置的 `runtimes`，再在项目的 `dev`、`qa` 或 `profiles` 引用对应名称。
+
+```yaml
+runtimes:
+  claude-primary: { kind: claude, binary_path: claude, config_dir: ~/.claude-primary }
+  claude-secondary: { kind: claude, binary_path: claude, config_dir: ~/.claude-secondary }
+  codex-isolated: { kind: codex, binary_path: codex, config_dir: ~/.codex-isolated }
+  zcode-native:
+    kind: zcode
+    binary_path: zcode
+    # 按本机受信客户端的版本填入经过验证的 args 模板
+```
+
+- `config_dir` 仅用于 Claude 和 Codex。支持 `~/`，相对路径以项目根目录解析。配置指纹包含解析后的目录，客户端设置与凭据留在本机。
+- Claude 设置 `CLAUDE_CONFIG_DIR`，清除继承的 `ANTHROPIC_*` 和 `CLAUDE_CODE_*`，再从指定目录的 `settings.json` 读取这两类变量。角色显式 `effort` 优先。Codex 设置 `CODEX_HOME` 并保留固定沙箱参数。未配置目录的运行时沿用客户端原有配置。
+- `doctor --probe-qa` 用同一个原生只读适配器和合成输入验证通道。探测仅传基本系统变量及该客户端所需的允许列表，工作流凭据由进程边界过滤。`role show` 的候选只反映登记配置，客户端可用性、模型访问和额度需另行验证。
+- 精简项目可省略已引用的内置定义。框架补齐本机 `developer`、`dev-write`、`qa-readonly`、`no-tools` 和本地 `isolated-project`，保留显式定义。远端目标仍须登记配套隔离环境。[项目示例](../config/project.example.yaml)
+
 ---
 
 ## 3. 单次推理、独立测试与真实模型冒烟
@@ -33,6 +55,7 @@ agent-workflow run --task FILE --project DIR [--profile NAME] [--fixture FILE | 
 ```
 
 - `run --task` 将请求、运行时、模型、宿主与提交校验结果落盘到 `.agent-runtime/runs/<runId>/file-out.json`（候选 SHA 须等于当前 HEAD；`--fixture` 仅限 `mock`）。单次推理不授予独立验收通过。
+- 新的远端检查状态保存在 `.agent-runtime/remote-checks/<key>/state.json`。续跑和对账优先读此处，缺失时回读历史 `.agent-runtime/runs/remote-<key>/state.json`。
 - 传入 `--check ID` 时仅在 `isolated_test` 环境执行指定固定命令，不触发推理。
 - 运行仓库内置真实双 CLI 冒烟（需已登录原生客户端且允许调用真实模型网关）：
 

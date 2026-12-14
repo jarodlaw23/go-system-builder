@@ -7,6 +7,9 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { ProcessOptions, ProcessResult } from '../src/adapters/process-tree.ts';
 import { LocalExecutor } from '../dist/executors/local.js';
+import { createHash } from 'node:crypto';
+import { readRemoteIntent, runRemoteIntent } from '../dist/engine/dispatcher.js';
+import { FileStateStore } from '../dist/engine/store.js';
 import { MockExecutionAdapter } from '../dist/executors/mock.js';
 import { SSHExecutor } from '../dist/executors/ssh.js';
 import { git, headSha } from '../dist/integrations/git.js';
@@ -26,6 +29,31 @@ function processResult(patch: Partial<ProcessResult> = {}): ProcessResult {
     truncated: false, stdoutTruncated: false, ...patch,
   };
 }
+
+test('remote check reconciliation queries the legacy request and writes completion only to the new ledger', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workflow-remote-ledger-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new FileStateStore(root);
+  const { commandId, candidateSha, clientRequestId } = makeRequest(root);
+  const request = { commandId, candidateSha, stage: 'Testing' } as const, runId = 'existing-run';
+  const key = createHash('sha256').update(JSON.stringify([runId, request.stage, commandId, candidateSha])).digest('hex');
+  const legacy = { ...request, clientRequestId, status: 'running', remoteJobId: 'job-123', attempts: 1 };
+  await store.writeState('remote-' + key, legacy);
+  assert.deepEqual(await readRemoteIntent(root, runId, request), legacy);
+  const completed = await runRemoteIntent(root, runId, request, {
+    launch: async () => assert.fail('An existing remote check must not be launched again'),
+    query: async (identity, jobId) => {
+      assert.deepEqual(identity, { commandId, candidateSha, clientRequestId });
+      assert.equal(jobId, legacy.remoteJobId);
+      return { ...identity, state: 'completed', jobId, exitCode: 0 };
+    },
+  });
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.exitCode, 0);
+  assert.equal(completed.attempts, 1);
+  assert.deepEqual(await readRemoteIntent(root, runId, request), JSON.parse(JSON.stringify(completed)));
+  assert.deepEqual(await store.readState('remote-' + key), legacy);
+});
 
 test('mock execution reports the candidate and request it was given', async () => {
   const request = makeRequest(tmpdir());

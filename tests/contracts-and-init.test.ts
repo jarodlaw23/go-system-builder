@@ -457,6 +457,66 @@ test('shorthand config expands a 10-line project file into a validated six-dimen
   assert.deepEqual(JSON.parse(identity.stdout), { candidate_sha: candidateSha, build_id: localEnv.expected_build_id });
 });
 
+test('full profiles fill only referenced built-in defaults and preserve explicit definitions and identity', async t => {
+  const root = await fixture(t);
+  const globalPath = join(root, 'global.yaml');
+  const profile = { runtime: 'claude', model: 'local-reviewer', agent_host: 'developer',
+    execution_target: 'project-local', environment_target: 'isolated-project' };
+  await writeFile(globalPath, JSON.stringify({
+    default_profile: 'dev', dispatcher_host: hostname(), allowed_trigger_users: [],
+    runtimes: { claude: { kind: 'claude', binary_path: 'claude' } },
+    profiles: {
+      dev: { ...profile, tool_profile: 'dev-write' },
+      qa: { ...profile, tool_profile: 'qa-readonly' },
+      probe: { ...profile, tool_profile: 'no-tools' },
+    },
+    execution_targets: { 'project-local': { kind: 'local', commands: {}, environment_target: 'isolated-project' } },
+  }));
+  const opts = { projectRoot: root, globalPath };
+  const { config: loaded, config_hash } = await loadConfig(opts);
+  assert.deepEqual(loaded.agent_hosts, { developer: { kind: 'local' } });
+  assert.deepEqual(loaded.tool_profiles, {
+    'dev-write': { allowed_tools: ['workspace-write'] },
+    'qa-readonly': { allowed_tools: ['Read', 'Glob', 'Grep'] },
+    'no-tools': { allowed_tools: [] },
+  });
+  assert.deepEqual(loaded.environment_targets, { 'isolated-project': localEnvironment('local-project') });
+  const same = await loadConfig({ ...opts, projectConfig: {
+    agent_hosts: loaded.agent_hosts, tool_profiles: loaded.tool_profiles, environment_targets: loaded.environment_targets,
+  } });
+  assert.equal(same.config_hash, config_hash);
+  const explicit = await loadConfig({ ...opts, projectConfig: {
+    agent_hosts: { developer: { kind: 'local', host: 'registered-host' } },
+    tool_profiles: { 'qa-readonly': { allowed_tools: [] } },
+    environment_targets: { 'isolated-project': localEnvironment('explicit-build') },
+  } });
+  assert.deepEqual(explicit.config.agent_hosts.developer, { kind: 'local', host: 'registered-host' });
+  assert.deepEqual(explicit.config.tool_profiles['qa-readonly'], { allowed_tools: [] });
+  assert.deepEqual(explicit.config.environment_targets['isolated-project'], localEnvironment('explicit-build'));
+  assert.notEqual(explicit.config_hash, config_hash);
+});
+
+test('isolated config directories are validated for every registered runtime and bound to the config fingerprint', async t => {
+  const root = await fixture(t), globalPath = join(root, 'global.yaml');
+  await writeFile(globalPath, JSON.stringify(config));
+  const opts = { projectRoot: root, globalPath };
+  for (const kind of ['mock', 'agy', 'zcode', 'generic-cli']) {
+    const entry = { kind, ...(kind === 'mock' ? {} : { binary_path: 'native' }), config_dir: 'isolated' };
+    assert.throws(() => validateContract('agent-config', { ...config, runtimes: { ...config.runtimes, extra: entry } }),
+      /Invalid agent-config/);
+    await assert.rejects(loadConfig({ ...opts, projectConfig: { runtimes: { extra: entry } } }), /Invalid agent-config/);
+  }
+  for (const dir of ['', '  ', 'bad\npath', 'bad\u0085path', 'https://name:opaque@example.invalid']) {
+    await assert.rejects(loadConfig({ ...opts, projectConfig: { runtimes: { claude: { config_dir: dir } } } }),
+      error => error instanceof Error && /Invalid agent-config/.test(error.message) && !error.message.includes('opaque'));
+  }
+  const loadDir = (dir: string) => loadConfig({ ...opts, projectConfig: { runtimes: { codex: { config_dir: dir } } } });
+  const relative = await loadDir('isolated');
+  assert.equal(relative.config.runtimes.codex.config_dir, join(root, 'isolated'));
+  assert.equal(relative.config_hash, (await loadDir(join(root, 'isolated'))).config_hash);
+  assert.notEqual(relative.config_hash, (await loadDir('other')).config_hash);
+});
+
 test('shorthand config merges global defaults with project overrides and updates config_hash', async t => {
   const root = await fixture(t);
   await mkdir(join(root, '.workflow'));

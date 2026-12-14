@@ -122,9 +122,9 @@ const [candidateSha, clientRequestId, commandId] = argv;
 assert.equal(host, 'test-host.invalid');
 assert.equal(remote, '/verify');
 assert.equal(argv.length, 3);
-const runs = ${JSON.stringify(join(repo, '.agent-runtime', 'runs'))};
-const intent = readdirSync(runs).filter(id => id.startsWith('remote-'))
-  .map(id => JSON.parse(readFileSync(join(runs, id, 'state.json'), 'utf8')))
+const remoteChecks = ${JSON.stringify(join(repo, '.agent-runtime', 'remote-checks'))};
+const intent = readdirSync(remoteChecks)
+  .map(key => JSON.parse(readFileSync(join(remoteChecks, key, 'state.json'), 'utf8')))
   .find(state => state.clientRequestId === clientRequestId);
 assert.equal(intent?.status, 'dispatching');
 assert.equal(intent.candidateSha, candidateSha);

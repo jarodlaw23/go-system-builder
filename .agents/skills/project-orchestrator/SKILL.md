@@ -26,6 +26,7 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
    - 测试命令 `checks`（如 `self-check`、`fixed-e2e`）及是否启用自动返修 `auto_fix`。
 3. 在 `.workflow/project.yaml` 原有角色下只改用户指定的字段，沿用 `profiles` 或简写，保留权限、主机、检查和环境。用 `agent-workflow doctor --project .` 核对角色、强度来源和客户端探测结果。区分额度、限流与权限错误。新 QA 通道经授权可用 `doctor --probe-qa` 做真实只读探测，可能消耗额度。不同别名可能共用额度，未经同意不切换。首次接入 GitLab 时，按授权用 `agent-workflow gitlab bootstrap --project .` 补齐阶段标签与看板列。
 4. 若用户在 Orca 中使用常驻 Bot 调度（多个独立主力业务项目推荐**一项目一 Bot** 防串台与记忆污染），可执行 `agent-workflow setup --orca-bot <bot名> [--project <项目目录>]` 首次生成单项目专管骨架或按托管标记块无损刷新 `~/.orca/bots/<name>/SOUL.md`（保留顶部自定义项目绑定、默认 UI 原型模型偏好与人设）。
+   每个独立业务需求建议使用独立 Bot 会话，绑定任务键。Home Chat 用作总控看板，按任务键查进度和证据。
 
 ## 2. 按影响说明方案与结果
 
@@ -50,8 +51,9 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
    - 用户询问进度、要求暂停、插话改思路、续跑或取消时，转译调用 `agent-workflow runs` / `status` / `logs -f` / `pause` / `steer` / `resume` / `cancel`（参照 [运行操作](../project-ops/SKILL.md)，变更状态前先一句话确认）。
 4. **合前确认与收尾**：
    - 只读核对 `status`、`run-summary.md` 与 `git diff --stat`。跨工作区只摘录“交接快照”一行。接手时按原计划、MR 和 Issue 回复核对实际运行状态、最新候选与独立 QA。当前仓未查到时说明查询范围，不能推断从未运行。未绑定的本地记录不能代替 GitLab 合前确认。
-   - 获用户明确同意后执行 `agent-workflow approve --merge --run ID`。GitLab 模式等待网页人工合并 MR 后，再执行同一命令收尾。可用 `gitlab branches` 只读盘点短分支。若期间经历过自动返修，建议提醒用户用 `project-compound` 沉淀踩坑经验至 `docs/solutions/`。
+   - 获用户明确同意后执行 `agent-workflow approve --merge --run ID`。GitLab 模式等待网页人工合并 MR 后，再执行同一命令收尾。可用 `gitlab branches` 只读盘点短分支。
    - 配置了 `post_merge_stage` 时，合入后仍待环境验证。按[环境验收说明](../../references/gitlab-and-remote-ci.md#deployment-evidence)整理同批实测记录，经授权用 `agent-workflow gitlab close --plan-key KEY --evidence FILE` 逐单关单。缺证或未通过的保留待验。
+   - 仅在交付经历返修或合后环境实测发现真实问题时，收尾附一句“要把这次问题沉淀为硬测试或一页经验吗？”未回复就跳过。用户确认后用 `project-compound` 处理。个人与运维习惯记入 `MEMORY.md`，团队共享业务不变量优先固化为硬约束，判断类经验放在 `docs/solutions/`。
 
 ## 用户要求切换角色时
 

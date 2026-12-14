@@ -172,18 +172,18 @@ export interface RemoteIntent extends RemoteIdentity {
   paused_from_stage?: RemoteIntentRequest['stage']; reason?: string;
 }
 
-function intentId(runId: string, request: RemoteIntentRequest): string {
+function intentKey(runId: string, request: RemoteIntentRequest): string {
   if (!matches(id, runId) || !matches(id, request.commandId) || !matches(sha, request.candidateSha) ||
       (request.clientRequestId !== undefined && !matches(id, request.clientRequestId)) ||
       (request.stage !== 'Testing' && request.stage !== 'SelfChecking')) {
     throw new Error('Invalid remote intent identity');
   }
-  return 'remote-' + key(runId, request.stage, request.commandId, request.candidateSha);
+  return key(runId, request.stage, request.commandId, request.candidateSha);
 }
 
 export async function readRemoteIntent(repo: string, runId: string, request: RemoteIntentRequest) {
   const state = await store(repo);
-  return state.readState<RemoteIntent>(intentId(runId, request));
+  return state.readRemoteIntentState<RemoteIntent>(intentKey(runId, request));
 }
 
 export async function cancelRemoteIntent(
@@ -201,10 +201,10 @@ export async function cancelRemoteIntent(
 }
 
 async function advanceRemote(
-  state: FileStateStore, ledgerId: string, request: RemoteIntentRequest,
+  state: FileStateStore, checkKey: string, request: RemoteIntentRequest,
   transport: RemoteIntentTransport, fence: Fence,
 ): Promise<RemoteIntent> {
-  let previous = await state.readState<RemoteIntent>(ledgerId);
+  let previous = await state.readRemoteIntentState<RemoteIntent>(checkKey);
   if (previous && request.clientRequestId !== undefined && previous.clientRequestId !== request.clientRequestId) {
     throw new Error('Remote client request ID is already fixed');
   }
@@ -220,7 +220,7 @@ async function advanceRemote(
       const updated = {
         ...current, status, reason: undefined, paused_from_stage: undefined, ...details,
       };
-      await state.writeState(ledgerId, updated);
+      await state.writeRemoteIntentState(checkKey, updated);
       return updated;
     });
   const pause = (reason: string) => write('paused', { paused_from_stage: stage, reason });
@@ -270,7 +270,7 @@ export async function runRemoteIntent(
   repo: string, runId: string, request: RemoteIntentRequest, transport: RemoteIntentTransport, externalFence?: Fence,
 ): Promise<RemoteIntent> {
   const state = await store(repo);
-  const ledgerId = intentId(runId, request);
-  if (externalFence) return advanceRemote(state, ledgerId, request, transport, externalFence);
-  return withLease(repo, ledgerId, lease => advanceRemote(state, ledgerId, request, transport, lease));
+  const checkKey = intentKey(runId, request);
+  if (externalFence) return advanceRemote(state, checkKey, request, transport, externalFence);
+  return withLease(repo, 'remote-' + checkKey, lease => advanceRemote(state, checkKey, request, transport, lease));
 }

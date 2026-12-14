@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -13,6 +13,69 @@ async function fixture(t: TestContext) {
   await mkdir(join(root, '.workflow'));
   return root;
 }
+
+test('doctor probes isolated Claude backends and Codex homes without inheriting workflow credentials', async t => {
+  const root = await fixture(t), global = join(root, 'global.yaml'), override = join(root, 'override.yaml');
+  for (const name of ['.claude', 'first', 'second', 'linked', 'codex-home']) await mkdir(join(root, name));
+  for (const [name, model] of [['.claude', 'wrong-default'], ['first', 'first-alias'], ['second', 'second-alias']]) {
+    await writeFile(join(root, name, 'settings.json'), JSON.stringify({ env: {
+      ANTHROPIC_DEFAULT_SONNET_MODEL: model, ANTHROPIC_API_KEY: 'fixture-provider-credential',
+      CLAUDE_CODE_EFFORT_LEVEL: 'low', GITLAB_TOKEN: 'fixture-workflow-credential',
+    } }));
+  }
+  await symlink(join(root, 'first/settings.json'), join(root, 'linked/settings.json'));
+  await writeFile(global, `
+qa: { runtime: claude-first, model: first, effort: max }
+runtimes:
+  claude-first: { kind: claude, node_script_path: fixture.mjs, config_dir: ~/first }
+  claude-second: { kind: claude, node_script_path: fixture.mjs, config_dir: second }
+  claude-linked: { kind: claude, node_script_path: fixture.mjs, config_dir: linked }
+  codex-private: { kind: codex, node_script_path: fixture.mjs, config_dir: ~/codex-home }
+checks: {}
+`);
+  await writeFile(join(root, 'fixture.mjs'), `
+    import assert from 'node:assert/strict';
+    import { readFileSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    const args = process.argv.slice(2);
+    const option = key => args[args.indexOf(key) + 1];
+    const model = option('--model');
+    const env = process.env;
+    assert.equal(env.GITLAB_TOKEN, undefined);
+    assert.equal(env.ANTHROPIC_AUTH_TOKEN, undefined);
+    assert.equal(env.CLAUDE_CODE_FOREIGN_SETTING, undefined);
+    const reply = JSON.stringify({ value: readFileSync('probe.txt', 'utf8') });
+    if (args[0] === 'exec') {
+      assert.equal(env.CODEX_HOME, join(env.HOME, 'codex-home'));
+      assert.equal(option('--sandbox'), 'read-only');
+      writeFileSync(option('--output-last-message'), reply);
+    } else {
+      assert.equal(env.CLAUDE_CONFIG_DIR, join(env.HOME, model));
+      assert.equal(option('--effort'), 'max');
+      assert.equal(option('--tools'), 'Read,Glob,Grep');
+      assert.equal(env.CLAUDE_CODE_EFFORT_LEVEL, undefined);
+      assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL, model === 'linked' ? undefined : model + '-alias');
+      assert.equal(env.ANTHROPIC_API_KEY, model === 'linked' ? undefined : 'fixture-provider-credential');
+      console.log(JSON.stringify({ type: 'result', is_error: false, result: reply }));
+    }
+  `);
+  for (const [runtime, model, effort] of [
+    ['claude-first', 'first', 'max'], ['claude-second', 'second', 'max'],
+    ['claude-linked', 'linked', 'max'], ['codex-private', 'codex', 'high'],
+  ]) {
+    await writeFile(override, `qa: { runtime: ${runtime}, model: ${model}, effort: ${effort} }`);
+    const result = spawnSync(process.execPath, ['dist/cli/index.js', 'doctor', '--project', root, '--global', global,
+      '--probe-qa', '--override', override], { encoding: 'utf8', env: {
+        ...process.env, HOME: root, CLAUDE_CONFIG_DIR: '/ambient-claude', CODEX_HOME: '/ambient-codex',
+        GITLAB_TOKEN: 'ambient-workflow-credential', ANTHROPIC_AUTH_TOKEN: 'ambient-provider-auth',
+        ANTHROPIC_API_KEY: 'ambient-provider-key', ANTHROPIC_DEFAULT_SONNET_MODEL: 'ambient-alias',
+        CLAUDE_CODE_FOREIGN_SETTING: 'ambient-setting', CLAUDE_CODE_EFFORT_LEVEL: 'low',
+      } });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /QA probe: OK/);
+    assert.doesNotMatch(result.stdout + result.stderr, /(?:ambient|fixture)-(?:claude|codex|workflow|provider)/);
+  }
+});
 
 test('profile fields follow layer order across both syntaxes and doctor shows effective requests', async t => {
   const projectRoot = await fixture(t);

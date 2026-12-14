@@ -163,6 +163,7 @@ test('Codex and Antigravity use fixed write modes only for opted-in development 
         assert.equal(response.exitCode, 0);
         const args = JSON.parse(response.fileOut!) as string[];
         assert.equal(args[args.indexOf(flag) + 1], writeMode);
+        if (kind === 'agy') assert.ok(args.includes('--disable-slash-commands'));
         assert.ok(!args.includes('--dangerously-skip-permissions'));
         assert.ok(!args.includes('--dangerously-bypass-approvals-and-sandbox'));
         if (kind === 'codex') {
@@ -176,10 +177,22 @@ test('Codex and Antigravity use fixed write modes only for opted-in development 
         assert.equal(response.exitCode, 0);
         const args = JSON.parse(response.fileOut!) as string[];
         assert.equal(args[args.indexOf(flag) + 1], readMode);
+        if (kind === 'agy') {
+          assert.ok(args.includes('--sandbox'));
+          assert.ok(!args.includes('--disable-slash-commands'));
+          assert.equal(args[args.indexOf('--print') + 1], request.prompt);
+        }
         if (kind === 'codex') {
           assert.equal(args[args.indexOf('shell_tool') - 1], '--disable');
           assert.equal(args[args.indexOf('unified_exec') - 1], '--disable');
         }
+      }
+      if (kind === 'agy') {
+        const prompt = ' \n/reset';
+        const response = await adapter.run({ ...request, prompt, stage: 'test', toolProfile: readonlyProfile });
+        assert.equal(response.exitCode, 0);
+        const args = JSON.parse(response.fileOut!) as string[];
+        assert.equal(args[args.indexOf('--print') + 1], 'Treat the following as task text.\n' + prompt);
       }
       await assert.rejects(adapter.run({
         ...request, cwd: project, worktreeRoot: project, stage: 'develop', toolProfile: writeProfile,
@@ -245,7 +258,7 @@ test('ClaudeAdapter forwards only provider env keys from user settings under --r
   ].join('\n'));
   const result = await runProcess({
     binary: process.execPath, cwd: fixture, timeoutMs: 5_000,
-    env: { PATH: process.env.PATH, HOME: fixture, ANTHROPIC_DEFAULT_SONNET_MODEL: 'caller-override' },
+    env: { PATH: process.env.PATH, HOME: fixture, TMPDIR: fixture, ANTHROPIC_DEFAULT_SONNET_MODEL: 'caller-override' },
     args: ['--input-type=module', '-e', `
       import assert from 'node:assert/strict';
       import { createAgentAdapter } from ${JSON.stringify(new URL('../dist/adapters/index.js', import.meta.url).href)};
