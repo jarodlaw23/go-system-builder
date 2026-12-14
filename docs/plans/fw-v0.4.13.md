@@ -61,3 +61,9 @@
 - **AC3（必选 · `fixed-e2e`）**：`[claude-code:unrecognized_model]` 告警伴随有效结果时返回成功且不在 transcript 误报模型拒绝，伴随真实错误（额度、429、鉴权、权限、空输出、非法 JSON）时正确归类原故障，不误报 `model`；真实模型/effort 拒绝仍正确归类 `model`。
 - **AC4（必选 · `fixed-e2e`）**：`telemetry.json` 准确记录 `requestedEffort`、`inputTokens`、`outputTokens`、`cachedInputTokens`、`usageSource`、`observedModel` 与累计 `totals`（不估算、不双计、未知为 `null`、兼容旧记录）；MR 受管摘要展示候选、验证范围、关键结论、证据与未测边界，保留人工正文且候选变更后不挂旧结论或旧图。
 - **AC5（必选 · `self-check` & `fixed-e2e`）**：版本升至 `0.4.13-rc.1`，更新总控 Skill、Bot 托管模板、README、进阶参考与配置示例且不含业务硬编码；`npm run build`、`npm test` 全部通过（含新增集成测试），无删测或削弱断言。
+
+## 实施与验收记录
+
+- **交付基线与过程**：基于公开基线 `4cbe6a4`（`fw-v0.4.12-rc.1`），设计基线锁定于 `e0dc97b`。由 `fw-v0.4.12-rc.1` 锁定调度器在隔离工作树执行全流程交付（开发与返修：`gpt-6.2-sol`，独立只读 QA：限制仅暴露 `Read/Glob/Grep` 的独立客户端模型），经两轮真实 `product_defect` 自动返修后，最终候选 `fce1161` 通过静态门禁、构建自检、全量测试与第 3 轮独立只读 QA（`AwaitingMerge` / `qa: "passed"`）。
+- **干净环境回归**：`npm ci && npm run build && npm test -- --test-concurrency=3` 全部通过（213 项中 212 项通过、0 失败、1 项默认跳过的 opt-in 真实客户端冒烟）；`git diff --check` 通过。
+- **边界与后续验证**：上述单元测试与集成测试均为离线与本地回环模拟验证；真实多业务任务的开发质量、Token 用量统计与远端 CI 交付体验将在业务项目试点中继续收集。

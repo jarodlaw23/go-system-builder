@@ -6,7 +6,8 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
-| `fw-v0.4.12-rc.1`，起点 `d2f36f7`，验收 `a9266ff` | Codex 强度、按需 QA 探测、复用会议原单与 MR 验收摘要 | 沿用既有阶段，CI 可校验验证版本并关联截图，初始化和审批精简 | [决策与复验](plans/fw-v0.4.12.md) · [原单接入](advanced-reference.md#issue-intake) · [验证版本与截图](advanced-reference.md#ci-identity) · 本地候选 |
+| `fw-v0.4.13-rc.1`，起点 `4cbe6a4`，验收 `fce1161` | 托管角色覆盖与 `role` 统一切换、授权 `reverify`、远端前 `--probe-qa`、告警误判修复、轻量 Effort/Token 遥测与精简 MR 摘要 | 沿用既有配置加载与指纹校验，新增项目私有 `.agent-runtime/overrides/`，不新增第二套配置层或状态 | [决策与复验](plans/fw-v0.4.13.md) · [安装与切换](../README.md) · [进阶配置](advanced-reference.md) · 已发布候选标签 |
+| `fw-v0.4.12-rc.1`，起点 `bd5377c`，发布 `4cbe6a4` | Codex 强度、按需 QA 探测、复用会议原单与 MR 验收摘要 | 沿用既有阶段，CI 可校验验证版本并关联截图，初始化和审批精简 | [决策与复验](plans/fw-v0.4.12.md) · [原单接入](advanced-reference.md#issue-intake) · [验证版本与截图](advanced-reference.md#ci-identity) · 已发布候选标签 |
 | `fw-v0.4.11-rc.1`，起点 `306cdd7`，验收 `46dd1ab` | 防重复交付、减少无关上下文、安装与分支保护 | 复用现有租约，可选作业关联与两路固定检查，默认顺序不变 | [决策与复验](plans/fw-v0.4.11.md) · [并行配置](advanced-reference.md#parallel-checks) · [部署作业](advanced-reference.md#deployment-evidence) · 本地候选 |
 | `fw-v0.4.10-rc.1`，起点 `150926a`，实现 `8c41447` | 环境验收批次记录、跨工作区交接与 Bot 简报 | 沿用原有阶段，配置合后验收的项目在关单时校验证据 | [变更与验证](plans/fw-v0.4.10.md) · [批次示例](advanced-reference.md#deployment-evidence) · [交接快照](advanced-reference.md#handoff-snapshot) · 本地候选 |
 | `fw-v0.4.9-rc.1`，起点 `966b2db`，指南 `268f2e8` | 团队配置同步、定期开票并发与真实 HTTP 验收 | 框架执行层不变。专项命令和隔离环境由项目维护 | [接入和验收](plans/fw-v0.4.9.md) · [如何选集成验证](advanced-reference.md#integration-checks) · 本地候选 |
