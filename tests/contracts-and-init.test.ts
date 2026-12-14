@@ -601,6 +601,8 @@ test('setup --orca-bot safely creates, appends, updates idempotently, combines w
   assert.match(createdSoul, /^# helper-bot\n/);
   assert.match(createdSoul, /## 受管项目与设计期原型偏好（自定义保留区）/);
   assert(createdSoul.includes(template.trim()));
+  assert.match(createdSoul, /单次选择用 `role set --plan-key KEY --role qa --where 目标名`/);
+  assert.doesNotMatch(createdSoul, /qa: \{ where:|once\.yaml/);
 
   // 1b) --orca-bot with --project scaffolds a dedicated single-project header and stays idempotent
   const projDir = join(home, 'demo-erp');

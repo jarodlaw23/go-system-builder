@@ -1,6 +1,6 @@
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import YAML from 'yaml';
 import { optionError } from '../adapters/options.js';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
@@ -64,6 +64,48 @@ function validateRoles(loaded: Loaded) {
   return loaded;
 }
 
+type YamlDocument = ReturnType<typeof YAML.parseDocument>;
+const yamlNode = (doc: YamlDocument, path: string[]) => path.length ? doc.getIn(path, true) : doc.contents;
+
+function applyRoleYamlEdits(source: string, original: YamlDocument, rendered: string, desired: YamlDocument, paths: string[][]) {
+  const edits = new Map<string, { start: number; end: number; text: string; added?: Record<string, unknown> }>();
+  const rangeAt = (doc: YamlDocument, path: string[]) => yamlNode(doc, path)?.cstNode?.valueRange;
+  for (const path of paths) {
+    const target = [...path];
+    while (target.length && !rangeAt(original, target)) target.pop();
+    const node = yamlNode(original, target);
+    const key = JSON.stringify(target);
+    if (target.length < path.length && node?.type === 'MAP') {
+      const first = node.items[0], last = node.items.at(-1);
+      const start = first?.key?.range?.[0];
+      const end = last?.value?.range?.[1] ?? last?.key?.range?.[1];
+      if (start === undefined || end === undefined) return rendered;
+      const nextLine = source[end - 1] === '\n' ? end : source.indexOf('\n', end) + 1;
+      const offset = nextLine || source.length;
+      const added = edits.get(key)?.added ?? {};
+      const child = path[target.length]!;
+      added[child] = yamlNode(desired, [...target, child]).toJSON();
+      const indent = source.slice(source.lastIndexOf('\n', start - 1) + 1, start);
+      const fields = YAML.stringify(added).trimEnd().split('\n').map(line => indent + line).join('\n');
+      edits.set(key, { start: offset, end: offset, text: nextLine ? fields + '\n' : '\n' + fields, added });
+    } else {
+      const from = rangeAt(original, target), to = rangeAt(desired, target);
+      if (!from || !to) return rendered;
+      edits.set(key, { start: from.start, end: from.end, text: rendered.slice(to.start, to.end) });
+    }
+  }
+  let candidate = source;
+  let lastStart = source.length;
+  for (const edit of [...edits.values()].sort((a, b) =>
+    b.end - a.end || Number(Boolean(b.added)) - Number(Boolean(a.added)) || a.start - b.start)) {
+    // A replaced flow mapping already contains changes to its descendants.
+    if (edit.end > lastStart) continue;
+    candidate = candidate.slice(0, edit.start) + edit.text + candidate.slice(edit.end);
+    lastStart = edit.start;
+  }
+  return candidate;
+}
+
 async function projectDefault(root: string, opts: ConfigOptions, role: Role, patch: RolePatch, apply: boolean) {
   const dir = join(root, '.workflow'), path = join(dir, 'project.yaml');
   return withLease(root, 'role-project-default', async lease => {
@@ -76,12 +118,7 @@ async function projectDefault(root: string, opts: ConfigOptions, role: Role, pat
     const doc = parse(source);
     if (doc.errors.length) throw new Error('Invalid project YAML');
     const useProfiles = !doc.has(role) && doc.has('profiles');
-    const base = useProfiles ? ['profiles', role] : [role];
-    type Range = { start: number; end: number };
-    const rangeAt = (document: typeof doc, keys: string[]): Range | undefined =>
-      document.getIn(keys, true)?.cstNode?.valueRange;
-    const mapRange = doc.getIn(base, true)?.type === 'FLOW_MAP' ? rangeAt(doc, base) : undefined;
-    const changes: { path: string[]; range?: Range }[] = [];
+    const changes: string[][] = [];
     for (const [key, value] of Object.entries(patch)) {
       const profileKey = key === 'where' ? 'execution_target' : key;
       const inProfile = useProfiles || (!doc.hasIn([role, key]) && doc.hasIn(['profiles', role, profileKey]));
@@ -90,24 +127,19 @@ async function projectDefault(root: string, opts: ConfigOptions, role: Role, pat
       const normalized = inProfile && key === 'where' && typeof value === 'string' && Object.hasOwn(aliases, value)
         ? aliases[value] : value;
       const next = key === 'effort' && value === null ? 'default' : normalized;
-      changes.push({ path, range: rangeAt(doc, path) });
+      changes.push(path);
       const scalar = doc.getIn(path, true);
       if (scalar && typeof scalar.value === 'string') scalar.value = next;
       else doc.setIn(path, next);
     }
     const rendered = doc.toString();
     const desired = parse(rendered);
-    const edits = changes.some(change => !change.range) && mapRange && changes.every(change =>
-      change.path.slice(0, -1).join('.') === base.join('.')) ? [{ path: base, range: mapRange }] : changes;
-    const replacements = edits.map(edit => ({ from: edit.range, to: rangeAt(desired, edit.path) }));
-    let candidate = rendered;
-    if (replacements.every(({ from, to }) => from && to)) {
-      candidate = source;
-      for (const { from, to } of replacements.sort((a, b) => b.from!.start - a.from!.start)) {
-        candidate = candidate.slice(0, from!.start) + rendered.slice(to!.start, to!.end) + candidate.slice(from!.end);
-      }
+    let candidate = applyRoleYamlEdits(source, parse(source), rendered, desired, changes);
+    let updated = parse(candidate);
+    if (updated.errors.length || !isDeepStrictEqual(updated.toJSON(), desired.toJSON())) {
+      candidate = rendered;
+      updated = desired;
     }
-    const updated = parse(candidate);
     if (updated.errors.length) throw new Error('Invalid updated project YAML');
     const loaded = validateRoles(await loadConfig({ ...opts, projectConfig: updated.toJSON() }));
     if (apply) await lease.fenced(async () => {

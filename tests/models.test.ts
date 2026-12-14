@@ -228,6 +228,10 @@ test('native runtime failures are actionable without treating successful content
     assert.equal(result.runtimeFailure, issue);
     assert.match(result.stderr, advice);
     assert.doesNotMatch(result.stderr + result.stdout, /opaque-data/);
+    if (issue === 'model') {
+      assert.match(result.stderr, /role set --effort default/);
+      assert.doesNotMatch(result.stderr, /--override/);
+    }
   }
 });
 
@@ -259,6 +263,11 @@ checks: {}
       console.error('API Error: Request rejected (429) · 已达到 Token Plan 用量上限：opaque-data');
       process.exit(1);
     }
+    if (['empty', 'invalid-json'].includes(opt('--model'))) {
+      console.error('[claude-code:unrecognized_model] Unrecognized model alias, using configured routing');
+      if (opt('--model') === 'invalid-json') console.log(JSON.stringify({ type: 'result', result: '{bad JSON' }));
+      process.exit(0);
+    }
     console.log(JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify({
       value: opt('--model') === 'wrong' ? 'opaque-data' : value }) }));`);
   const doctor = (...flags: string[]) => spawnSync(process.execPath,
@@ -277,6 +286,7 @@ checks: {}
     assert.equal(result.status, status, result.stdout + result.stderr);
     assert.match(result.stdout, text);
     assert.doesNotMatch(result.stdout + result.stderr, /opaque-data|private-token|private-env/);
+    assert.doesNotMatch(result.stdout + result.stderr, /模型或参数被拒绝|unrecognized_model/);
   }
   await writeFile(once, 'tool_profiles: { qa-readonly: { allowed_tools: [Write] } }');
   assert.equal(doctor('--probe-qa', '--override', once).status, 1);
@@ -285,6 +295,13 @@ checks: {}
   for (const cwd of calls) {
     assert.notEqual(cwd, root);
     await assert.rejects(readFile(join(cwd, 'probe.txt')), { code: 'ENOENT' });
+  }
+  for (const model of ['empty', 'invalid-json']) {
+    await writeFile(once, `qa: { model: ${model} }\n`);
+    const result = doctor('--probe-qa', '--override', once);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /FAIL .*未收到匹配合成文件的 JSON 回复/);
+    assert.doesNotMatch(result.stdout + result.stderr, /模型或参数被拒绝|unrecognized_model/);
   }
 });
 
@@ -383,6 +400,11 @@ runtimes: { codex: { kind: codex, binary_path: node, probe_args: ['--version'] }
 test('Claude model alias warning does not replace results or real diagnostics', async t => {
   const cwd = await fixture(t), script = join(cwd, 'warning.mjs');
   const warning = '[claude-code:unrecognized_model] Unrecognized model alias, using configured routing';
+  const run = (lines: string[]) => createAgentAdapter('claude').run({
+    cwd, runtime: { kind: 'claude', node_script_path: script }, model: 'alias', prompt: 'test',
+    timeoutMs: 5000, outputPath: 'unused', toolProfile: { allowed_tools: [] },
+    onTranscript: entry => { if (entry.text) lines.push(entry.text); },
+  });
   for (const [stderr, body, exit, expected] of [
     ['', '{"ok":true}', 0, undefined],
     ['quota_exceeded', '', 1, 'quota'],
@@ -401,17 +423,26 @@ test('Claude model alias warning does not replace results or real diagnostics', 
       'process.exitCode = ' + exit + ';',
     ].join('\n'));
     const lines: string[] = [];
-    const result = await createAgentAdapter('claude').run({
-      cwd, runtime: { kind: 'claude', node_script_path: script }, model: 'alias', prompt: 'test',
-      timeoutMs: 5000, outputPath: 'unused', toolProfile: { allowed_tools: [] },
-      onTranscript: entry => { if (entry.text) lines.push(entry.text); },
-    });
+    const result = await run(lines);
     assert.equal(result.exitCode, exit);
     assert.equal(result.fileOut, body || undefined);
     assert.equal(result.runtimeFailure, expected, stderr || body);
     assert.doesNotMatch(lines.join('\n') + result.stderr, /unrecognized_model/);
     if (expected === 'model') assert.match(lines.join('\n'), /模型或参数被拒绝/);
     else assert.doesNotMatch(lines.join('\n'), /模型或参数被拒绝/);
+    if (stderr) {
+      await writeFile(script, [
+        'console.error(' + JSON.stringify(stderr) + ');',
+        'console.error(' + JSON.stringify(warning) + ');',
+        'process.exitCode = ' + exit + ';',
+      ].join('\n'));
+      const trailingLines: string[] = [];
+      const trailing = await run(trailingLines);
+      assert.equal(trailing.exitCode, exit);
+      assert.equal(trailing.runtimeFailure, expected, stderr);
+      assert.doesNotMatch(trailingLines.join('\n') + trailing.stderr, /unrecognized_model/);
+      if (expected !== 'model') assert.doesNotMatch(trailingLines.join('\n'), /模型或参数被拒绝/);
+    }
   }
 });
 

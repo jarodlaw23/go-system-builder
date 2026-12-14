@@ -38,7 +38,7 @@ export const runtimeAdvice = {
   quota: '模型额度不足，请等待额度恢复后重试。',
   rate_limit: '模型服务限流（429），请等待服务端指定的重试时间后再试。',
   auth: '模型客户端认证失败，请在配置的主机上检查登录状态和凭据。',
-  model: '模型或参数被拒绝，请核对客户端版本、模型访问权限与 effort。可用 --override 设置 effort: null 使用客户端默认值。',
+  model: '模型或参数被拒绝，请核对客户端版本、模型访问权限与 effort。对本单的对应角色使用 role set --effort default，保存 effort: null 并交由客户端决定。',
   permissions: '无头模式无法授权工具，请检查客户端是否支持只读访问。请保留沙箱和 QA 权限限制。',
 };
 export type RuntimeFailure = keyof typeof runtimeAdvice;

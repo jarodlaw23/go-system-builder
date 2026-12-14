@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { lifecycle } from '../dist/cli/lifecycle.js';
 import { runWorkflowCommand } from '../dist/cli/workflows.js';
+import { withLease } from '../dist/engine/lease.js';
 import { FileStateStore } from '../dist/engine/store.js';
 import { git } from '../dist/integrations/git.js';
 import { LocalTaskBackend } from '../dist/integrations/task-backend.js';
@@ -57,6 +58,11 @@ test('role commands isolate pending switches by task and project and preserve in
   assert.deepEqual(two.roles.dev, first.roles.dev);
   assert.equal(two.roles.fix.requestedEffort, 'low');
   assert.deepEqual(two.roles.qa, first.roles.qa);
+  const alsoFix = await run('set', '--plan-key', 'two', '--role', 'dev', '--model', 'shared-switch', '--also-fix');
+  assert.equal(alsoFix.roles.dev.model, 'shared-switch');
+  assert.equal(alsoFix.roles.fix.model, 'shared-switch');
+  assert.equal(alsoFix.roles.fix.requestedEffort, 'low');
+  assert.deepEqual(alsoFix.roles.qa, first.roles.qa);
   assert.equal(JSON.parse((await cliAt(sibling, 'show', '--plan-key', 'one')).stdout).roles.dev.model, 'baseline');
   await run('set', '--plan-key', 'one', '--role', 'qa', '--runtime', 'agy', '--model', 'new-reviewer', '--effort', 'default', '--where', 'other');
   const taskDir = join(project, '.agent-runtime', 'overrides', 'tasks');
@@ -91,6 +97,15 @@ test('role commands isolate pending switches by task and project and preserve in
   await run('default', '--role', 'qa', '--model', 'new-default', '--effort', 'default', '--apply');
   assert.match(await readFile(yaml, 'utf8'), /profiles:\n  qa: \{ model: new-default, effort: default \} # Keep profile comment/);
   assert.equal((await run('show')).roles.qa.requestedEffort, null);
+
+  const block = '# Project notes\nprofiles:\n    qa:\n        model: initial # Keep model comment\n\n# Keep spacing\nchecks:   {}\n';
+  await writeFile(yaml, block);
+  await run('default', '--role', 'qa', '--model', 'block-reviewer', '--runtime', 'agy', '--where', 'other', '--apply');
+  assert.equal(await readFile(yaml, 'utf8'), block.replace('model: initial # Keep model comment',
+    'model: block-reviewer # Keep model comment\n        runtime: agy\n        execution_target: other'));
+  const blockRole = (await run('show')).roles.qa;
+  assert.equal(blockRole.runtime, 'agy');
+  assert.equal(blockRole.where, 'other');
 });
 
 
@@ -110,10 +125,12 @@ test('QA preflight fences pipeline dispatch and reverify creates fresh evidence 
   await commit('-m', 'Candidate');
   const candidate = (await git(repo, ['rev-parse', 'HEAD'])).trim();
   const planKey = 'qa-channel';
-  await new LocalTaskBackend(repo).syncPlanByKey({ designRef: 'design.md', specRevision: base }, [{
-    plan_key: planKey, depth: 'feature', risks: [], depends_on: [], write_paths: ['feature.txt'],
+  const backend = new LocalTaskBackend(repo);
+  const task = {
+    plan_key: planKey, depth: 'feature' as const, risks: [], depends_on: [], write_paths: ['feature.txt'],
     acceptance: [{ id: 'AC-1', required: true, description: 'Candidate passes the fixed check', command: 'ci-verify' }],
-  }]);
+  };
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: base }, [task]);
 
   const runs: { key: string; value: string }[][] = [];
   const expectedRef = 'a'.repeat(40);
@@ -146,10 +163,10 @@ test('QA preflight fences pipeline dispatch and reverify creates fresh evidence 
     'import assert from "node:assert/strict";',
     'import { readFileSync, appendFileSync } from "node:fs";',
     'const prompt = readFileSync(0, "utf8"), args = process.argv.slice(2);',
-    'const arg = key => args[args.indexOf(key) + 1];',
+    'const arg = key => args.includes(key) ? args[args.indexOf(key) + 1] : null;',
     'const model = arg("--model"), effort = arg("--effort");',
     'assert.ok(args.includes("--restricted") && args.includes("--no-session-persistence"));',
-    'assert.deepEqual([arg("--tools"), effort], ["Read", "high"]);',
+    'assert.deepEqual([arg("--tools"), effort], ["Read", model === "reverified-qa" ? null : "high"]);',
     'const probe = prompt.startsWith("Read only");',
     'appendFileSync(' + JSON.stringify(trace) + ', JSON.stringify({ model, effort, probe }) + "\\n");',
     'const emit = (value, extra = {}) => console.log(JSON.stringify({ type: "result", is_error: false, result: JSON.stringify(value), ...extra }));',
@@ -162,7 +179,7 @@ test('QA preflight fences pipeline dispatch and reverify creates fresh evidence 
     '    summary: "Fixed check verified.", acceptance: [{ acceptance_id: "AC-1",',
     '      status: "passed", executed: true, producer: proof.producer, evidence_ref: proof.evidence_ref,',
     '      runner_host: p.identity.actual_host, actual_runtime: p.identity.actual_runtime, actual_model: p.identity.actual_model }] },',
-    '    { usage: { input_tokens: 16, output_tokens: 4, cache_read_input_tokens: 6 }, modelUsage: { "resolved-qa": {} } });',
+    '    model === "reverified-qa" ? {} : { usage: { input_tokens: 16, output_tokens: 4, cache_read_input_tokens: 6 }, modelUsage: { "resolved-qa": {} } });',
     '}',
   ].join('\n'));
   const config = join(repo, 'global.json'), file = join(repo, 'delivery.json');
@@ -220,7 +237,11 @@ test('QA preflight fences pipeline dispatch and reverify creates fresh evidence 
     observedModel: 'resolved-qa',
   }]);
 
-  await setQa('reverified-qa');
+  const reverify = (...args: string[]) => lifecycle('reverify', [...flags, '--run', original.runId, ...args]);
+  await withLease(repo, original.runId, async () => {
+    await assert.rejects(reverify('--probe-qa'), /Lease .* is already held/);
+  });
+  await role('set', '--plan-key', planKey, '--role', 'qa', '--model', 'reverified-qa', '--effort', 'default');
   await withWorktree(repo, original.runId, candidate, async cwd => {
     await writeFile(join(cwd, 'feature.txt'), 'Retained draft\n');
     await assert.rejects(lifecycle('reverify', [...flags, '--run', original.runId]), /unsubmitted work/);
@@ -235,6 +256,13 @@ test('QA preflight fences pipeline dispatch and reverify creates fresh evidence 
   assert.equal(next.candidateSha, original.candidateSha);
   assert.deepEqual(next.developer, developer);
   assert.ok(!next.history.includes('Developing'));
+  const nextTelemetry = JSON.parse((await store.readArtifact(next.runId, 'telemetry.json'))!);
+  assert.deepEqual(nextTelemetry.totals, { inputTokens: null, outputTokens: null, cachedInputTokens: null });
+  assert.deepEqual(nextTelemetry.stages.map(({ requestedEffort, inputTokens, outputTokens, cachedInputTokens, usageSource, observedModel }) =>
+    ({ requestedEffort, inputTokens, outputTokens, cachedInputTokens, usageSource, observedModel })), [{
+    requestedEffort: null, inputTokens: null, outputTokens: null, cachedInputTokens: null, usageSource: 'unavailable',
+    observedModel: null,
+  }]);
   assert.equal(await store.readArtifact(original.runId, 'delivery-input.json'), manifest);
   assert.deepEqual(await store.readState(original.runId), original);
   assert.equal(await readFile(selfTrace, 'utf8'), 'self\n');
@@ -245,8 +273,38 @@ test('QA preflight fences pipeline dispatch and reverify creates fresh evidence 
   assert.deepEqual(calls.map(({ model, probe }) => [model, probe]), [
     ['probe-rejected', true], ['probe-rejected', true], ['new-qa', true], ['new-qa', false], ['reverified-qa', false],
   ]);
+  assert.equal(calls.at(-1).effort, null);
+
+  await role('set', '--plan-key', planKey, '--role', 'qa', '--model', 'probe-rejected', '--effort', 'high');
+  await assert.rejects(reverify('--probe-qa'), /QA probe failed/);
+  assert.equal(runs.length, 2);
+  assert.equal(await store.readArtifact(original.runId, 'delivery-input.json'), manifest);
+  assert.deepEqual(await store.readState(original.runId), original);
+
+  const historicalStage = { stage: 'develop', runtime: 'codex', model: 'legacy', host: 'dev-host',
+    durationMs: 100, surface: 'headless' };
+  await store.writeArtifact(original.runId, 'telemetry.json',
+    JSON.stringify({ stages: [historicalStage, ...telemetry.stages], checks: telemetry.checks }));
+  assert.equal(await lifecycle('resume', [...flags, '--run', original.runId]), 1);
+  const resumed = JSON.parse(stdout.at(-1)!);
+  assert.equal(resumed.stage, 'Paused');
+  assert.equal(resumed.paused_from_stage, 'Testing');
+  const accumulated = JSON.parse((await store.readArtifact(original.runId, 'telemetry.json'))!);
+  assert.deepEqual(accumulated.stages[0], historicalStage);
+  assert.deepEqual(accumulated.stages.map(({ inputTokens }) => inputTokens), [undefined, 16, 16]);
+  assert.deepEqual(accumulated.totals, { inputTokens: 32, outputTokens: 8, cachedInputTokens: 12 });
   assert.equal(JSON.parse((await role('show', '--run', original.runId)).stdout).roles.qa.model, 'new-qa');
   assert.equal(await lifecycle('approve', [...flags, '--merge', '--run', next.runId]), 0);
   assert.equal(JSON.parse((await role('show', '--plan-key', planKey)).stdout).roles.qa.model, 'qa-default');
   assert.equal(JSON.parse((await role('show', '--run', next.runId)).stdout).roles.qa.model, 'reverified-qa');
+  await writeFile(join(repo, 'design.md'), '# Changed approved design\n');
+  await git(repo, ['add', 'design.md']);
+  await commit('-m', 'Change approved design');
+  const updatedSpec = (await git(repo, ['rev-parse', 'HEAD'])).trim();
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: updatedSpec }, [task]);
+  const pipelineCount = runs.length;
+  const priorTrace = await readFile(trace, 'utf8');
+  await assert.rejects(reverify('--probe-qa'), /Approved design or task changed/);
+  assert.equal(runs.length, pipelineCount);
+  assert.equal(await readFile(trace, 'utf8'), priorTrace);
 });
