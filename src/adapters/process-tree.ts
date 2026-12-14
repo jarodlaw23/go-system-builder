@@ -36,6 +36,11 @@ export function environmentSecrets(env: NodeJS.ProcessEnv = process.env): string
   );
 }
 
+const usageKeys = new Set([
+  'input_tokens', 'output_tokens', 'cached_input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens',
+  'total_tokens', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheReadTokens', 'totalTokens',
+]);
+
 export function redactText(value: string, secretValues: readonly string[] = []): string {
   let text = value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
   for (const secret of [...new Set(secretValues)].sort((a, b) => b.length - a.length)) {
@@ -46,7 +51,9 @@ export function redactText(value: string, secretValues: readonly string[] = []):
     .replace(/\b(Bearer|Basic)\s+[a-zA-Z0-9._~+/=-]+/gi, `$1 ${REDACTED}`)
     .replace(/:\/\/[^\s\/@:]+:[^\s\/@]+@/g, `://${REDACTED}@`)
     .replace(/\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|AKIA[A-Z0-9]{16})\b/g, REDACTED)
-    .replace(/(?<![\w-])(["']?[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;[\]{}]+)/gi, `$1"${REDACTED}"`);
+    .replace(/(?<![\w-])(["']?([\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;[\]{}]+)/gi,
+      (match: string, prefix: string, key: string) => usageKeys.has(key) && /^(?:0|[1-9][0-9]*|null)$/u.test(match.slice(prefix.length))
+        ? match : prefix + '"' + REDACTED + '"');
 }
 
 class Capture {

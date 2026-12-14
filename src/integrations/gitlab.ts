@@ -478,13 +478,16 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   }
 
   async deliveryOwner(issue: string) {
-    return this.store.readState<{ runId: string }>(this.key('delivery', gitlabId(issue)));
+    return this.store.readState<{ runId: string; reverifyFrom?: string }>(this.key('delivery', gitlabId(issue)));
   }
 
   // One dispatcher directory. The run lease alone cannot exclude a second run ID.
   async withDeliveryLease<T>(binding: {
     planKey: string; gitlabIssue?: string | null; candidateSha?: string; mrIid?: number; workBranch?: string;
-  }, runId: string, resume: boolean, work: () => Promise<T>, request?: TestRequest): Promise<T> {
+  }, runId: string, resume: boolean, work: () => Promise<T>, request?: TestRequest, options?: {
+    reverifyFrom?: { runId: string; requestId: string; specRevision: string };
+    preflight?: () => Promise<void>;
+  }): Promise<T> {
     const iid = binding.gitlabIssue ?? (await this.getEntry(binding.planKey))?.id;
     if (!iid) throw new Error('Missing approved GitLab issue');
     const key = this.key('delivery', gitlabId(iid));
@@ -499,9 +502,25 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       const claims = issue.labels.filter(l => l.startsWith('claimed:'));
       const allowed = ['stage:ready-dev', 'stage:ready-test', 'stage:rework'];
       // Only the dispatcher supplies an authenticated request, never the project recipe.
-      if (!resume && routing.request_id && request?.request_id !== routing.request_id) {
+      const reverify = options?.reverifyFrom;
+      if (!resume && !reverify && routing.request_id && request?.request_id !== routing.request_id) {
         throw new Error('Stale GitLab test request. For a bound request use agent-workflow dispatch --once --plan-key KEY ' +
           'after an authorized test comment, or agent-workflow run test --plan-key KEY --request FILE with the matching request.');
+      }
+      if (reverify) {
+        const prior = await this.store.readState<{
+          requestId?: string; retryFromRequestId?: string; candidateSha: string; specRevision?: string;
+        }>(reverify.runId);
+        const unstarted = owner?.reverifyFrom === reverify.runId && !await this.store.readState(owner.runId);
+        if (resume || request || reverify.runId === runId || (owner?.runId !== reverify.runId && !unstarted) ||
+            !prior || prior.requestId !== reverify.requestId || prior.specRevision !== reverify.specRevision ||
+            item.approval.specRevision !== reverify.specRevision || prior.candidateSha !== binding.candidateSha ||
+            routing.candidate_sha !== binding.candidateSha || !binding.mrIid || routing.mr_iid !== binding.mrIid ||
+            (routing.request_id && ![reverify.runId, reverify.requestId, prior.retryFromRequestId].includes(routing.request_id))) {
+          throw new Error('Reverify requires the current GitLab delivery owner and candidate handoff');
+        }
+        allowed.splice(0, allowed.length, 'stage:ready-test', 'stage:ready-merge', 'stage:rework', 'stage:blocked',
+          'stage:testing', 'stage:in-test');
       }
       if (request) {
         if (resume || request.issue !== iid || request.request_id !== runId ||
@@ -513,17 +532,17 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       }
       if (resume) allowed.push('stage:blocked', 'stage:in-dev', 'stage:in-test', 'stage:developing', 'stage:testing');
       if (!allowed.includes(stage) || (resume && owner && owner.runId !== runId) ||
-          claims.some(label => !resume || label !== local)) {
+          claims.some(label => (!resume && !reverify) || label !== local)) {
         const current = owner && exact(id, owner.runId) ? owner.runId : 'unknown';
         const hosts = claims.map(label => exact(id, label.slice(8)) ? label : 'claimed:unknown');
         throw new Error(this.redact(`GitLab delivery already claimed or advanced (#${iid}, ${stage}, owner run ${current}, ${hosts.join(', ') || 'unclaimed'}). ` +
           'Check status --run for the current owner on its dispatcher. Resume only that run with its original configuration.'));
       }
       const previous = resume ? await this.store.readState<{
-        candidateSha: string; stage: string; paused_from_stage?: string; requestId?: string;
+        candidateSha: string; stage: string; paused_from_stage?: string; requestId?: string; retryFromRequestId?: string;
       }>(runId) : undefined;
       if (resume && !previous) throw new Error('Delivery run not found');
-      if (previous && routing.request_id && ![runId, previous.requestId].includes(routing.request_id)) {
+      if (previous && routing.request_id && ![runId, previous.requestId, previous.retryFromRequestId].includes(routing.request_id)) {
         throw new Error('Stale GitLab test request. Resume only the bound request or start fresh QA for the current request.');
       }
       const candidate = previous?.candidateSha ?? binding.candidateSha;
@@ -540,20 +559,26 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
           'Check the bound MR, branch and candidate. A different candidate requires a new QA request.');
       }
       const mrIid = binding.mrIid ?? routing.mr_iid;
-      if (mrIid) {
+      const checkHead = async () => {
+        if (!mrIid) return;
         const mr = await this.getMergeRequestStatus(mrIid);
         const expected = candidate ?? routing.candidate_sha;
         if (mr.state !== 'opened' || (expected && ![expected, beforeEdit].includes(mr.headSha))) {
           throw new Error(`GitLab MR or candidate is stale (!${mrIid}, ${mr.state}, HEAD ${mr.headSha}, expected ${exact(sha, expected) ? expected : 'unknown'}). ` +
             'Check the original open MR. A different candidate requires a new QA request.');
         }
+      };
+      await checkHead();
+      if (options?.preflight) {
+        await options.preflight();
+        await checkHead();
       }
       // Pin before execution, so even a process death after the first state write is resumable.
-      await lease.fenced(() => this.store.writeState(key, { runId }));
+      await lease.fenced(() => this.store.writeState(key, { runId, reverifyFrom: reverify?.runId }));
       try { return await work(); }
       catch (error) {
         if (owner && !resume && !await this.store.readState(runId)) {
-          await lease.fenced(() => this.store.writeState(key, owner));
+          await lease.fenced(() => this.store.writeState(key, reverify ? { runId: reverify.runId } : owner));
         }
         throw error;
       }

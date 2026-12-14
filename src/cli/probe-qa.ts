@@ -8,9 +8,10 @@ import { assertAgentHost, type AgentConfig } from '../config/loader.js';
 import { parseJsonOutput } from '../integrations/orca.js';
 
 // Exercise the same native QA restrictions as delivery. No project files or acceptance evidence.
-export async function probeQa(config: AgentConfig, root: string): Promise<{ ok: boolean; detail: string }> {
+export async function probeQa(config: AgentConfig, root: string,
+  profileName = config.profiles.qa ? 'qa' : config.default_profile, signal?: AbortSignal): Promise<{ ok: boolean; detail: string }> {
   const fail = (detail: string) => ({ ok: false, detail });
-  const qa = config.profiles.qa ?? config.profiles[config.default_profile];
+  const qa = Object.hasOwn(config.profiles, profileName) ? config.profiles[profileName] : undefined;
   if (!qa) return fail('请先配置 qa 角色。');
   const toolProfile = config.tool_profiles[qa.tool_profile]!;
   if (qa.persist_session || toolProfile.allowed_tools.some(tool => !['Read', 'Glob', 'Grep'].includes(tool))) {
@@ -19,7 +20,7 @@ export async function probeQa(config: AgentConfig, root: string): Promise<{ ok: 
   assertAgentHost(config.agent_hosts[qa.agent_host]!);
   const runtime = { ...config.runtimes[qa.runtime]! };
   if (!['codex', 'claude', 'agy'].includes(runtime.kind) || runtime.args?.length) {
-    return fail('仅支持使用固定参数的 Codex、Claude 或 agy 只读客户端。');
+    return fail('当前通道未经验证。仅支持使用固定参数的 Codex、Claude 或 agy 只读客户端。');
   }
   if (runtime.node_script_path) runtime.node_script_path = resolve(root, runtime.node_script_path);
   for (const key of ['binary_path', 'node_binary_path'] as const) {
@@ -33,7 +34,7 @@ export async function probeQa(config: AgentConfig, root: string): Promise<{ ok: 
     const read = toolProfile.allowed_tools.includes('Read');
     const input = read ? 'Read only ./probe.txt.' : `Use the supplied file contents: ${value}. Do not use tools.`;
     const result = await createAgentAdapter(runtime.kind).run({
-      stage: 'test', qaProbe: true, runtime, model: qa.model, effort: qa.effort,
+      stage: 'test', qaProbe: true, signal, runtime, model: qa.model, effort: qa.effort,
       toolProfile, persistSession: qa.persist_session,
       prompt: input + ' Do not modify files. Return just one JSON object {"value":"<exact file contents>"}.',
       cwd, outputPath: join(cwd, 'reply.json'), timeoutMs: Math.min(config.stage_timeout_ms ?? 60_000, 60_000),

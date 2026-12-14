@@ -1,19 +1,21 @@
-import { realpath } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { lstat, realpath } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
+import { clearTaskOverrides } from '../config/overrides.js';
 import { loadConfig, readData } from '../config/loader.js';
 import { consumeTestRequest, dispatchOnce, type Consume, type TestNote, type TestRequest } from '../engine/dispatcher.js';
-import { mergeHeadGate } from '../engine/gates.js';
-import { assertDispatcherHost, requestLeaseCancellation, requestLeasePause, withLease } from '../engine/lease.js';
+import { handoffGate, mergeHeadGate } from '../engine/gates.js';
+import { assertDispatcherHost, errorCode, requestLeaseCancellation, requestLeasePause, withLease } from '../engine/lease.js';
 import { type DeliveryInput, type DeliveryState, runDelivery, runSnapshot, sessionSummary } from '../engine/runner-delivery.js';
 import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
 import { FileStateStore } from '../engine/store.js';
-import { pinCandidate } from '../integrations/git.js';
+import { assertCleanCandidate, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
 import { GitLabTaskBackend } from '../integrations/gitlab.js';
-import { recoverOwnedWorktree } from '../integrations/worktree.js';
+import { assertIsolatedWorktree, recoverOwnedWorktree } from '../integrations/worktree.js';
 import { finalizeOrcaRun } from '../integrations/orca.js';
-import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, resolveApprovedTask, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
+import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, requireQaProbe, resolveApprovedTask, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
 export async function lifecycle(command: string, argv: string[]): Promise<number> {
   if (command === 'approve' && !argv.includes('--merge')) return runWorkflowCommand('design', [...argv, '--approve']);
@@ -21,16 +23,23 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     project: { type: 'string' }, run: { type: 'string' }, once: { type: 'boolean' }, 'plan-key': { type: 'string' },
     request: { type: 'string' }, notes: { type: 'string' }, recipe: { type: 'string' },
     commit: { type: 'string' }, to: { type: 'string' }, merge: { type: 'boolean' }, close: { type: 'boolean' },
-    global: { type: 'string' }, override: { type: 'string' },
+    global: { type: 'string' }, override: { type: 'string' }, 'probe-qa': { type: 'boolean' },
   } });
   const repo = await realpath(resolve(values.project ?? '.')), store = new FileStateStore(repo);
-  const configured = () => loadConfig({ projectRoot: repo, globalPath: values.global, overridePath: values.override });
+  const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override };
+  const configured = () => loadConfig({ ...opts, runId: values.run, planKey: values['plan-key'] });
+  if (values['probe-qa'] && !['dispatch', 'reverify'].includes(command)) {
+    throw new Error('--probe-qa is supported by dispatch --once and reverify');
+  }
   if (command === 'dispatch' || command === 'test') {
     const planKey = values['plan-key'];
     if (values.recipe === '' || planKey === '' || (command === 'dispatch' && !values.once) || (command === 'test' && !values.request)) {
       throw new Error('Expected --recipe or --plan-key and --once (or --request for run test)');
     }
-    const { config, config_hash } = await configured(), backend = taskBackend(repo, config);
+    const requested = planKey ? undefined
+      : await readWorkflowInput(repo, values.recipe, '--recipe', 'delivery') as DeliveryRecipe;
+    const { config, config_hash, overrideSnapshot } = await loadConfig({ ...opts, planKey: planKey ?? requested?.planKey });
+    const backend = taskBackend(repo, config);
     let recipe: DeliveryRecipe;
     if (planKey) {
       const entry = await resolveApprovedTask(repo, config, planKey);
@@ -40,7 +49,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         ...derived, developer: { actual_runtime: 'manual', actual_model: 'external', actual_host: entry.routing?.last_dev_host || 'external' },
       };
     } else {
-      recipe = await readWorkflowInput(repo, values.recipe, '--recipe', 'delivery') as DeliveryRecipe;
+      recipe = requested!;
       if (!recipe.developer) throw new Error('TestRequest consumption requires the developer identity in its handoff recipe');
     }
     if (command === 'dispatch' && backend instanceof GitLabTaskBackend && (await backend.get(recipe.planKey))?.stage === 'stage:done') {
@@ -56,9 +65,13 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     const options = { repo, project: repo, dispatcherHost: config.dispatcher_host,
       allowedActors: config.allowed_trigger_users, allowedProfiles: [recipe.testProfile],
       hasRun: async (id: string) => Boolean(await store.readState(id)) };
+    let probe: Promise<void> | undefined;
     const consume: Consume = async (request, context) => {
       await beginDelivery(repo, config, config_hash, { ...recipe, candidateSha: request.candidate_sha },
-        { requestId: request.request_id, runId: request.request_id, signal: context.signal, recoverUnstarted: context.recovering }, request);
+        { requestId: request.request_id, runId: request.request_id, signal: context.signal, recoverUnstarted: context.recovering,
+          overrideSnapshot: overrideSnapshot(),
+          ...(values['probe-qa'] ? { probe: () => (probe ??= requireQaProbe(config, repo, recipe.testProfile, context.signal)) } : {}),
+        }, request);
     };
     if (command === 'test') {
       const request = await readData(values.request!) as TestRequest;
@@ -117,6 +130,11 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     let cancelledPlan = runId;
     await withLease(repo, runId, async lease => {
       const state = await read();
+      if (state.stage === 'Cancelled') {
+        cancelledPlan = (await savedRecipe(repo, runId)).recipe.planKey;
+        await clearTaskOverrides(repo, cancelledPlan);
+        return;
+      }
       if (isTerminal(state.stage)) throw new Error('The run is already terminal');
       const saved = await savedRecipe(repo, runId), { config, config_hash } = await configured();
       cancelledPlan = saved.recipe.planKey;
@@ -126,9 +144,73 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       if (state.worktreePreserved) await recoverOwnedWorktree(repo, runId, state.candidateSha);
       delete next.worktreePreserved;
       await lease.fenced(() => stop(next, 'Cancelled', lease.fencing_token));
+      await clearTaskOverrides(repo, cancelledPlan);
     });
     await finalizeOrcaRun(repo, store, runId, cancelledPlan, 'todo');
     console.log('Cancelled'); return 0;
+  }
+
+  if (command === 'reverify') {
+    return withLease(repo, runId, async () => {
+      const state = await read();
+      const { recipe: original } = await savedRecipe(repo, runId);
+      const draft = resolve(repo, '.agent-runtime/worktrees', runId);
+      const hasDraft = await lstat(draft).then(() => true, error => {
+        if (errorCode(error) === 'ENOENT') return false;
+        throw error;
+      });
+      if (hasDraft || state.worktreePreserved) {
+        try {
+          await assertIsolatedWorktree(draft);
+          await assertCleanCandidate(draft, state.candidateSha);
+        } catch {
+          throw new Error('Retained worktree has unsubmitted work or could not be verified. Save and submit your work or resume with the original configuration.');
+        }
+      }
+      const phase = state.stage === 'Paused' ? state.paused_from_stage : state.stage;
+      if (['Done', 'Cancelled', 'PausedDesign', 'PausedRedline'].includes(state.stage) ||
+          !state.developer || !state.requestId || !state.specRevision || !isSha(state.candidateSha)) {
+        throw new Error('Reverify requires a complete, approved candidate handoff');
+      }
+      const raw = await store.readArtifact(runId, 'handoff.json');
+      const manifest = await store.readArtifact(runId, 'delivery-input.json');
+      if (!raw || !manifest) throw new Error('Reverify requires a complete, approved candidate handoff');
+      const handoff = JSON.parse(raw), prior = JSON.parse(manifest);
+      // A crash may leave a Testing or ReadyForTest candidate without a live lease.
+      const handoffRequest = phase === 'Testing' && state.retryFromRequestId && handoff.request_id === state.retryFromRequestId
+        ? state.retryFromRequestId : state.requestId;
+      handoffGate(handoff, { requestId: handoffRequest, candidateSha: state.candidateSha, specRevision: state.specRevision,
+        planKey: original.planKey, expectedBuildId: prior.expectedBuildId });
+      for (const key of ['actual_runtime', 'actual_model', 'actual_host'] as const) {
+        if (handoff[key] !== state.developer[key]) throw new Error('Developer identity no longer matches the candidate handoff');
+      }
+      if (!original.baseSha || prior.base !== original.baseSha || await resolveCommit(repo, state.candidateSha) !== state.candidateSha) {
+        throw new Error('Reverify requires the original candidate and baseline');
+      }
+
+      const { config, config_hash, overrideSnapshot } = await loadConfig({ ...opts, planKey: original.planKey });
+      const authority = (await loadConfig({ projectRoot: repo, globalPath: values.global })).config;
+      assertDispatcherHost(authority.dispatcher_host);
+      if (!authority.allowed_trigger_users.includes(userInfo().username)) throw new Error('Reverify requires an authorized trigger user');
+      const backend = taskBackend(repo, config);
+      const approved = await backend.assertReady(original.planKey);
+      if (!isDeepStrictEqual(approved.task, prior.task) || !isDeepStrictEqual(approved.approval, prior.approval) ||
+          approved.approval.specRevision !== state.specRevision) throw new Error('Approved design or task changed since the candidate handoff');
+      if (Boolean(original.gitlabIssue) !== (backend instanceof GitLabTaskBackend) ||
+          (original.gitlabIssue && original.gitlabIssue !== approved.id)) throw new Error('Reverify requires the original task backend');
+      const selected = deriveDeliveryRecipe(config, original.planKey, { task: approved.task }, state.candidateSha);
+      const recipe: DeliveryRecipe = {
+        ...original, testProfile: selected.testProfile,
+        fixedCheckCommands: selected.fixedCheckCommands, supplementCommands: selected.supplementCommands,
+        candidateSha: state.candidateSha, developer: state.developer, fixProfile: undefined, verificationOnly: true, reverify: true,
+      };
+      const next = await beginDelivery(repo, config, config_hash, recipe, {
+        requestId: randomUUID(), overrideSnapshot: overrideSnapshot(), probe: values['probe-qa'],
+        reverifyFrom: { runId, requestId: state.requestId, specRevision: state.specRevision },
+      });
+      console.log(JSON.stringify(next, null, 2));
+      return next.exitCode;
+    });
   }
 
   const saved = await savedRecipe(repo, runId);
@@ -173,6 +255,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         }
         if (gitlab) await gitlab.assertDependenciesMerged(planKey);
         await lease.fenced(confirm);
+        await clearTaskOverrides(repo, planKey);
         await finalizeOrcaRun(repo, store, runId, planKey, 'completed');
         console.log(JSON.stringify(state));
         return state.exitCode;
@@ -204,7 +287,10 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         if (stage === 'Done') await confirm();
       });
       if (stage === 'StaticGating') await publishDelivery(repo, config, saved.recipe.planKey, next, lease);
-      if (stage === 'Done') await finalizeOrcaRun(repo, store, runId, saved.recipe.planKey, 'completed');
+      if (stage === 'Done') {
+        await clearTaskOverrides(repo, planKey);
+        await finalizeOrcaRun(repo, store, runId, planKey, 'completed');
+      }
       const output = stage === 'Done' && next.productFixes + next.testFixes > 0
         ? { ...next, compound_tip: 'Repairs occurred; consider running project-compound to capture reusable lessons in docs/solutions/.' } : next;
       console.log(JSON.stringify(output));
@@ -220,7 +306,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     if (!isPauseSource(resumeStage) && resumeStage !== 'ReadyForDev') {
       throw new Error('This stage requires operator review before resuming');
     }
-    if (command === 'submit' && config.gitlab && saved.recipe.verificationOnly) {
+    if (command === 'submit' && (saved.recipe.reverify || config.gitlab && saved.recipe.verificationOnly)) {
       throw new Error('Verification-only run. Start a new QA request for a different candidate.');
     }
     if (command === 'submit' && !values.commit) throw new Error('Submit requires a new --commit SHA');
@@ -240,6 +326,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     }
     const next = await runDelivery({ ...input, runId, resumeStage: resumeStage as DeliveryInput['resumeStage'],
       configHash: config_hash, recipe }, actions);
+    if (next.stage === 'Cancelled') await clearTaskOverrides(repo, recipe.planKey);
     await publishDelivery(repo, config, recipe.planKey, next);
     await settleOrca(runId, next);
     console.log(JSON.stringify(next));

@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { assertIsolatedWorktree } from '../integrations/worktree.js';
 import type { RuntimeSpec } from '../types/index.js';
-import type { AgentRequest, AgentResult, TranscriptEntry } from './interface.js';
-import { optionError, runtimeAdvice, runtimeFailure, type RuntimeFailure } from './options.js';
+import type { AgentRequest, AgentResult, AgentUsage, TranscriptEntry } from './interface.js';
+import { optionError, runtimeAdvice, runtimeFailure, withoutRuntimeWarnings, type RuntimeFailure } from './options.js';
 import { environmentSecrets, LOG_LIMIT_BYTES, REDACTED, TRUNCATED_LINE, redactText, runProcess } from './process-tree.js';
 
 const FILE_OUT_LIMIT_BYTES = 65_536;
@@ -123,6 +123,17 @@ async function readFileOut(path: string, secrets = environmentSecrets()): Promis
   }
 }
 
+const usageCount = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+function usageFields(usage: Record<string, unknown> | undefined, cached: string) {
+  return {
+    inputTokens: usageCount(usage?.input_tokens),
+    outputTokens: usageCount(usage?.output_tokens),
+    cachedInputTokens: usageCount(usage?.[cached]),
+  };
+}
+
 export async function runNative(
   request: AgentRequest,
   makeInvocation: (privateOutputPath: string) => NativeInvocation
@@ -150,9 +161,18 @@ export async function runNative(
       return issue;
     };
     let terminal: string | undefined;
+    const codexTurns = new Map<string, ReturnType<typeof usageFields>>();
+    let turnNumber = 0;
+    let claudeUsage: ReturnType<typeof usageFields> | undefined;
+    const models = new Set<string>();
+    const observeModel = (value: unknown) => {
+      if (typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9:/_.-]{0,127}$/u.test(value) &&
+          redactText(value, secrets) === value) models.add(value);
+    };
     const onLine = (stream: 'stdout' | 'stderr', line: string) => {
       if (line === TRUNCATED_LINE) return emit('truncated', line);
       if (stream === 'stderr') {
+        if (!withoutRuntimeWarnings(line)) return;
         const issue = diagnose(line);
         return emit(stream, issue ? runtimeAdvice[issue] : line);
       }
@@ -164,13 +184,27 @@ export async function runNative(
         sessionId = id;
         emit('session', undefined, id);
       }
+      if (kind === 'codex' && event?.type === 'turn.started') turnNumber++;
+      if (kind === 'codex' && event?.type === 'turn.completed' && event.usage) {
+        const usage = usageFields(event.usage, 'cached_input_tokens');
+        const turn = event.turn_id ?? event.turn?.id;
+        const key = typeof turn === 'string' ? 'id:' + turn : turnNumber ? 'turn:' + turnNumber : JSON.stringify(usage);
+        codexTurns.set(key, usage);
+        observeModel(event.model ?? event.turn?.model);
+      }
       if (kind === 'codex' && ['turn.failed', 'error'].includes(event?.type)) {
         diagnose(line);
         return emit('result', event.type);
       }
       if (kind === 'claude') {
         envelope ||= ['system', 'assistant', 'user', 'result', 'stream_event'].includes(event?.type);
+        if (event?.type === 'assistant') observeModel(event.message?.model);
         if (event?.type === 'result') {
+          claudeUsage = event.usage ? usageFields(event.usage, 'cache_read_input_tokens') : undefined;
+          observeModel(event.model);
+          if (event.modelUsage && typeof event.modelUsage === 'object' && !Array.isArray(event.modelUsage)) {
+            for (const model of Object.keys(event.modelUsage)) observeModel(model);
+          }
           if (event.is_error) {
             diagnose(JSON.stringify([event.result, event.error, event.errors]));
             if (assistantFailure === 'quota' || !failure) failure = assistantFailure;
@@ -209,11 +243,23 @@ export async function runNative(
       diagnose(result.stderr);
       if (!failure && result.exitCode !== 0 && !envelope && kind !== 'codex') diagnose(result.stdout);
     }
+    const total = (field: keyof ReturnType<typeof usageFields>) => {
+      const counts = [...codexTurns.values()].flatMap(turn => turn[field] === null ? [] : [turn[field]]);
+      return counts.length > 0 ? usageCount(counts.reduce((sum, count) => sum + count, 0)) : null;
+    };
+    const counts = claudeUsage ?? { inputTokens: total('inputTokens'), outputTokens: total('outputTokens'),
+      cachedInputTokens: total('cachedInputTokens') };
+    const usage: AgentUsage = {
+      ...counts, observedModel: models.size === 1 ? [...models][0]! : null,
+      source: Object.values(counts).every(count => count === null) ? 'unavailable'
+        : kind === 'codex' ? 'codex:turn.completed' : 'claude:result.usage',
+    };
     const stdoutOversize = Buffer.byteLength(result.stdout) > LOG_LIMIT_BYTES;
     // A structured response has a separate bounded data channel. It is not a diagnostic log.
     return {
       ...result, stdout: envelope || stdoutOversize || fileOut === result.stdout.trim() ? '' : result.stdout,
-      truncated: result.truncated || stdoutOversize, fileOut, sessionId,
+      truncated: result.truncated || stdoutOversize, fileOut, sessionId, usage,
+      stderr: withoutRuntimeWarnings(result.stderr),
       quotaExceeded: failure === 'quota',
       ...(failure ? { runtimeFailure: failure, stdout: '', stderr: runtimeAdvice[failure] } : {}),
     };

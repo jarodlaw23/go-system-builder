@@ -28,9 +28,18 @@ export interface AgentRequest {
   onTranscript?: (entry: TranscriptEntry) => void;
 }
 
+export interface AgentUsage {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedInputTokens: number | null;
+  source: 'codex:turn.completed' | 'claude:result.usage' | 'unavailable';
+  observedModel?: string | null;
+}
+
 export interface AgentResult extends ProcessResult {
   fileOut?: string;
   quotaExceeded?: boolean;
+  usage?: AgentUsage;
   runtimeFailure?: RuntimeFailure;
   sessionId?: string;
 }

@@ -17,7 +17,7 @@
 
 ## 2. 配置层级、完整六维结构与自定义运行时
 
-配置按 **`全局 (~/.config/agent-workflow/config.yaml) → 项目 (.workflow/agents.yaml → .workflow/project.yaml) → 任务覆盖 (--override FILE)`** 合并：映射按键合并、数组整体替换；使用简写键（`dev`/`qa`/`fix`/`checks`）时先在内存展开再做完整六维 Schema 与引用校验，并计算不可变 `config_hash`。
+配置按 **`全局 (~/.config/agent-workflow/config.yaml) → 项目 (.workflow/agents.yaml → .workflow/project.yaml) → 任务或运行覆盖`** 合并：映射按键合并、数组整体替换；使用简写键（`dev`/`qa`/`fix`/`checks`）时先在内存展开再做完整六维 Schema 与引用校验，并计算不可变 `config_hash`。
 
 - **参考样例**：[模型与宿主样例](../config/agents.example.yaml)、[执行与环境样例](../config/project.example.yaml)。
 - **六大维度**：`model`、`runtime`（`mock` / `codex` / `agy` / `zcode` / `claude` / `generic-cli`）、`agent_host`（`local` / `remote-approved`）、`tool_profile`（如 `qa-readonly` 禁写）、`execution_target`（`local` / `ssh` / `gitlab-ci` / `mock`）、`environment_target`（`isolated_test` 等，`verify_identity` 必须输出 `{candidate_sha, build_id}`）。
@@ -172,17 +172,21 @@ agent-workflow run delivery --plan-key YOUR_KEY
 | 新项目复用同一台虚拟机 | 用独立的项目入口、只读取码权限和测试数据。每次按项目和请求隔离检出、端口与产物 |
 | 新增另一台测试机 | 登记另一个目标及其环境，不把已有别名私下指向不同测试环境。替换同一服务的主机时先核对主机身份与在途任务 |
 
-**选择位置**　假设维护人已给 `team-qa-ci` 绑定了 `ledger-ssh`，给 `gitlab-ci-isolated` 绑定了 `ledger-ci`。一次新任务在独立文件 `once.yaml` 里只填一行 `qa: { where: team-qa-ci }`，或使用 `qa: { where: gitlab-ci }`。从该项目根目录核对配置。
+**选择位置**　维护人登记执行目标和隔离环境后，Bot 可以按计划键选择本次 QA 位置并核对生效值。
 
 ```sh
-agent-workflow doctor --project . --override once.yaml
-agent-workflow doctor --project . --override once.yaml --check-remote
+agent-workflow role set --project . --plan-key KEY --role qa --where team-qa-ci
+agent-workflow role show --project . --plan-key KEY
+agent-workflow doctor --project . --plan-key KEY --check-remote
 ```
 
 - `where` 可以是目标名。简写 `local`、`ssh`、`gitlab-ci` 分别指向 `project-local`、`ssh-isolated`、`gitlab-ci-isolated`。这三个简写优先解析。自定义目标用项目专名，避免与简写重名。不同配置层会合并同名目标的字段，不要跨层复用同一名称指代不同机器。
 - 在 `execution_targets.<目标>` 下指定可选的 `environment_target`，引用 `environment_targets` 的真实隔离环境。绑定后可以只选目标，避免对同一角色再写矛盾的环境或 `build_id`。旧项目未设置绑定时仍按原配置解析，换位置前核对两者，必要时在同一覆盖文件的 `profiles.qa` 同时写 `execution_target` 和 `environment_target`。单改模型不更换测试位置。
 - 切回本地也需要核对环境。`init --minimal` 项目可以给已有 `project-local` 增加 `environment_target: isolated-project`，保留原有 `commands`。这样即使默认 QA 在远程，新任务也能用 `qa: { where: local }` 同时切回本地环境。项目若使用 `project-local` 等自定义名称，则给该目标绑定实际本地环境并按原名选择。
-- `--override` 可覆盖多种字段。只用自己或维护人审核过的文件，不能直接执行评论传来的配置。保留该文件，在同一任务的运行、恢复及合前确认中沿用同一配置。另一个工作站接力时走 GitLab 的已批准交接并核对 SHA，不复制运行目录。
+- 覆盖优先级依次为显式 `--override FILE`、`--run ID` 的运行快照、`--plan-key KEY` 的任务覆盖、项目默认。调度机按项目和任务保存最小角色差异。显式文件若还覆盖了其他配置，恢复时仍需提供原文件以通过指纹核对。另一个工作站接力时走 GitLab 的已批准交接并核对 SHA。
+- `role set` 支持用 `--also-fix` 同时更改开发和返修。只修改开发时保留适用的原返修配置。清除待启动覆盖用 `role clear`，查看历史运行用 `role show --run ID`。维护人用 `role default` 预览项目默认值变更，在确认后用 `--apply` 落盘。
+- 用户显式授权后，可运行 `doctor --probe-qa` 单独检查模型通道，也可给 `run delivery`、`dispatch --once` 和 `reverify` 加 `--probe-qa`。预检只访问合成输入，失败时本次交付派发零条远端流水线。复验通过新运行和新请求收证，保留原开发交接。原候选或 MR 头漂移、有未提交草稿或原运行仍活跃时拒绝复验。
+- `telemetry.json` 包含每次阶段调用的请求强度和客户端报告的模型及 token 用量，按字段汇总已知用量。缺失字段记为 `null`。MR 的受管 QA 评论关联当前候选、Issue 和经过校验的截图，列出合后环境实测及其他未覆盖的边界。
 - 每个项目保留一个自动调度入口。`dispatcher_host` 填调度机的实际主机名，`allowed_trigger_users` 只列获准身份。`run test` 读取本机系统用户名，处理 GitLab 测试请求时核对评论作者的 GitLab 用户名。两者都与 SSH 登录账号分开。共享本机账号不能区分具体操作人。同一调度目录按项目和 Issue 互斥领取。不同工作站或克隆各有本地锁，跨机请按待测交接接力，避免同时领同一单。切到 SSH 测试不会迁移模型客户端，也不会自动满足 `require_different_host` 的异机验收要求。
 
 #### SSH 直连

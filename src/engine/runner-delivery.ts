@@ -65,6 +65,7 @@ export interface DeliveryInput {
   runId?: string; candidateSha?: string; developer?: AgentIdentity; allowedFiles?: readonly string[];
   signal?: AbortSignal; requestId?: string; configHash?: string; recipe?: object; backend?: TaskBackend;
   resumeStage?: PauseSource | 'ReadyForDev'; recoverUnstarted?: boolean;
+  overrideSnapshot?: Record<string, unknown>; reverify?: boolean;
 }
 export interface DeliveryState {
   runId: string; candidateSha: string; stage: DeliveryStage; history: DeliveryStage[];
@@ -410,7 +411,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   };
   const manifest = JSON.stringify({ base, task, approval, expectedBuildId, selfCheckCommand: input.selfCheckCommand,
     supplementCommands: input.supplementCommands, fixedCheckCommands: input.fixedCheckCommands,
-    buildChecks: input.buildChecks, allowedFiles: input.allowedFiles, configHash: input.configHash });
+    buildChecks: input.buildChecks, allowedFiles: input.allowedFiles, configHash: input.configHash, reverify: input.reverify });
   if (previous && input.candidateSha !== undefined) {
     if (resume !== 'StaticGating') throw new Error('A new SHA must enter StaticGating');
     if (!isSha(input.candidateSha)) throw new Error('Submit requires a full candidate SHA');
@@ -465,6 +466,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   if (!previous || revisedDesign) {
     await artifact('delivery-input.json', manifest);
     if (input.recipe) await artifact('local-recipe.json', JSON.stringify({ recipe: input.recipe, configHash: input.configHash }));
+    if (!previous && input.overrideSnapshot) await artifact('override.json', JSON.stringify(input.overrideSnapshot, null, 2) + '\n');
   }
   const pause = async (error: unknown, qa: 'blocked' | 'inconclusive' = 'blocked') => {
     if (!isPauseSource(state.stage)) throw error;
@@ -558,31 +560,33 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       if (!state.requestId) throw new Error('Missing persisted TestRequest');
       if (!resumingQa) {
         if (state.stage !== 'SelfChecking') await mark('SelfChecking');
-        const clientId = deliveryClientId(state.requestId, 'SelfChecking', input.selfCheckCommand);
-        try {
-          const ctx = context(cwd);
-          const check = await (async () => {
-            try {
-              await actions.prepareEnvironment?.(ctx);
-              const result = await actions.check(ctx, input.selfCheckCommand, clientId);
-              if (result.exitCode === 0) await checkDeliveryIdentity(ctx, expectedBuildId, actions);
-              return result;
-            } finally { await actions.teardownEnvironment?.(ctx); }
-          })();
-          if (check.exitCode === 1) {
-            evidenceReceiptGate(check, { candidateSha: state.candidateSha, clientRequestId: clientId });
-            const evidence_ref = `self-${clientId}.json`;
-            await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...check, evidence_ref, producer: 'dev_self_check',
-              command_id: input.selfCheckCommand, request_id: state.requestId, exit_code: check.exitCode }), null, 2));
-            if (state.selfFixes < 1 && state.productFixes + state.testFixes < 3 && actions.fix) {
-              await mark('Developing');
-              await fix('self_check');
-              continue;
+        if (!input.reverify) {
+          const clientId = deliveryClientId(state.requestId, 'SelfChecking', input.selfCheckCommand);
+          try {
+            const ctx = context(cwd);
+            const check = await (async () => {
+              try {
+                await actions.prepareEnvironment?.(ctx);
+                const result = await actions.check(ctx, input.selfCheckCommand, clientId);
+                if (result.exitCode === 0) await checkDeliveryIdentity(ctx, expectedBuildId, actions);
+                return result;
+              } finally { await actions.teardownEnvironment?.(ctx); }
+            })();
+            if (check.exitCode === 1) {
+              evidenceReceiptGate(check, { candidateSha: state.candidateSha, clientRequestId: clientId });
+              const evidence_ref = `self-${clientId}.json`;
+              await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...check, evidence_ref, producer: 'dev_self_check',
+                command_id: input.selfCheckCommand, request_id: state.requestId, exit_code: check.exitCode }), null, 2));
+              if (state.selfFixes < 1 && state.productFixes + state.testFixes < 3 && actions.fix) {
+                await mark('Developing');
+                await fix('self_check');
+                continue;
+              }
+              throw new Error(`Self-check ${input.selfCheckCommand} failed (exit 1): ${check.stderr || check.stdout || evidence_ref}`);
             }
-            throw new Error(`Self-check ${input.selfCheckCommand} failed (exit 1): ${check.stderr || check.stdout || evidence_ref}`);
-          }
-          selfCheckGate(check, { candidateSha: state.candidateSha, clientRequestId: clientId });
-        } catch (error) { await pause(error); break; }
+            selfCheckGate(check, { candidateSha: state.candidateSha, clientRequestId: clientId });
+          } catch (error) { await pause(error); break; }
+        }
 
         const handoff = {
           ...developer, request_id: state.requestId, commit_sha: state.candidateSha,

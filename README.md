@@ -31,7 +31,7 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本轮候选为 `fw-v0.4.12-rc.1`，尚未对外发布。
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本轮候选为 `fw-v0.4.13-rc.1`，尚未对外发布。
 
 ```bash
 which agent-workflow
@@ -114,17 +114,15 @@ checks:
 
 先在业务仓执行 `agent-workflow doctor --project .`，查看项目、角色、执行目标和环境。新项目先用本机。已有 MR 时，直接告诉项目 Bot “复测 MR 135 的最新候选，用已登记的 team-qa-ci，开发和返修不变”。核对项目与候选提交后再执行。缺少目标时请维护人按[远程接入说明](docs/advanced-reference.md#team-qa)登记，勿让模型自行猜测主机。
 
-项目已登记 `team-qa-ci` 和配套环境时，**新任务**只需在独立文件 `once.yaml` 里写一行，保留项目默认。不要把同名的 `qa` 键重复粘进原文件。
-
-```yaml
-qa: { where: team-qa-ci }
-```
+新任务只切 QA 位置时，Bot 使用任务级覆盖。调度机会保存覆盖并在运行启动时建立快照。
 
 ```sh
-agent-workflow doctor --project . --override once.yaml
+agent-workflow role set --project . --plan-key KEY --role qa --where team-qa-ci
+agent-workflow role show --project . --plan-key KEY
+agent-workflow run delivery --project . --plan-key KEY --probe-qa
 ```
 
-核对后在正常交付命令中使用同一个 `--override once.yaml`。保留该文件供原任务恢复和合前确认。下次新任务省略覆盖即可恢复项目默认。集中 CI 的使用者只选项目目标，无须登录测试机。
+使用 `--probe-qa` 前由用户授权模型调用。探测通过后才启动交付。已有完整候选时，Bot 使用 `reverify --run ID` 发起独立复验。原运行继续使用自己的配置快照。
 
 维护人可在 QA 目标下配置 [`build_checks`](docs/advanced-reference.md#build-checks)，按实际改动先构建再跑原有必检，并根据[要验证的业务行为](docs/advanced-reference.md#integration-checks)选择数据库、浏览器或部署验证。
 
@@ -148,11 +146,11 @@ qa:  { runtime: claude, model: sonnet,      effort: medium }
 fix: { runtime: codex,  model: gpt-6.2-sol, effort: low }
 ```
 
-- 全局配置、`.workflow/agents.yaml`、`.workflow/project.yaml` 和 `--override FILE` 逐层按字段覆盖。同一文件内简写优先于同名 `profiles`。单改模型保留工具限制、主机和测试目标。没有配置 `fix` 时沿用 `dev`，`setup --dev` 已写入独立 `fix`。设置 `auto_fix: false` 可关闭自动返修。
-- `agent-workflow doctor --project .` 显示各角色的请求值和来源。覆盖文件中省略 `effort` 会继承原值。要清除继承并交给客户端决定，写 `qa: { effort: null }`。明确指定时 Codex 使用 `model_reasoning_effort`，Claude、agy 和 Orca Chat 使用 `--effort`。
+- 全局配置、`.workflow/agents.yaml`、`.workflow/project.yaml` 和任务覆盖逐层按字段覆盖。同一文件内简写优先于同名 `profiles`。单改模型保留工具限制、主机和测试目标。没有配置 `fix` 时沿用 `dev`，`setup --dev` 已写入独立 `fix`。设置 `auto_fix: false` 可关闭自动返修。
+- `agent-workflow doctor --project .` 显示各角色的请求值和来源。省略 `--effort` 会继承原值。用 `role set --effort default` 清除继承并交给客户端决定。明确指定时 Codex 使用 `model_reasoning_effort`，Claude、agy 和 Orca Chat 使用 `--effort`。
 - Codex 的 `gpt-6.2-sol` 可指定 `low / medium / high / xhigh / max / ultra`。本次验证的客户端将 `max` 标为最高推理深度，`ultra` 还允许自动委派。使用前核对当前客户端的 [model/list](https://developers.openai.com/codex/app-server/) 或 Orca 的 `agent models --agent codex --json`。项目默认值不会被升级改写。
-- 新 QA 通道可按需运行 `agent-workflow doctor --project . --override once.yaml --probe-qa`。仅支持固定参数的 Codex、Claude 和 agy。这会发起真实的只读模型调用，可能消耗额度。有 Read 权限时读取临时合成文件，否则只验证内联合成内容的 JSON 回复。普通 doctor 不做这次推理。探测通过仅说明该样本可用，别名背后的实际模型、强度和可用额度仍取决于客户端及服务。
-- 只对一次新交付换模型，可将 `qa: { model: sonnet, effort: low }` 保存为 `once.yaml`，用 `agent-workflow doctor --project . --override once.yaml` 核对后，再执行 `agent-workflow run delivery --project . --plan-key YOUR_KEY --override once.yaml`。恢复在途任务须沿用原配置和覆盖文件。额度用尽时等待恢复，或在新任务中手动选用其他已授权通道。
+- 新 QA 通道可按需运行 `agent-workflow doctor --project . --plan-key KEY --probe-qa`。仅支持固定参数的 Codex、Claude 和 agy。这会发起真实的只读模型调用，可能消耗额度。有 Read 权限时读取临时合成文件，否则只验证内联合成内容的 JSON 回复。普通 doctor 不做这次推理。探测通过仅说明该样本可用，别名背后的实际模型、强度和可用额度仍取决于客户端及服务。
+- 可以对 Bot 说“这单只换开发”“仅把返修调低”“QA 用客户端默认强度”“显示当前分工”或“恢复这单默认”。Bot 用 `role set/show/clear` 管理临时配置。长期调整先用 `role default` 预览，经确认后加 `--apply`。取消或合并确认后自动清除任务级覆盖。
 
 ### 接入自定义客户端
 

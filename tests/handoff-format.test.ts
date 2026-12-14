@@ -105,3 +105,86 @@ test('portable GitLab snapshot binds the current attempt, separates self-check a
   delete artifacts['local-recipe.json'].recipe.gitlabIssue;
   assert.match(await snapshot(), /来源未知 · MR 未知/);
 });
+
+
+test('managed MR QA commentary clears a superseded verdict and screenshot without changing manual prose', async t => {
+  const planKey = 'note-current', runId = 'current-run', requestId = 'current-request';
+  const candidate = 'a'.repeat(40), nextSha = 'b'.repeat(40), spec = 'c'.repeat(40);
+  const task = { plan_key: planKey, depth: 'feature', write_paths: ['feature.txt'], risks: [], depends_on: [], spec_revision: spec,
+    acceptance: [{ id: 'AC-1', description: 'UI behavior verified', required: true }] };
+  const routing = { candidate_sha: candidate, mr_iid: 1, work_branch: 'feature/work', request_id: requestId };
+  const approval = { designRef: 'design.md', specRevision: spec };
+  const recipe = { planKey, gitlabIssue: '1', mrIid: 1, workBranch: routing.work_branch, testProfile: 'qa',
+    fixedCheckCommands: ['ui'], supplementCommands: [] };
+  let state = { runId, requestId, specRevision: spec, stage: 'AwaitingMerge', history: ['Testing', 'AwaitingMerge'],
+    qa: 'passed', candidateSha: candidate, passedQaSha: candidate, productFixes: 0, testFixes: 0 };
+  let issueStage = 'stage:ready-merge', mrHead = candidate;
+  const result = { request_id: requestId, tested_commit: candidate, status: 'passed', summary: 'Observed result.' };
+  const clientRequestId = deliveryClientId(requestId, 'ReadyForTest', 'ui'), ref = 'fixed-' + clientRequestId + '.json';
+  const receipt = { request_id: requestId, candidateSha: candidate, clientRequestId, evidence_ref: ref,
+    producer: 'ci_fixed', command_id: 'ui', jobId: '82', exitCode: 0, exit_code: 0, timedOut: false, aborted: false };
+  const artifacts = {
+    'local-recipe.json': { recipe }, 'result.json': result, [ref]: receipt,
+    'result-seal.json': { requestId, digest: createHash('sha256').update(JSON.stringify(result)).digest('hex'),
+      proofs: { [ref]: { producer: 'ci_fixed', commandId: 'ui', jobId: '82', exitCode: 0 } } },
+  };
+  t.mock.method(FileStateStore.prototype, 'readState', async () => state);
+  t.mock.method(FileStateStore.prototype, 'readArtifact', async (_, name) => JSON.stringify(artifacts[name]));
+  t.mock.method(GitLabTaskBackend.prototype, 'getEntry', async () => ({
+    id: '1', task, approval, stage: issueStage, routing: { ...routing }, issue: { state: 'opened', labels: [issueStage] },
+  }));
+  t.mock.method(GitLabTaskBackend.prototype, 'deliveryOwner', async () => ({ runId }));
+  t.mock.method(GitLabTaskBackend.prototype, 'setStage', async (_, stage) => { issueStage = stage; });
+  t.mock.method(GitLabTaskBackend.prototype, 'updateHandoffRouting', async (_, patch) => { Object.assign(routing, patch); });
+  t.mock.method(GitLabTaskBackend.prototype, 'postReply', async () => {});
+  let syncError: unknown;
+  const sync = GitLabTaskBackend.prototype.syncQaNote;
+  t.mock.method(GitLabTaskBackend.prototype, 'syncQaNote', async function (...args: Parameters<typeof sync>) {
+    try { await sync.call(this, ...args); }
+    catch (error) { syncError = error; throw error; }
+  });
+  const api = 'http://127.0.0.1/api/v4', project = 'group/project';
+  const note = { id: 17, author: { id: 3 }, body: '' };
+  const writes: string[] = [];
+  let screenshotReads = 0;
+  t.mock.method(globalThis, 'fetch', async (input: URL, init?: RequestInit) => {
+    const path = input.pathname.replace('/api/v4/projects/group%2Fproject/', '');
+    const json = (value: unknown) => new Response(JSON.stringify(value));
+    if (path === '/api/v4/user') return json({ id: 3 });
+    if (path === 'issues/1') return json({ iid: 1, state: 'opened', labels: [issueStage],
+      description: '<!-- workflow-handoff:start -->\n' +
+        JSON.stringify({ ...task, design_ref: approval.designRef, ...routing }) + '\n<!-- workflow-handoff:end -->' });
+    if (path === 'merge_requests/1') return json({ iid: 1, state: 'opened', sha: mrHead, source_branch: routing.work_branch });
+    if (path === 'jobs/82/artifacts/workflow/screenshots.txt') {
+      screenshotReads++;
+      return new Response('SCREENSHOTS_EXPORTED=1');
+    }
+    if (path === 'merge_requests/1/notes' && !init?.method) return json(note.body ? [note] : []);
+    if (init?.method === 'POST' || init?.method === 'PUT') {
+      writes.push(init.method + ' ' + path);
+      note.body = JSON.parse(String(init.body)).body;
+      return json(note);
+    }
+    return new Response(null, { status: 404 });
+  });
+  const gitlab = { api_base_url: api, project_id: project, token_env: 'NO_MR_FIXTURE_TOKEN' };
+  const config = { gitlab, profiles: { qa: { execution_target: 'ci' } }, execution_targets: {
+    ci: { ...gitlab, kind: 'gitlab-ci', ref: 'verify', job_name: 'verify', artifact_paths: [], screenshot_checks: ['ui'] },
+  } };
+  const publish = () => publishDelivery('.', config, planKey, state, { fenced: fn => fn() });
+  await publish();
+  assert.ifError(syncError);
+  assert.match(note.body, /QA 通过.*Issue #1.*ui 截图.*\/jobs\/82/);
+  assert.match(note.body, /验证范围[\s\S]*Observed result[\s\S]*未测边界/);
+  note.body = 'Manual opening\n\n' + note.body + '\n\nManual ending';
+  mrHead = nextSha;
+  state = { ...state, stage: 'StaticGating', qa: 'stale', candidateSha: nextSha, passedQaSha: undefined,
+    history: [...state.history, 'StaticGating'] };
+  await publish();
+  assert.match(note.body, /QA 待复验/);
+  assert.ok(note.body.includes(nextSha));
+  assert.doesNotMatch(note.body, /通过 \(PASS\)|Observed result|截图|\/jobs\/82/);
+  assert.match(note.body, /^Manual opening[\s\S]*Manual ending$/);
+  assert.deepEqual(writes, ['POST merge_requests/1/notes', 'PUT merge_requests/1/notes/17']);
+  assert.equal(screenshotReads, 1);
+});

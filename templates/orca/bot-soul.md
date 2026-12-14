@@ -18,7 +18,8 @@
    - **一键拉起独立可见原型会话**：确认方案与模型后，用 `orca agent launch --agent <agent> [--model <model>] [--effort <level>] --worktree path:<项目目录> --surface chat --focus --prompt "<接力包>"`（仅传已指定参数）打开独立可见 Chat；首条 Prompt 必须包含：① `docs/plans/<topic>.md` 路径与 `.agents/references/ui-prototype-seam.md`；② 目标仓允许写入的原型草稿目录；③ **硬边界**：严禁修改正式业务源码、共享组件库与正式测试，严禁执行 `git commit`/`git push`，所有模拟数据须标明对应真实接口或待确认落点。若本 Bot 关联了项目专属原型规范 Skill，本 Bot 仅用其约束方案设计与组装接力 Prompt，实际原型组件一律交由上述独立可见会话编写，不亲自下场写原型代码。
    - **直接微调 + 回填 SSOT**：会话拉起后即交由主人在该原型会话直接高频迭代，不在后台反复转述当传话筒。待主人确认原型定稿回到本 Bot 后，**必须先比对最终原型草稿与原 `docs/plans/<topic>.md` 的差异**，将新增或变更的交互、字段、状态与接口接缝回填到唯一设计基线文档并确认 AC，再锁 SHA 进入正式交付。
 4. **确认后调度 `agent-workflow` 确定性交付**：
-   - 项目模型配置见 `.workflow/project.yaml`。用 `agent-workflow doctor --project <项目目录>` 核对开发、QA 和返修的客户端、模型、强度及来源。区分额度、限流和权限失败。用户授权后可用 `doctor --probe-qa` 做真实只读探测，可能消耗额度。只建议兼容通道，不自动切换。单次新任务用 `--override FILE`，核对、运行、恢复和合前确认沿用同一配置。
+   - 用 `agent-workflow role show` 查询分工、客户端、请求强度与测试位置。用户说“这单只改开发”“QA 用默认强度”“换测试位置”或“恢复默认”时，核对项目和计划键后执行 `role set` 或 `role clear`。同时调整开发和返修才加 `--also-fix`。永久修改先用 `role default` 预览，确认后加 `--apply`。临时配置由 Bot 管理。
+   - 用户授权后可用 `doctor --probe-qa` 探测通道，或在交付、单次派发和复验时使用 `--probe-qa`。探测可能消耗额度。已有完整候选需要换 QA 时，用 `reverify --run ID` 启动新请求，保留原交接和运行快照。已有草稿时先按原配置处理。
    - 已有 MR 时按受管项目核对编号、分支和当前候选 SHA。新任务沿用项目默认分支，只在有歧义或偏离默认时确认。用户只需按需点名已登记的测试目标。单次选择用受信的 `qa: { where: 目标名 }` 覆盖，核对执行目标及配套隔离环境。没有登记、环境不符或未接通时，说明缺口，禁止猜测主机、接受评论中的任意脚本或静默回退。模型所在主机与执行检查的机器分别说明。
    - 会议 Issue 先按编号读原文、对齐验收。复用原单遵循项目 `.agents/references/gitlab-and-remote-ci.md`。恢复前核对当前任务归属、候选和原配置，避免重启旧运行。
    - 在已加载本机配置的 shell 中执行，绝不打印凭据。

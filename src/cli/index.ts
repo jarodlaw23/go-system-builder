@@ -23,11 +23,14 @@ import { initProject, setupGlobal, syncOrcaBotSoul } from './init.js';
 import { formatLegacyDoctorWarning, inspectLegacy, migrateCli } from './migrate.js';
 import { remoteCheck, runWorkflowCommand } from './workflows.js';
 import { gitlabCli } from './gitlab.js';
+import { roleCli } from './role.js';
 import { lifecycle } from './lifecycle.js';
 import { ops } from './ops.js';
 
 const usage = `agent-workflow --version
-agent-workflow doctor [--project DIR] [--global FILE] [--override FILE] [--check-remote] [--probe-qa]
+agent-workflow role show|set|clear|default [--project DIR]
+agent-workflow reverify --run ID [--project DIR] [--probe-qa]
+agent-workflow doctor [--project DIR] [--plan-key KEY | --run ID] [--global FILE] [--override FILE] [--check-remote] [--probe-qa]
 agent-workflow validate CONTRACT FILE
 agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix] [--orca-bot NAME [--project DIR]]
 agent-workflow init DIR [--dry-run] [--minimal]
@@ -37,13 +40,13 @@ agent-workflow gitlab bootstrap|next|branches|close [--project DIR] [--run [--dr
 agent-workflow approve [--request FILE] [--brief] [--issue IID (--preview | --issue-digest HEX)]
 agent-workflow approve --merge --run ID [--close]
 agent-workflow submit --run ID --commit SHA
-agent-workflow dispatch --once [--plan-key KEY | --recipe FILE] [--notes FILE] [--project DIR]
+agent-workflow dispatch --once [--probe-qa] [--plan-key KEY | --recipe FILE] [--notes FILE] [--project DIR]
 agent-workflow run test --request FILE [--plan-key KEY | --recipe FILE]
 agent-workflow status|resume|pause|cancel --run ID
 agent-workflow runs [--project DIR] [--limit N] [--json]
 agent-workflow logs --run ID [-f|--follow] [--raw]
 agent-workflow steer --run ID (--message TEXT | --file PATH)
-agent-workflow run design|delivery [--request FILE | --plan-key KEY] [--project DIR]
+agent-workflow run design|delivery [--probe-qa] [--request FILE | --plan-key KEY] [--project DIR]
 agent-workflow run --task FILE [--project DIR] [--global FILE] [--override FILE] [--profile NAME]
                    [--commit SHA] [--request-id ID] [--timeout-ms N] [--fixture FILE | --check ID]`;
 
@@ -137,7 +140,7 @@ function showRoles({ config, sources }: Awaited<ReturnType<typeof loadConfig>>):
     const ci = target.kind === 'gitlab-ci' ? ` · 验证项目 ${target.project_id} · 验证分支 ${target.ref} · 作业 ${target.job_name}` : '';
     show(`  ${id} (${target.kind}) · ${target.environment_target ? '绑定环境 ' + target.environment_target : '环境按角色配置'}${ci}`);
   }
-  console.log('单次选择用 --override FILE，文件内容如 qa: { where: 目标名 }。未绑定环境时请核对角色的 environment_target。');
+  console.log('单次选择用 role set --plan-key KEY --role qa --where TARGET。已有 --override FILE 仍支持 where。未绑定环境时请核对角色的 environment_target。');
   if (['local', 'ssh', 'gitlab-ci'].some(alias => Object.hasOwn(config.execution_targets, alias))) {
     console.log('目标名与 local、ssh 或 gitlab-ci 简写重名时，用 profiles: { qa: { execution_target: 目标名 } } 指定原名。');
   }
@@ -146,14 +149,14 @@ function showRoles({ config, sources }: Awaited<ReturnType<typeof loadConfig>>):
 }
 
 async function doctor(argv: string[]): Promise<number> {
-  const { values } = parseArgs({ args: argv, options: { ...configOptions, 'check-remote': { type: 'boolean' }, 'probe-qa': { type: 'boolean' } } });
+  const { values } = parseArgs({ args: argv, options: { ...configOptions, 'plan-key': { type: 'string' }, run: { type: 'string' }, 'check-remote': { type: 'boolean' }, 'probe-qa': { type: 'boolean' } } });
   console.log(`agent-workflow ${await frameworkVersion()}`);
   const cwd = resolve(values.project ?? '.');
   let rolesValid = true;
   let runtimes: Record<string, RuntimeSpec>, keepSkills: string[] | undefined, loadedConfig: AgentConfig | undefined;
-  if (values.project || values.global || values.override || values['check-remote'] || values['probe-qa']) {
+  if (values.project || values.global || values.override || values['plan-key'] || values.run || values['check-remote'] || values['probe-qa']) {
     try {
-      const loaded = await loadConfig({ projectRoot: cwd, globalPath: values.global, overridePath: values.override });
+      const loaded = await loadConfig({ projectRoot: cwd, globalPath: values.global, overridePath: values.override, planKey: values['plan-key'], runId: values.run });
       loadedConfig = loaded.config;
       rolesValid = showRoles(loaded);
       runtimes = loadedConfig.runtimes;
@@ -163,7 +166,7 @@ async function doctor(argv: string[]): Promise<number> {
       const hasAgents = await lstat(join(cwd, '.workflow/agents.yaml')).then(() => true, () => false);
       const project = await readData(join(cwd, '.workflow/project.yaml'), true);
       const hasRoles = project && ['profiles', 'dev', 'qa', 'fix'].some(key => Object.hasOwn(Object(project), key));
-      if (values['probe-qa'] || values['check-remote'] || values.global || values.override || hasGlobal || hasAgents || hasRoles ||
+      if (values['probe-qa'] || values['check-remote'] || values['plan-key'] || values.run || values.global || values.override || hasGlobal || hasAgents || hasRoles ||
           !(error instanceof Error) || !error.message.startsWith('Invalid agent-config:')) {
         throw error;
       }
@@ -337,8 +340,9 @@ async function main([command, ...argv]: string[]): Promise<number> {
     return 0;
   }
   if (['runs', 'logs', 'steer'].includes(command)) return ops(command, argv);
+  if (command === 'role') return roleCli(argv);
   if (command === 'gitlab') return gitlabCli(argv);
-  if (['approve', 'submit', 'dispatch', 'status', 'resume', 'pause', 'cancel'].includes(command)) {
+  if (['approve', 'submit', 'dispatch', 'status', 'resume', 'pause', 'cancel', 'reverify'].includes(command)) {
     return lifecycle(command, argv);
   }
   if (command === 'run' && argv[0] === 'test') return lifecycle('test', argv.slice(1));

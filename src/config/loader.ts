@@ -4,6 +4,7 @@ import { homedir, hostname, userInfo } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
+import { readRunOverrides, readTaskOverrides, snapshotOverrides } from './overrides.js';
 import { optionError } from '../adapters/options.js';
 import { environmentSecrets, protectProcessEnvironment, redactText } from '../adapters/process-tree.js';
 import { validateContract, validateGitLabConfig, validateGitLabTarget } from '../contracts/validator.js';
@@ -22,7 +23,10 @@ export interface AgentConfig {
   agent_hosts: Record<string, AgentHost>; tool_profiles: Record<string, ToolProfile>;
   execution_targets: Record<string, ExecutionTarget>; environment_targets: Record<string, EnvironmentTarget>;
 }
-export interface ConfigOptions { projectRoot: string; globalPath?: string; overridePath?: string; }
+export interface ConfigOptions {
+  projectRoot: string; globalPath?: string; overridePath?: string; planKey?: string; runId?: string;
+  override?: RecordValue; projectConfig?: RecordValue;
+}
 
 const isRecord = (value: unknown): value is RecordValue =>
   value !== null && typeof value === 'object' && !Array.isArray(value) &&
@@ -77,18 +81,30 @@ export function defaultGlobalConfig(): { home: string; path: string } {
   return { home, path: resolve(home, '.config/agent-workflow/config.yaml') };
 }
 
-type ProfileSources = Map<string, Partial<Record<'runtime' | 'model' | 'effort' | 'environment_target', string>> &
+type ProfileSources = Map<string, Partial<Record<'runtime' | 'model' | 'effort' | 'execution_target' | 'environment_target', string>> &
   { inheritsDev?: boolean }>;
 
-async function readEffectiveConfig(options: ConfigOptions, sources?: ProfileSources): Promise<RecordValue> {
+async function selectOverride(options: ConfigOptions) {
+  if (options.overridePath !== undefined) return { data: await readMapping(options.overridePath), kind: 'explicit' };
+  if (options.override !== undefined) return { data: structuredClone(options.override), kind: 'task' };
+  if (options.runId !== undefined) {
+    const data = await readRunOverrides(options.projectRoot, options.runId);
+    if (data !== undefined) return { data, kind: 'run' };
+  }
+  const data = options.planKey === undefined ? undefined : await readTaskOverrides(options.projectRoot, options.planKey);
+  return data === undefined ? { data: {}, kind: 'default' } : { data, kind: 'task' };
+}
+
+async function readEffectiveConfig(options: ConfigOptions, sources?: ProfileSources,
+  selected?: Awaited<ReturnType<typeof selectOverride>>): Promise<RecordValue> {
   const global = options.globalPath ?? defaultGlobalConfig().path;
   const [globalConfig, agents, project, task] = await Promise.all([
     readMapping(global, options.globalPath === undefined),
     readMapping(resolve(options.projectRoot, '.workflow/agents.yaml'), true),
-    readMapping(resolve(options.projectRoot, '.workflow/project.yaml'), true),
-    options.overridePath === undefined ? {} : readMapping(options.overridePath),
+    options.projectConfig === undefined ? readMapping(resolve(options.projectRoot, '.workflow/project.yaml'), true) : structuredClone(options.projectConfig),
+    selected ?? selectOverride(options),
   ]);
-  const layers: Record<string, RecordValue> = { global: globalConfig, 'agents.yaml': agents, 'project.yaml': project, override: task };
+  const layers: Record<string, RecordValue> = { global: globalConfig, 'agents.yaml': agents, 'project.yaml': project, override: task.data };
   let raw: RecordValue = {};
   for (const [name, layer] of Object.entries(layers)) {
     if (sources) {
@@ -103,6 +119,7 @@ async function readEffectiveConfig(options: ConfigOptions, sources?: ProfileSour
         if (fields.environment_target !== name && (Object.hasOwn(spec, 'execution_target') || Object.hasOwn(spec, 'where'))) {
           delete fields.environment_target;
         }
+        if (Object.hasOwn(spec, 'execution_target') || Object.hasOwn(spec, 'where')) fields.execution_target = name;
         if (Object.hasOwn(spec, 'environment_target') || Object.hasOwn(spec, 'build_id')) fields.environment_target = name;
         sources.set(role, fields);
       };
@@ -207,7 +224,7 @@ function expandChecks(checks: unknown, executionTargets: RecordValue): void {
   executionTargets['project-local'] = { ...existing, kind: 'local', commands: { ...(prev ?? {}), ...commands } };
 }
 
-function expandShorthand(raw: RecordValue, sources: ProfileSources): RecordValue {
+function expandShorthand(raw: RecordValue, sources: ProfileSources, inheritedFixEnvironment?: string): RecordValue {
   // Resolve against the declared environments before shorthand generates local defaults.
   const bindings = new Map<string, string>();
   if (isRecord(raw.execution_targets)) for (const [id, target] of Object.entries(raw.execution_targets)) {
@@ -263,7 +280,9 @@ function expandShorthand(raw: RecordValue, sources: ProfileSources): RecordValue
     ensureBuiltinRuntime(runtimes, runtime);
     const where = nonEmpty(spec.where ?? 'local', `Shorthand ${role}.where`);
     const targetName = spec.where === undefined && typeof prev?.execution_target === 'string'
-      ? prev.execution_target : Object.hasOwn(targetAliases, where) ? targetAliases[where]! : where;
+      ? prev.execution_target : Object.hasOwn(targetAliases, where) &&
+        (Object.hasOwn(executionTargets, targetAliases[where]!) || !Object.hasOwn(executionTargets, where))
+        ? targetAliases[where]! : where;
     if (targetName === 'project-local' && !Object.hasOwn(executionTargets, 'project-local')) {
       throw new Error(`Shorthand ${role}.where="local" requires checks or execution_targets.project-local`);
     }
@@ -279,7 +298,8 @@ function expandShorthand(raw: RecordValue, sources: ProfileSources): RecordValue
       throw new Error(`Invalid agent-config: profile "${role}" conflicts with target environment_target`);
     }
     const envName = bound ?? (spec.build_id !== undefined ? `isolated-${role}`
-      : (typeof prev?.environment_target === 'string' ? prev.environment_target : 'isolated-project'));
+      : (role === 'fix' ? inheritedFixEnvironment : undefined) ??
+        (typeof prev?.environment_target === 'string' ? prev.environment_target : 'isolated-project'));
     if (!bound && spec.build_id !== undefined) {
       if ([...bindings.values()].includes(envName)) throw new Error(`Cannot replace bound environment "${envName}" with build_id`);
       environmentTargets[envName] = localEnvironment(nonEmpty(spec.build_id, `Shorthand ${role}.build_id`));
@@ -309,12 +329,31 @@ function expandShorthand(raw: RecordValue, sources: ProfileSources): RecordValue
 
 export async function loadConfig(options: ConfigOptions) {
   const sources: ProfileSources = new Map();
-  const effective = expandShorthand(await readEffectiveConfig(options, sources), sources);
-  // Only the one-shot layer can remove an inherited setting. Resolve implicit fix inheritance first.
-  if (options.overridePath && isRecord(effective.profiles)) {
+  if (options.projectConfig !== undefined) checkKeys(options.projectConfig);
+  const selected = await selectOverride(options);
+  const raw = await readEffectiveConfig(options, sources, selected);
+  let inheritedFixEnvironment: string | undefined;
+  const fix = sources.get('fix'), dev = sources.get('dev');
+  if (fix?.inheritsDev && fix.execution_target === 'override' && dev?.execution_target === 'override') {
+    // Pinning the original fix target must preserve its unbound environment when dev moves.
+    const baselineSources: ProfileSources = new Map();
+    const baseline = expandShorthand(await readEffectiveConfig(options, baselineSources, { data: {}, kind: 'default' }), baselineSources);
+    const profiles = baseline.profiles as AgentConfig['profiles'] | undefined;
+    const environment = (profiles?.fix ?? profiles?.dev)?.environment_target;
+    if (environment && isRecord(baseline.environment_targets)) {
+      const environments = isRecord(raw.environment_targets) ? raw.environment_targets : {};
+      if (!Object.hasOwn(environments, environment)) environments[environment] = baseline.environment_targets[environment];
+      raw.environment_targets = environments;
+    }
+    inheritedFixEnvironment = environment;
+  }
+  const effective = expandShorthand(raw, sources, inheritedFixEnvironment);
+  // Resolve implicit fix inheritance before clearing an explicitly unset effort.
+  if (isRecord(effective.profiles)) {
     for (const [role, profile] of Object.entries(effective.profiles)) {
       const source = sources.get(role)?.effort ?? (role === 'fix' ? sources.get('dev')?.effort : undefined);
-      if (isRecord(profile) && profile.effort === null && source === 'override') delete profile.effort;
+      if (isRecord(profile) && ((profile.effort === null && source === 'override') ||
+          (profile.effort === 'default' && source === 'project.yaml'))) delete profile.effort;
     }
   }
   validateContract('agent-config', effective);
@@ -323,7 +362,11 @@ export async function loadConfig(options: ConfigOptions) {
   if (config.gitlab) tokenNames.push(config.gitlab.token_env);
   protectProcessEnvironment(tokenNames);
   const hash = createHash('sha256').update(JSON.stringify(canonical(config))).digest('hex');
-  return { config, config_hash: hash, sources };
+  const fixOrigin = sources.get('fix');
+  const fixInheritsDev = !config.profiles.fix || Boolean(fixOrigin?.inheritsDev) ||
+    !fixOrigin?.runtime || !fixOrigin?.model;
+  return { config, config_hash: hash, sources, fixInheritsDev, overrideKind: selected.kind,
+    overrideSnapshot: () => selected.kind === 'default' ? undefined : snapshotOverrides(selected.data) };
 }
 
 export function quotaAdvice(config: AgentConfig, profileName: string, qa = profileName === 'qa'): string {
@@ -338,7 +381,7 @@ export function quotaAdvice(config: AgentConfig, profileName: string, qa = profi
       !optionError(runtime, current.effort, config.tool_profiles[current.tool_profile]!.allowed_tools, other.model);
   });
   const alternative = candidate ? `可考虑 ${candidate.runtime}:${candidate.model}（访问权限和额度未验证）` : '选择有额度的通道';
-  return redactText(`模型额度不足，请等待恢复后按原配置重试。新任务${alternative}，用 --override 修改 profiles.${profileName} 的 runtime 和 model，先运行 doctor 核对。`, environmentSecrets());
+  return redactText(`模型额度不足，请等待恢复后按原配置重试。新任务${alternative}，用 --override 修改 profiles.${profileName} 的 runtime 和 model，或用 role set 后核对分工。`, environmentSecrets());
 }
 
 export function assertAgentHost(host: AgentHost): void {

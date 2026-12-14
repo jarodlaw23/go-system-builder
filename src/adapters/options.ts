@@ -43,8 +43,13 @@ export const runtimeAdvice = {
 };
 export type RuntimeFailure = keyof typeof runtimeAdvice;
 
+export function withoutRuntimeWarnings(message: string): string {
+  return message.split(/\r?\n/u).filter(line => !/^\s*\[claude-code:unrecognized_model\]/u.test(line)).join('\n');
+}
+
 // Only inspect diagnostics from a failed request. Never infer exhaustion from HTTP 429 alone.
 export function runtimeFailure(message: string): RuntimeFailure | undefined {
+  message = withoutRuntimeWarnings(message);
   if (quotaExceeded(message)) return 'quota';
   if (/\b(?:headless mode cannot prompt|auto-denied|permission denied|permission_denied)\b|无头模式.*拒绝/iu.test(message)) return 'permissions';
   if (/\b(?:401|unauthorized|not (?:logged|signed) in|authentication[_ ](?:failed|error|required)|invalid[_ ]api[_ ]key|login required)\b|未登录|认证失败/iu.test(message)) return 'auth';

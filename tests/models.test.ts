@@ -378,3 +378,68 @@ runtimes: { codex: { kind: codex, binary_path: node, probe_args: ['--version'] }
   assert.deepEqual(resolved.config.profiles.fix, expected);
   assert.deepEqual(resolved.config.profiles.dev, config.profiles.dev);
 });
+
+
+test('Claude model alias warning does not replace results or real diagnostics', async t => {
+  const cwd = await fixture(t), script = join(cwd, 'warning.mjs');
+  const warning = '[claude-code:unrecognized_model] Unrecognized model alias, using configured routing';
+  for (const [stderr, body, exit, expected] of [
+    ['', '{"ok":true}', 0, undefined],
+    ['quota_exceeded', '', 1, 'quota'],
+    ['429 Too many requests', '', 1, 'rate_limit'],
+    ['not logged in', '', 1, 'auth'],
+    ['permission denied', '', 1, 'permissions'],
+    ['', '', 0, undefined],
+    ['', '{broken JSON', 0, undefined],
+    ['unsupported value for effort', '', 1, 'model'],
+    ['model_not_found', '', 1, 'model'],
+  ] as const) {
+    await writeFile(script, [
+      'console.error(' + JSON.stringify(warning) + ');',
+      stderr ? 'console.error(' + JSON.stringify(stderr) + ');' : '',
+      body ? 'console.log(' + JSON.stringify(JSON.stringify({ type: 'result', result: body })) + ');' : '',
+      'process.exitCode = ' + exit + ';',
+    ].join('\n'));
+    const lines: string[] = [];
+    const result = await createAgentAdapter('claude').run({
+      cwd, runtime: { kind: 'claude', node_script_path: script }, model: 'alias', prompt: 'test',
+      timeoutMs: 5000, outputPath: 'unused', toolProfile: { allowed_tools: [] },
+      onTranscript: entry => { if (entry.text) lines.push(entry.text); },
+    });
+    assert.equal(result.exitCode, exit);
+    assert.equal(result.fileOut, body || undefined);
+    assert.equal(result.runtimeFailure, expected, stderr || body);
+    assert.doesNotMatch(lines.join('\n') + result.stderr, /unrecognized_model/);
+    if (expected === 'model') assert.match(lines.join('\n'), /模型或参数被拒绝/);
+    else assert.doesNotMatch(lines.join('\n'), /模型或参数被拒绝/);
+  }
+});
+
+test('native usage counts Codex completions and only the final Claude result', async t => {
+  const cwd = await fixture(t), script = join(cwd, 'usage.mjs');
+  const run = async (kind: 'claude' | 'codex', events: unknown[]) => {
+    await writeFile(script, 'for (const event of ' + JSON.stringify(events) + ') console.log(JSON.stringify(event));');
+    return createAgentAdapter(kind).run({
+      cwd, runtime: { kind, node_script_path: script }, model: 'alias', prompt: 'test',
+      timeoutMs: 5000, outputPath: 'unused', toolProfile: { allowed_tools: [] },
+    });
+  };
+  const prior = { type: 'turn.completed', turn_id: 'one', usage: { input_tokens: 12, output_tokens: 0, cached_input_tokens: 3 } };
+  const codex = await run('codex', [
+    { type: 'turn.started' }, prior, prior,
+    { type: 'turn.started' }, { type: 'turn.completed', turn_id: 'two', usage: { input_tokens: 12, output_tokens: 8 } },
+  ]);
+  assert.deepEqual(codex.usage, { inputTokens: 24, outputTokens: 8, cachedInputTokens: 3,
+    source: 'codex:turn.completed', observedModel: null });
+  const claude = await run('claude', [
+    { type: 'assistant', message: { model: 'actual-a', usage: { input_tokens: 60, output_tokens: 99 } } },
+    { type: 'assistant', message: { model: 'actual-b', usage: { input_tokens: 60, output_tokens: 99 } } },
+    { type: 'result', result: '{}', usage: { input_tokens: 60, output_tokens: 4, cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 20 } },
+  ]);
+  assert.deepEqual(claude.usage, { inputTokens: 60, outputTokens: 4, cachedInputTokens: 0,
+    source: 'claude:result.usage', observedModel: null });
+  const missing = await run('claude', [{ type: 'result', result: '{}', usage: { input_tokens: '60', output_tokens: -1 } }]);
+  assert.deepEqual(missing.usage, { inputTokens: null, outputTokens: null, cachedInputTokens: null,
+    source: 'unavailable', observedModel: null });
+});

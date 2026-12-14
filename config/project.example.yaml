@@ -1,3 +1,6 @@
+# 临时角色切换用 role set --plan-key KEY。用 role show 核对，role clear 恢复任务默认。
+# 项目默认变更用 role default 预览，确认后加 --apply。用 --effort default 选择客户端默认。
+# 用户授权后可在交付或复验时加 --probe-qa，在远端 CI 前检查 QA 通道。
 # Replace with the exact hostname of the sole dispatcher.
 dispatcher_host: configure-dispatcher-host
 allowed_trigger_users: []

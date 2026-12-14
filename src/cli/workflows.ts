@@ -4,10 +4,13 @@ import { hostname } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { basename, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import type { AgentUsage } from '../adapters/interface.js';
 import { runtimeAdvice, type RuntimeFailure } from '../adapters/options.js';
 import { createAgentAdapter } from '../adapters/index.js';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
 import { assertAgentHost, loadConfig, loadTaskBackendConfig, loadTriggerActors, quotaAdvice, readData, type AgentConfig } from '../config/loader.js';
+import { clearTaskOverrides } from '../config/overrides.js';
+import { probeQa } from './probe-qa.js';
 import { runDesign } from '../engine/runner-design.js';
 import { routeTest, loadEvidence, type EvidenceRef } from '../engine/router.js';
 import { assembleStageContext } from '../engine/prompt-builder.js';
@@ -28,11 +31,13 @@ import { LocalTaskBackend, type DesignApproval, type TaskSpec } from '../integra
 export interface DeliveryRecipe { planKey: string; gitlabIssue?: string | null; developProfile: string; testProfile: string; fixProfile?: string;
   baseSha?: string; baseBranch?: string; finalTargetBranch?: string; targetBranch?: string; workBranch?: string; candidateSha?: string; mrIid?: number;
   developer?: DeliveryInput['developer']; mergeRef?: string; selfCheckCommand: string; supplementCommands: string[];
-  fixedCheckCommands?: string[]; allowedFiles?: string[]; verificationOnly?: boolean; }
+  fixedCheckCommands?: string[]; allowedFiles?: string[]; verificationOnly?: boolean; reverify?: boolean; }
 
-type StageTelemetry = { stage: 'develop' | 'fix' | 'test'; runtime: string; model: string; host: string; durationMs: number; surface: 'orca-chat' | 'headless'; sessionId?: string };
+const tokenFields = ['inputTokens', 'outputTokens', 'cachedInputTokens'] as const;
+type TokenTotals = Pick<AgentUsage, typeof tokenFields[number]>;
+type StageTelemetry = Partial<TokenTotals> & { requestedEffort?: string | null; usageSource?: AgentUsage['source']; observedModel?: string | null; stage: 'develop' | 'fix' | 'test'; runtime: string; model: string; host: string; durationMs: number; surface: 'orca-chat' | 'headless'; sessionId?: string };
 type CheckTelemetry = { commandId: string; commandLine: string; stage: string; exitCode: number | null; durationMs: number; tapSummary?: string; evidenceRef?: string };
-type RunTelemetry = { stages: StageTelemetry[]; checks: CheckTelemetry[] };
+type RunTelemetry = { stages: StageTelemetry[]; checks: CheckTelemetry[]; totals?: TokenTotals };
 
 export const DEFAULT_STAGE_TIMEOUT_MS = 3_600_000;
 export const DEFAULT_CHECK_TIMEOUT_MS = 300_000;
@@ -59,7 +64,17 @@ const telemetryQueue = new Map<string, Promise<void>>();
 async function recordTelemetry(store: FileStateStore, runId: string, mutate: (data: RunTelemetry) => void): Promise<void> {
   const next = (telemetryQueue.get(runId) ?? Promise.resolve()).catch(() => {}).then(async () => {
     const data = (await readJsonArtifact<RunTelemetry>(store, runId, 'telemetry.json')) ?? { stages: [], checks: [] };
-    mutate(data); await store.writeArtifact(runId, 'telemetry.json', JSON.stringify(data, null, 2));
+    mutate(data);
+    const sum = (field: typeof tokenFields[number]) => {
+      const counts = data.stages.flatMap(stage => {
+        const value = stage[field];
+        return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? [value] : [];
+      });
+      const total = counts.reduce((acc, count) => acc + count, 0);
+      return counts.length && Number.isSafeInteger(total) ? total : null;
+    };
+    data.totals = { inputTokens: sum('inputTokens'), outputTokens: sum('outputTokens'), cachedInputTokens: sum('cachedInputTokens') };
+    await store.writeArtifact(runId, 'telemetry.json', JSON.stringify(data, null, 2));
   });
   telemetryQueue.set(runId, next);
   try { await next; } finally { if (telemetryQueue.get(runId) === next) telemetryQueue.delete(runId); }
@@ -362,7 +377,7 @@ export async function publishDelivery(
   if ((reviewing || source === 'ReadyForTest') && route && ((route.mr_iid && recipe?.mrIid !== route.mr_iid) ||
       (route.candidate_sha && route.candidate_sha !== state.candidateSha) ||
       (route.work_branch && recipe?.workBranch && route.work_branch !== recipe.workBranch) ||
-      (route.request_id && ![state.requestId, state.runId].includes(route.request_id)))) return;
+      (route.request_id && ![state.requestId, state.runId, state.retryFromRequestId].includes(route.request_id)))) return;
   const validPass = state.stage === 'AwaitingMerge' && state.qa === 'passed' && state.passedQaSha === state.candidateSha;
   const sameAttempt = state.requestId && saved?.request_id === state.requestId && saved.tested_commit === state.candidateSha;
   const report = reviewing && sameAttempt &&
@@ -412,7 +427,7 @@ export async function publishDelivery(
       `- **${passed || report?.status === 'failed' ? '实测' : '当前'}完整 SHA**：\`${state.candidateSha}\` · 状态 \`${state.stage}\``,
       ...(savedRec?.recipe.baseSha ? [`- **代码起点**：\`${savedRec.recipe.baseSha}\``] : []),
       ...(passed && !savedRec?.recipe.mrIid && item.task.task_mode === 'test_only' ? ['- 纯验证单未关联 MR，本结论仅覆盖测试。'] : []),
-      ...(report?.failure_kind === 'quota' ? ['- 额度恢复后可继续原运行。也可用 doctor 核实其他 QA 配置后，以 --override 开启新运行。'] : []),
+      ...(report?.failure_kind === 'quota' ? ['- 额度恢复后可继续原运行。也可用 role set 选择已授权 QA 通道，再执行 reverify。'] : []),
       ...(report?.status === 'failed' && state.reason ? [`- **暂停原因**：${line(state.reason)}`] : []),
       topology, identity,
     ].filter(Boolean).join('\n');
@@ -426,7 +441,9 @@ export async function publishDelivery(
     ? report.acceptance.filter((e: { status?: unknown; acceptance_id?: unknown }) => e?.status === 'passed' && typeof e.acceptance_id === 'string').map((e: { acceptance_id: string }) => e.acceptance_id)
     : [];
   await lease.fenced(async () => {
+    const requestId = recipe?.reverify && state.retryFromRequestId ? state.requestId : route?.request_id;
     await backend.updateHandoffRouting(item.id, { candidate_sha: state.candidateSha, retry_count: fixes,
+      ...(requestId !== route?.request_id ? { request_id: requestId } : {}),
       passed_qa_sha: passed ? state.candidateSha : undefined,
       ...(savedRec?.recipe.mrIid ? { mr_iid: savedRec.recipe.mrIid } : {}),
       ...(savedRec?.recipe.baseSha ? { base_sha: savedRec.recipe.baseSha } : {}),
@@ -435,9 +452,9 @@ export async function publishDelivery(
     }, { passedAcceptanceIds });
     await backend.setStage(item.id, stage, { claimHost: null });
     if (body) await backend.postReply(item.id, kind, body);
-    if ((!reviewing && source !== 'ReadyForTest') || !owner || !state.specRevision || !state.requestId ||
+    if ((!reviewing && source !== 'ReadyForTest' && kind !== 'stale') || !owner || !state.specRevision || !state.requestId ||
         !isSha(state.candidateSha) || !recipe?.mrIid || recipe.gitlabIssue !== item.id ||
-        route?.mr_iid !== recipe.mrIid || route.candidate_sha !== state.candidateSha ||
+        route?.mr_iid !== recipe.mrIid || (kind !== 'stale' && route.candidate_sha !== state.candidateSha) ||
         (recipe.workBranch && recipe.workBranch !== route.work_branch)) return;
     try {
       const seal = await readJsonArtifact<QaSeal>(store, state.runId, 'result-seal.json');
@@ -446,12 +463,33 @@ export async function publishDelivery(
       // A repaired candidate can pause before replacing the previous attempt's result.json.
       if (!report && (validPass || sameAttempt)) return;
       const verdict = passed ? '通过 (PASS)' : report?.status === 'failed' ? '失败 (FAIL)'
-        : report?.status === 'inconclusive' ? '未执行或证据不足' : source === 'ReadyForTest' ? '未执行' : '阻塞';
+        : kind === 'stale' ? '待复验（候选已更新）'
+          : report?.status === 'inconclusive' ? '未执行或证据不足' : source === 'ReadyForTest' ? '未执行' : '阻塞';
       const links = report && seal ? await qaScreenshots(store, state, seal, config, recipe) : [];
+      const qaProfile = config.profiles?.[recipe.testProfile];
+      const target = qaProfile && config.execution_targets?.[qaProfile.execution_target];
+      const remoteProofs = report && seal && (target?.kind === 'gitlab-ci' || target?.kind === 'ssh') &&
+        Object.values(seal.proofs ?? {}).some(proof => ['ci_fixed', 'qa_supplement'].includes(proof.producer));
+      const scope = [
+        recipe.reverify ? '开发自测本轮未重跑' : reviewing && kind !== 'stale' ? '开发自测见 Issue 交接' : '开发自测待确认',
+        remoteProofs ? '远端检查回执见 Issue' : '当前摘要无远端检查回执',
+        report ? '独立 QA 报告见 Issue' : '当前候选无独立 QA 报告',
+      ].join(' / ');
+      const detail = report && typeof report.summary === 'string'
+        ? modelProse(backend.redact(report.summary)).replace(/\s+/gu, ' ').trim().slice(0, 240)
+        : '';
+      const uncovered = Array.isArray(report?.acceptance)
+        ? report.acceptance.filter((entry: { status?: unknown } | null) => ['skipped', 'not_run'].includes(String(entry?.status))).length : 0;
       await backend.syncQaNote({
         issue: item.id, mrIid: recipe.mrIid, workBranch: route.work_branch, candidateSha: state.candidateSha,
-        runId: state.runId, planKey, specRevision: state.specRevision, stage, requestId: route.request_id,
-      }, [`**独立 QA ${verdict}**`, `候选 \`${state.candidateSha}\``, `验收详情见 Issue #${item.id}`, ...links].join(' · '));
+        runId: state.runId, planKey, specRevision: state.specRevision, stage, requestId,
+      }, [
+        ['**独立 QA ' + verdict + '**', '候选 `' + state.candidateSha + '`', '验收详情见 Issue #' + item.id, ...links].join(' · '),
+        '- 状态 ' + state.stage + ' · 验证范围 ' + scope,
+        ...(detail ? ['- 关键结论 ' + detail] : []),
+        '- 未测边界 合后环境实测待确认' + (uncovered ? '，' + uncovered + ' 项验收未执行' : '') +
+          (report && !passed ? '，当前候选尚未通过独立验收' : ''),
+      ].join('\n'));
     } catch {
       console.warn('GitLab MR QA summary unavailable. Check the QA report on the linked issue.');
     }
@@ -475,7 +513,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
   const issueEntry = backend instanceof GitLabTaskBackend ? await backend.getEntry(recipe.planKey) : undefined;
   if (recipe.gitlabIssue && issueEntry?.id !== recipe.gitlabIssue) throw new Error('Stale GitLab issue binding');
   const retest = recipe.verificationOnly && approved.stage === 'stage:ready-merge';
-  if (starting && (testOnly || retest || approved.stage === 'stage:ready-test')) {
+  if (starting && !recipe.reverify && (testOnly || retest || approved.stage === 'stage:ready-test')) {
     if (backend instanceof GitLabTaskBackend && issueEntry?.stage !== approved.stage) throw new Error('GitLab handoff stage changed');
     const handoff = handoffRecipe(issueEntry ?? approved, recipe.candidateSha, retest);
     recipe = { ...recipe, ...handoff, developer: testOnly && !issueEntry?.routing.last_dev_model ? recipe.developer ?? handoff.developer : handoff.developer };
@@ -579,7 +617,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       (!runtime.node_script_path || process.env.AGENT_WORKFLOW_ORCA_CHAT_TEST === '1') &&
       !runtime.args?.length && (runtime.kind === 'codex' || runtime.kind === 'claude' || runtime.kind === 'agy');
     let surface: 'orca-chat' | 'headless' = 'headless';
-    let output: { runtimeFailure?: RuntimeFailure; exitCode: number | null; timedOut: boolean; aborted: boolean; fileOut?: string; sessionId?: string };
+    let output: { runtimeFailure?: RuntimeFailure; exitCode: number | null; timedOut: boolean; aborted: boolean; fileOut?: string; sessionId?: string; usage?: AgentUsage } | undefined;
     try {
       const chatOut = chatEnabled ? await getOrca(ctx.runId).tryRunStageInOrcaChat({
         stage, runtimeKind: runtime.kind as 'codex' | 'claude' | 'agy', model: profile.model,
@@ -603,11 +641,15 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       }
     } finally {
       await transcript.flush();
+      await ctx.lease.fenced(() => recordTelemetry(store, ctx.runId, data => {
+        const usage = output?.usage;
+        data.stages.push({ stage, runtime: runtime.kind, model: profile.model, host: identity.actual_host,
+          durationMs: Date.now() - started, surface, ...(output?.sessionId ? { sessionId: output.sessionId } : {}),
+          requestedEffort: profile.effort ?? null, inputTokens: usage?.inputTokens ?? null, outputTokens: usage?.outputTokens ?? null,
+          cachedInputTokens: usage?.cachedInputTokens ?? null, usageSource: usage?.source ?? 'unavailable',
+          observedModel: usage?.observedModel ?? null });
+      }));
     }
-    await recordTelemetry(store, ctx.runId, data => {
-      data.stages.push({ stage, runtime: runtime.kind, model: profile.model, host: identity.actual_host,
-        durationMs: Date.now() - started, surface, ...(output.sessionId ? { sessionId: output.sessionId } : {}) });
-    });
     if (profile.persist_session && output.sessionId && !output.sessionId.startsWith('orca:')) {
       await ctx.recordSession?.(runtime.kind, output.sessionId);
     }
@@ -668,6 +710,10 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     async onRework(ctx, state) { await publishDelivery(repo, config, recipe.planKey, state, ctx.lease); },
     async afterSelfCheck(ctx) {
       const shortSha = ctx.candidateSha.slice(0, 8);
+      if (backend instanceof GitLabTaskBackend && recipe.reverify) {
+        await backend.updateHandoffRouting(approved.id, { request_id: ctx.requestId, passed_qa_sha: undefined,
+          last_test_host: undefined, last_test_model: undefined }, { signal: ctx.signal, passedAcceptanceIds: [] });
+      }
       const saved = backend instanceof GitLabTaskBackend && !recipe.verificationOnly
         ? await readJsonArtifact<{ candidateSha: string; stage?: string; previousSha?: string; handoff?: unknown }>(store, ctx.runId, `edit-handoff-${ctx.candidateSha}.json`)
         : null;
@@ -943,7 +989,7 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
   const { values } = parseArgs({ args, options: { project: { type: 'string' }, request: { type: 'string' }, approve: { type: 'boolean' },
     'plan-key': { type: 'string' }, commit: { type: 'string' }, global: { type: 'string' }, override: { type: 'string' },
     issue: { type: 'string', multiple: true }, 'issue-digest': { type: 'string', multiple: true },
-    preview: { type: 'boolean' }, brief: { type: 'boolean' } } });
+    preview: { type: 'boolean' }, brief: { type: 'boolean' }, 'probe-qa': { type: 'boolean' } } });
   const iid = values.issue?.[0], digest = values['issue-digest']?.[0];
   if ((values.brief || values.preview || values.issue || values['issue-digest']) && (mode !== 'design' || !values.approve)) {
     throw new Error('Issue adoption and --brief require design approval');
@@ -955,19 +1001,24 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
   if (values.request === '') throw new Error('A local workflow --request file is required');
   const repo = resolve(values.project ?? '.');
   if (mode === 'design') {
+    if (values['probe-qa']) throw new Error('--probe-qa requires delivery');
     const request = await readWorkflowInput(repo, values.request, '--request', 'design');
     const plan = request as { tasks: TaskSpec[]; approval?: DesignApproval };
     if (values.approve && !plan.approval) throw new Error('Approval requires a design path and SHA');
-    const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override };
+    const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override,
+      planKey: values['plan-key'] ?? (plan.tasks.length === 1 ? plan.tasks[0]?.plan_key : undefined) };
     const backendCfg = values.approve ? await loadTaskBackendConfig(opts) : undefined;
     const actors = values.approve && backendCfg?.gitlab ? await loadTriggerActors(opts) : undefined;
     const fullCfg = values.approve ? await loadConfig(opts).catch(() => undefined)?.then(r => r?.config) : undefined;
-    const qaProf = fullCfg?.profiles[Object.hasOwn(fullCfg.profiles, 'qa') ? 'qa' : fullCfg.default_profile];
-    const qaTgt = qaProf ? fullCfg?.execution_targets[qaProf.execution_target] : undefined;
-    if (qaTgt?.kind === 'local') {
-      for (const task of plan.tasks) for (const ac of task.acceptance ?? []) {
-        if (ac.command && (ac.command === 'preflight' || !Object.hasOwn(qaTgt.commands, ac.command))) {
-          throw new Error(`Task ${task.plan_key} AC ${ac.id} references unknown check command "${ac.command}"`);
+    if (values.approve) for (const task of plan.tasks) {
+      const taskConfig = task.plan_key === opts.planKey ? fullCfg
+        : await loadConfig({ ...opts, planKey: task.plan_key }).then(loaded => loaded.config, () => undefined);
+      const qa = taskConfig && (taskConfig.profiles.qa ?? taskConfig.profiles[taskConfig.default_profile]);
+      const target = qa && taskConfig.execution_targets[qa.execution_target];
+      if (target?.kind !== 'local') continue;
+      for (const ac of task.acceptance ?? []) {
+        if (ac.command && (ac.command === 'preflight' || !Object.hasOwn(target.commands, ac.command))) {
+          throw new Error('Task ' + task.plan_key + ' AC ' + ac.id + ' references unknown check command "' + ac.command + '"');
         }
       }
     }
@@ -987,50 +1038,64 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
     console.log(JSON.stringify(values.brief ? { routes: result.routes, published: result.published } : result, null, 2));
     return 0;
   }
-  const { config, config_hash } = await loadConfig({ projectRoot: repo, globalPath: values.global, overridePath: values.override });
-  let recipe: DeliveryRecipe;
-  if (values['plan-key']) {
-    const planKey = values['plan-key'];
-    const entry = await resolveApprovedTask(repo, config, planKey);
-    if (!entry) throw new Error(`Approved task not found for --plan-key ${planKey}`);
-    recipe = deriveDeliveryRecipe(config, planKey, entry, values.commit);
-  } else if (values.request !== undefined) {
-    recipe = await readWorkflowInput(repo, values.request, '--request', 'delivery') as DeliveryRecipe;
-  } else {
+  let planKey = values['plan-key'];
+  let recipe: DeliveryRecipe | undefined;
+  let fallback: TaskSpec | undefined;
+  if (!planKey) {
     try {
-      recipe = await readWorkflowInput(repo, undefined, '--request', 'delivery') as DeliveryRecipe;
+      recipe = await readWorkflowInput(repo, values.request, '--request', 'delivery') as DeliveryRecipe;
+      planKey = recipe.planKey;
     } catch (error) {
-      if (!(error instanceof Error) || !error.message.startsWith('No workflow file found')) throw error;
+      if (values.request !== undefined || !(error instanceof Error) || !error.message.startsWith('No workflow file found')) throw error;
       const design = await readWorkflowInput(repo, undefined, '--request', 'design').catch(() => undefined) as { tasks?: TaskSpec[] } | undefined;
-      if (!design?.tasks?.length || design.tasks.length !== 1) throw error;
-      const planKey = design.tasks[0]!.plan_key;
-      const entry = (await resolveApprovedTask(repo, config, planKey)) ?? { task: design.tasks[0]! };
-      recipe = deriveDeliveryRecipe(config, planKey, entry, values.commit);
+      if (design?.tasks?.length !== 1) throw error;
+      fallback = design.tasks[0]!;
+      planKey = fallback.plan_key;
     }
   }
+  if (!planKey) throw new Error('A delivery plan key is required');
+  const { config, config_hash, overrideSnapshot } = await loadConfig({
+    projectRoot: repo, globalPath: values.global, overridePath: values.override, planKey,
+  });
+  if (!recipe) {
+    const entry = (await resolveApprovedTask(repo, config, planKey)) ?? (fallback && { task: fallback });
+    if (!entry) throw new Error('Approved delivery task not found');
+    recipe = deriveDeliveryRecipe(config, planKey, entry, values.commit);
+  }
   if (values.commit) recipe = { ...recipe, candidateSha: values.commit };
-  const state = await beginDelivery(repo, config, config_hash, recipe);
+  const state = await beginDelivery(repo, config, config_hash, recipe,
+    { overrideSnapshot: overrideSnapshot(), probe: values['probe-qa'] });
   console.log(JSON.stringify(state, null, 2));
   return state.exitCode;
 }
 
 export async function beginDelivery(repo: string, config: AgentConfig, configHash: string, recipe: DeliveryRecipe,
-  execution: { runId?: string; requestId?: string; signal?: AbortSignal; recoverUnstarted?: boolean } = {},
+  execution: { runId?: string; requestId?: string; signal?: AbortSignal; recoverUnstarted?: boolean;
+    overrideSnapshot?: Record<string, unknown>; probe?: boolean | (() => Promise<void>);
+    reverifyFrom?: { runId: string; requestId: string; specRevision: string } } = {},
   request?: TestRequest) {
+  if (Boolean(recipe.reverify) !== Boolean(execution.reverifyFrom)) throw new Error('Use the authorized reverify command');
   const runId = execution.runId ?? randomUUID();
   const backend = taskBackend(repo, config);
   if (backend instanceof GitLabTaskBackend) {
     validateGitLabRef(recipe);
     if (request) recipe = { ...recipe, gitlabIssue: request.issue, verificationOnly: true };
   }
+  const preflight = typeof execution.probe === 'function' ? execution.probe : execution.probe
+    ? () => requireQaProbe(config, repo, recipe.testProfile, execution.signal) : undefined;
   const start = async () => {
     const { input, actions, resolvedRecipe, settleOrca } = await deliveryRecipe(repo, config, recipe, true);
     const state = await runDelivery({ ...input, ...execution, runId, configHash, recipe: resolvedRecipe }, actions);
+    if (state.stage === 'Cancelled') await clearTaskOverrides(repo, recipe.planKey);
     await publishDelivery(repo, config, recipe.planKey, state);
     await settleOrca(runId, state);
     return state;
   };
-  return backend instanceof GitLabTaskBackend ? backend.withDeliveryLease(recipe, runId, false, start, request) : start();
+  if (backend instanceof GitLabTaskBackend) {
+    return backend.withDeliveryLease(recipe, runId, false, start, request, { reverifyFrom: execution.reverifyFrom, preflight });
+  }
+  await preflight?.();
+  return start();
 }
 
 export type SavedRecipe = { recipe: DeliveryRecipe; configHash: string };
@@ -1038,4 +1103,9 @@ export async function savedRecipe(repo: string, runId: string): Promise<SavedRec
   const body = await new FileStateStore(repo).readArtifact(runId, 'local-recipe.json');
   if (!body) throw new Error('This run has no persisted local delivery recipe');
   return JSON.parse(body) as SavedRecipe;
+}
+
+export async function requireQaProbe(config: AgentConfig, repo: string, profileName: string, signal?: AbortSignal) {
+  const result = await probeQa(config, repo, profileName, signal);
+  if (!result.ok) throw new Error('QA probe failed: ' + result.detail);
 }

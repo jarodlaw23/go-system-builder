@@ -1263,3 +1263,47 @@ test('resuming a repair after an interrupted push publishes the edited SHA on th
   assert.equal(h.mrs.length, 1);
   assert.match(h.mrs[0]!.description, /修正收据显示/);
 });
+
+
+test('managed reverify binds the new QA request to the original MR and rejects a moved head', async t => {
+  const mrNotes: MrNote[] = [];
+  const h = await harness(t, { mrNotes });
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab), store = new FileStateStore(h.repo);
+  const planKey = 'request-switch';
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [{
+    plan_key: planKey, title: 'Verify a checked candidate', depth: 'feature', risks: [], depends_on: [],
+    write_paths: ['src/app.txt'], acceptance: [{ id: 'AC-1', description: 'Output is ok', required: true }],
+  }]);
+  const delivery = await h.runCli('run', 'delivery', '--plan-key', planKey);
+  assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
+  const original = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(original.stage, 'AwaitingMerge');
+  const originalRecipe = await store.readArtifact(original.runId, 'local-recipe.json');
+  const originalState = await store.readState(original.runId);
+  const before = mrNotes[0]!;
+  before.body += '\nManual suffix for the original note';
+  assert.match(before.body, /QA 通过[\s\S]*验证范围[\s\S]*未测边界/);
+  const change = await h.runCli('role', 'set', '--plan-key', planKey, '--role', 'qa', '--model', 'second-reviewer');
+  assert.equal(change.code, 0, change.stderr);
+  h.mrs[0]!.sha = h.baseSha;
+  const drift = await h.runCli('reverify', '--run', original.runId);
+  assert.equal(drift.code, 1);
+  assert.match(drift.stderr, /MR or candidate is stale/);
+  assert.equal((await backend.deliveryOwner('1'))?.runId, original.runId);
+  h.mrs[0]!.sha = original.candidateSha;
+  const retest = await h.runCli('reverify', '--run', original.runId);
+  assert.equal(retest.code, 0, retest.stderr || retest.stdout);
+  const next = JSON.parse(retest.stdout) as DeliveryState;
+  assert.equal(next.stage, 'AwaitingMerge');
+  assert.equal(next.candidateSha, original.candidateSha);
+  assert.deepEqual(next.developer, original.developer);
+  assert.notEqual(next.requestId, original.requestId);
+  assert.notEqual(next.runId, original.runId);
+  assert.deepEqual(await store.readState(original.runId), originalState);
+  assert.equal(await store.readArtifact(original.runId, 'local-recipe.json'), originalRecipe);
+  assert.equal((await backend.deliveryOwner('1'))?.runId, next.runId);
+  assert.equal(parseIssueHandoffHeader(h.issues[0]!.description)?.request_id, next.requestId);
+  assert.equal(h.mrs.length, 1);
+  assert.equal(mrNotes.length, 1);
+  assert.match(before.body, /QA 通过[\s\S]*开发自测本轮未重跑[\s\S]*Manual suffix for the original note$/);
+});

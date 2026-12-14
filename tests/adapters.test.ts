@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createAgentAdapter } from '../dist/adapters/index.js';
-import { runProcess } from '../dist/adapters/process-tree.js';
+import { redactText, runProcess } from '../dist/adapters/process-tree.js';
 import { withWorktree } from '../dist/integrations/worktree.js';
 
 test('ZCode custom Node launcher receives a model as one argument and returns private File-Out', async t => {
@@ -323,4 +323,16 @@ test('Codex and Claude stream readable events, retain editable sessions only, an
       assert.equal(error.fileOut, undefined);
     }
   }
+});
+
+test('redaction keeps only allowlisted integer or null usage values', () => {
+  const data = { input_tokens: 12, cachedInputTokens: 0, cache_creation_input_tokens: null,
+    outputTokens: 'sensitive-string', cacheReadTokens: -1, total_tokens: 1.2, customTokens: 88,
+    access_token: 'fixture-private', api_key: 10 };
+  assert.deepEqual(JSON.parse(redactText(JSON.stringify(data))), {
+    input_tokens: 12, cachedInputTokens: 0, cache_creation_input_tokens: null,
+    outputTokens: '[REDACTED]', cacheReadTokens: '[REDACTED]', total_tokens: '[REDACTED]', customTokens: '[REDACTED]',
+    access_token: '[REDACTED]', api_key: '[REDACTED]',
+  });
+  assert.match(redactText('input_tokens: 12345678', ['12345678']), /\[REDACTED\]/);
 });

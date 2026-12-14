@@ -21,7 +21,7 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 
 1. 若全局或项目尚未接入，经用户确认后执行 `agent-workflow setup --dev <runtime:model> --qa <runtime:model> --auto-fix`（一次性写入全局默认，已有时可用 `--force` 更新）与 `agent-workflow init . --minimal`。若 `init` 或 `doctor` 探测到旧版 `loop-harness` 残留，只用一句话提示用户先运行 `agent-workflow migrate --cleanup-legacy --project . --dry-run` 核对待清理与待抢救业务资产清单，**经人工确认后再执行 `--apply`**（仅在确认旧基线分支已在 Git 历史留存时才追加 `--purge-evidence`），迁移手册位于框架源码仓的 `docs/migration-from-legacy.md`。
 2. 与用户只确认关心的选型（其余由引擎自动展开）：
-   - `dev` / `qa` / `fix` 的客户端、模型与可选 `effort`（若已在全局 `~/.config/agent-workflow/config.yaml` 配好默认模型，项目 `.workflow/project.yaml` **可免写模型**，单次新任务换模型用 `--override FILE`，后续恢复和合前确认沿用同一配置）；
+   - `dev` / `qa` / `fix` 的客户端、模型与可选 `effort`（若已在全局 `~/.config/agent-workflow/config.yaml` 配好默认模型，项目 `.workflow/project.yaml` **可免写模型**，临时切换用 `role set --plan-key KEY`，恢复与合前确认读取运行快照）；
    - 默认沿用项目的测试位置。用户指定 `where` 时只从受信项目的已登记目标选择，核对执行目标与隔离环境。单次覆盖示例为 `qa: { where: qa-215 }`，前提是该项目已给目标绑定环境。区分客户端主机和检查位置。旧目标无绑定时同时核对角色环境。连通检查不代表验收通过。
    - 测试命令 `checks`（如 `self-check`、`fixed-e2e`）及是否启用自动返修 `auto_fix`。
 3. 在 `.workflow/project.yaml` 原有角色下只改用户指定的字段，沿用 `profiles` 或简写，保留权限、主机、检查和环境。用 `agent-workflow doctor --project .` 核对角色、强度来源和客户端探测结果。区分额度、限流与权限错误。新 QA 通道经授权可用 `doctor --probe-qa` 做真实只读探测，可能消耗额度。不同别名可能共用额度，未经同意不切换。首次接入 GitLab 时，按授权用 `agent-workflow gitlab bootstrap --project .` 补齐阶段标签与看板列。
@@ -52,3 +52,10 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
    - 只读核对 `status`、`run-summary.md` 与 `git diff --stat`。跨工作区只摘录“交接快照”一行。接手时按原计划、MR 和 Issue 回复核对实际运行状态、最新候选与独立 QA。当前仓未查到时说明查询范围，不能推断从未运行。未绑定的本地记录不能代替 GitLab 合前确认。
    - 获用户明确同意后执行 `agent-workflow approve --merge --run ID`。GitLab 模式等待网页人工合并 MR 后，再执行同一命令收尾。可用 `gitlab branches` 只读盘点短分支。若期间经历过自动返修，建议提醒用户用 `project-compound` 沉淀踩坑经验至 `docs/solutions/`。
    - 配置了 `post_merge_stage` 时，合入后仍待环境验证。按[环境验收说明](../../references/gitlab-and-remote-ci.md#deployment-evidence)整理同批实测记录，经授权用 `agent-workflow gitlab close --plan-key KEY --evidence FILE` 逐单关单。缺证或未通过的保留待验。
+
+## 用户要求切换角色时
+
+- 用 `role show --plan-key KEY` 或 `role show --run ID` 核对当前分工、执行位置和来源。可替代配置的额度和访问权限需要验证。
+- 将“只切开发”“仅改返修强度”“QA 用客户端默认”“换 QA 目标”映射为 `role set` 的对应角色字段。用户同时指定开发和返修时加 `--also-fix`。将“恢复本单默认”映射为 `role clear`。
+- 长期配置用 `role default` 预览，用户确认后加 `--apply`。由 Bot 管理临时任务配置。
+- 用户授权模型探测后，可选择 `doctor --probe-qa` 单独探测，或用 `run delivery --probe-qa`、`dispatch --once --probe-qa` 在远端 CI 前检查。已有完整候选且需换 QA 通道时，先核对运行、交接和候选，再用 `reverify --run ID` 发起新请求。原运行的指纹和证据保留，存在未提交草稿时先按原配置处理。

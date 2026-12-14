@@ -27,7 +27,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
     'plan-key': { type: 'string' }, evidence: { type: 'string' },
   } });
   const repo = await realpath(resolve(values.project ?? '.'));
-  const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override };
+  const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override, planKey: values['plan-key'] };
   const { gitlab, protectedRefs = [] } = await loadTaskBackendConfig(opts, subcommand === 'branches');
   const actors = gitlab ? await loadTriggerActors(opts) : undefined;
 
@@ -47,8 +47,9 @@ export async function gitlabCli(argv: string[]): Promise<number> {
       const next = await backend.nextBoardTask({ role });
       if (!next) { console.log('null'); return 0; }
       if (!values.run) { console.log(JSON.stringify(next, null, 2)); return 0; }
-      const { config, config_hash } = await loadConfig(opts);
-      const state = await beginDelivery(repo, config, config_hash, deriveDeliveryRecipe(config, next.task.plan_key, next));
+      const { config, config_hash, overrideSnapshot } = await loadConfig({ ...opts, planKey: next.task.plan_key });
+      const state = await beginDelivery(repo, config, config_hash, deriveDeliveryRecipe(config, next.task.plan_key, next),
+        { overrideSnapshot: overrideSnapshot() });
       console.log(JSON.stringify(state, null, 2));
       return state.exitCode;
     }
@@ -62,8 +63,9 @@ export async function gitlabCli(argv: string[]): Promise<number> {
       if (!next) { stoppedReason = 'queue_empty'; break; }
       if (seen.has(next.task.plan_key)) { stoppedReason = 'repeated_task'; break; }
       seen.add(next.task.plan_key);
-      const { config, config_hash } = await loadConfig(opts);
-      const state = await beginDelivery(repo, config, config_hash, deriveDeliveryRecipe(config, next.task.plan_key, next));
+      const { config, config_hash, overrideSnapshot } = await loadConfig({ ...opts, planKey: next.task.plan_key });
+      const state = await beginDelivery(repo, config, config_hash, deriveDeliveryRecipe(config, next.task.plan_key, next),
+        { overrideSnapshot: overrideSnapshot() });
       runs.push({ planKey: next.task.plan_key, issueId: next.id, runId: state.runId, stage: state.stage, qa: state.qa, exitCode: state.exitCode });
       if (state.exitCode !== 0 || (state.stage !== 'AwaitingMerge' && state.stage !== 'Done')) {
         console.log(JSON.stringify({ drained: runs.length, stoppedReason: `stopped_${state.stage.toLowerCase()}`, runs }, null, 2));
