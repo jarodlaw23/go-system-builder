@@ -192,6 +192,12 @@ function redactEvidence(value: unknown, secrets = environmentSecrets()): unknown
   return value;
 }
 
+function receiptOutput(result: ExecutionResult): string {
+  const diagnostics = [...(result.tapFailures ?? []), result.tapSummary].filter(Boolean);
+  return result.stdoutTruncated && result.exitCode !== 0 && diagnostics.length
+    ? ['[TAP diagnostics from truncated stdout]', ...diagnostics].join('\n') : result.stdout;
+}
+
 function safeLine(value: string): string {
   return redactText(value, environmentSecrets()).replace(/[\r\n]+/g, ' ').slice(0, 1024);
 }
@@ -575,7 +581,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
             if (check.exitCode === 1) {
               evidenceReceiptGate(check, { candidateSha: state.candidateSha, clientRequestId: clientId });
               const evidence_ref = `self-${clientId}.json`;
-              await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...check, evidence_ref, producer: 'dev_self_check',
+              await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...check, stdout: receiptOutput(check), evidence_ref, producer: 'dev_self_check',
                 command_id: input.selfCheckCommand, request_id: state.requestId, exit_code: check.exitCode }), null, 2));
               if (state.selfFixes < 1 && state.productFixes + state.testFixes < 3 && actions.fix) {
                 await mark('Developing');
@@ -626,7 +632,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           const evidence_ref = `${producer === 'ci_fixed' ? 'fixed' : 'supplement'}-${receiptId}.json`;
           const proof = { evidence_ref, producer, exit_code: exitCode, command_id: command,
             ...(report.jobId && { jobId: report.jobId }) };
-          await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...report, ...proof, request_id: ctx.requestId }), null, 2));
+          await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...report, stdout: receiptOutput(report), ...proof, request_id: ctx.requestId }), null, 2));
           return proof;
         };
         const register = <P extends EvidenceProducer>(proof: EvidenceReceipt<P>) => {

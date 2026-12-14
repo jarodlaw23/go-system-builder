@@ -62,6 +62,10 @@ test('QA publishes verdict and observed gaps before command details, with eviden
   await publish();
   assert.match(body, /未提供审计说明/);
   assert.ok(body.includes(state.candidateSha));
+  Object.assign(report, { status: 'blocked', failure_kind: 'quota' });
+  await publish();
+  assert.match(body, /额度恢复后.*--override/);
+  assert.match(body, /role set.*reverify/);
 });
 
 test('portable GitLab snapshot binds the current attempt, separates self-check and omits private fields', async t => {

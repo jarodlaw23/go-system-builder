@@ -20,7 +20,7 @@ import { withLease } from '../engine/lease.js';
 import { FileStateStore, transcriptSink } from '../engine/store.js';
 import { evidenceReceiptGate } from '../engine/gates.js';
 import { GitLabCIExecutor, screenshotLink } from '../executors/gitlab-ci.js';
-import { safeExecutionId, type ExecutionRequest, type ExecutionTarget, type RemoteStatus } from '../executors/interface.js';
+import { safeExecutionId, type ExecutionRequest, type ExecutionResult, type ExecutionTarget, type RemoteStatus } from '../executors/interface.js';
 import { GitLabTaskBackend, defaultHostLabel, publicText, type GitLabRouting } from '../integrations/gitlab.js';
 import { SSHExecutor } from '../executors/ssh.js';
 import { LocalExecutor } from '../executors/local.js';
@@ -196,7 +196,7 @@ export function deriveDeliveryRecipe(
 }
 
 export async function remoteCheck(repo: string, runId: string, executor: SSHExecutor | GitLabCIExecutor,
-  input: ExecutionRequest, intentRequest: RemoteIntentRequest, fence?: DeliveryContext['lease']) {
+  input: ExecutionRequest, intentRequest: RemoteIntentRequest, fence?: DeliveryContext['lease']): Promise<ExecutionResult> {
   const signal = AbortSignal.any([AbortSignal.timeout(input.timeoutMs), ...(input.signal ? [input.signal] : [])]);
   const request = { ...input, signal };
   let refSha: string | undefined;
@@ -427,7 +427,7 @@ export async function publishDelivery(
       `- **${passed || report?.status === 'failed' ? '实测' : '当前'}完整 SHA**：\`${state.candidateSha}\` · 状态 \`${state.stage}\``,
       ...(savedRec?.recipe.baseSha ? [`- **代码起点**：\`${savedRec.recipe.baseSha}\``] : []),
       ...(passed && !savedRec?.recipe.mrIid && item.task.task_mode === 'test_only' ? ['- 纯验证单未关联 MR，本结论仅覆盖测试。'] : []),
-      ...(report?.failure_kind === 'quota' ? ['- 额度恢复后可继续原运行。也可用 role set 选择已授权 QA 通道，再执行 reverify。'] : []),
+      ...(report?.failure_kind === 'quota' ? ['- 额度恢复后可继续原运行。切换已授权 QA 通道时，可先用 role set 再执行 reverify，或在 reverify 时提供 --override。'] : []),
       ...(report?.status === 'failed' && state.reason ? [`- **暂停原因**：${line(state.reason)}`] : []),
       topology, identity,
     ].filter(Boolean).join('\n');
@@ -792,7 +792,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       })();
       await recordTelemetry(store, ctx.runId, data => {
         data.checks.push({ commandId: command, commandLine: formatCommandSpec(activeTarget, command), stage: ctx.stage,
-          exitCode: res.exitCode, durationMs: Date.now() - started, tapSummary: parseTapSummary(res.stdout),
+          exitCode: res.exitCode, durationMs: Date.now() - started, tapSummary: res.tapSummary ?? parseTapSummary(res.stdout),
           evidenceRef: ctx.stage === 'ReadyForTest' ? `fixed-${clientId}.json` : ctx.stage === 'Testing' ? `supplement-${clientId}.json`
             : res.exitCode === 1 && !res.aborted && !res.timedOut && !res.transportUncertain ? `self-${clientId}.json` : undefined });
       });

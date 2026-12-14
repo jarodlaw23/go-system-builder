@@ -449,7 +449,17 @@ describe('isolated demo receipt delivery', { concurrency: 5 }, () => {
       async check(ctx, command, requestId) {
         const receipt = await flow.check(ctx, command, requestId);
         if (!fixes.length) return { ...receipt, exitCode: 1, stderr: 'Bad field password=private-example' };
-        if (ctx.stage === 'ReadyForTest' && fixes.length === 1) return { ...receipt, exitCode: 1, stderr: 'Duplicate order' };
+        if (ctx.stage === 'ReadyForTest' && fixes.length === 1) {
+          const failed = await runProcess({ binary: process.execPath, cwd: ctx.cwd, timeoutMs: 5_000,
+            args: ['-e', `
+              console.log('TAP version 13\\n' + 'x'.repeat(5000));
+              console.log('not ok 1 - duplicate order password=private-example\\n# pass 0\\n# fail 1');
+              console.error('Duplicate order');
+              process.exitCode = 1;
+            `] });
+          assert.equal(failed.stdoutTruncated, true);
+          return { ...receipt, ...failed };
+        }
         return receipt;
       },
       async fix(ctx, kind) {
@@ -464,6 +474,11 @@ describe('isolated demo receipt delivery', { concurrency: 5 }, () => {
         assert.equal(JSON.parse(body).candidateSha, ctx.candidateSha);
         assert.doesNotMatch(body + JSON.stringify(dossier), /private-example/);
         assert.match(failure.stderr_tail!, kind === 'self_check' ? /Bad field.*REDACTED/ : /Duplicate order/);
+        if (kind === 'product_defect') {
+          assert.equal(JSON.parse(body).tapSummary, '0 pass / 1 fail');
+          assert.match(failure.stdout_tail!, /not ok 1 - duplicate order.*REDACTED/);
+          assert.match(failure.stdout_tail!, /0 pass \/ 1 fail/);
+        }
         fixes.push(kind);
         await appendFile(join(ctx.cwd, app), '// Repair ' + kind + '\n');
         await commit(ctx.cwd, app);

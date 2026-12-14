@@ -94,6 +94,29 @@ test('oversized logs are discarded and an inline shell argument is rejected befo
   assert.throws(() => runProcess({ binary: 'sh', args: ['-c', 'echo fixture'], cwd, timeoutMs: 5000 }), /Inline shell/);
 });
 
+test('oversized failing TAP retains bounded redacted diagnostics without exposing raw output', async () => {
+  const secret = 'fixtureTAPCredential987654321';
+  const result = await runProcess({
+    binary: process.execPath, cwd: process.cwd(), timeoutMs: 5000,
+    secretValues: [secret], args: ['-e', `
+      console.log('TAP version 13');
+      console.log('not ok 1 - failed check ' + ${JSON.stringify(secret)});
+      console.log('    not ok 1 - nested check password=private-fixture');
+      console.log('not ok 2 - ' + 'x'.repeat(10_000));
+      console.log('unrelated output ' + 'y'.repeat(10_000));
+      console.log('# pass 17\\n# fail 2\\n# skipped 1');
+      process.exitCode = 1;
+    `],
+  });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stdoutTruncated, true);
+  assert.equal(result.tapSummary, '17 pass / 2 fail / 1 skip');
+  assert.deepEqual(result.tapFailures, [
+    'not ok 1 - failed check [REDACTED]', 'not ok 1 - nested check password="[REDACTED]"',
+  ]);
+});
+
 test('Codex and Antigravity use fixed write modes only for opted-in development in a registered worktree', async t => {
   const fixture = await mkdtemp(join(tmpdir(), 'agent-workflow-native-profile-'));
   t.after(() => rm(fixture, { recursive: true, force: true }));

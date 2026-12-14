@@ -9,6 +9,7 @@ export interface ProcessOptions {
 export interface ProcessResult {
   exitCode: number | null; signal: NodeJS.Signals | null; timedOut: boolean; aborted: boolean;
   stdout: string; stderr: string; truncated: boolean; stdoutTruncated: boolean;
+  tapSummary?: string; tapFailures?: string[];
 }
 
 export const LOG_LIMIT_BYTES = 4096;
@@ -222,13 +223,30 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
     let observerFailed = false;
     let closed = false;
     const lineSecrets = secretValues.flatMap(secret => [JSON.stringify(secret).slice(1, -1), ...secret.split(/\r?\n/)]);
+    let tap = false;
+    let tapBudget = Math.min(logLimit, 1200);
+    const tapFailures: string[] = [];
+    const tapCounts = new Map<string, string>();
+    const observeTap = (line: string) => {
+      if (/^TAP version \d+$/u.test(line)) tap = true;
+      if (!tap) return;
+      const count = /^# (pass|fail|skipped) (\d{1,12})$/u.exec(line);
+      if (count) tapCounts.set(count[1]!, count[2]!);
+      const failure = line.trimStart();
+      const size = Buffer.byteLength(failure) + 1;
+      if (/^not ok \d+(?:\s|$)/u.test(failure) && size <= 512 && size <= tapBudget) {
+        tapFailures.push(failure);
+        tapBudget -= size;
+      }
+    };
     const observers = (['stdout', 'stderr'] as const).map(stream => {
       const capture = stream === 'stdout' ? stdout : stderr;
-      const lines = options.onLine && new Lines(lineLimit, lineSecrets, line => {
+      const onLine = options.onLine;
+      const lines = onLine ? new Lines(lineLimit, lineSecrets, line => {
         if (observerFailed) return;
-        try { options.onLine!(stream, line); }
+        try { onLine(stream, line); }
         catch { observerFailed = true; if (!closed) stop('abort'); }
-      });
+      }) : stream === 'stdout' ? new Lines(Math.min(lineLimit, 1024), lineSecrets, observeTap) : undefined;
       child[stream].on('data', (chunk: Buffer) => { capture.add(chunk); lines?.add(chunk); });
       return lines;
     });
@@ -247,9 +265,15 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
         if (observerFailed) return reject(new Error('Process line observer failed'));
         const safeStdout = stdout.safeText(secretValues);
         const safeStderr = stderr.safeText(secretValues);
+        // Keep diagnostics from complete, redacted TAP lines when the raw stream exceeds its budget.
+        const pass = tapCounts.get('pass'), fail = tapCounts.get('fail'), skip = Number(tapCounts.get('skipped') ?? '0');
+        const tapSummary = stdout.truncated && pass !== undefined && fail !== undefined
+          ? `${pass} pass / ${fail} fail${skip > 0 ? ` / ${skip} skip` : ''}` : undefined;
         resolve({
           exitCode, signal, timedOut, aborted, stdout: safeStdout, stderr: safeStderr,
-          truncated: stdout.truncated || stderr.truncated, stdoutTruncated: stdout.truncated
+          truncated: stdout.truncated || stderr.truncated, stdoutTruncated: stdout.truncated,
+          ...(tapSummary && { tapSummary }),
+          ...(stdout.truncated && exitCode !== 0 && tapFailures.length > 0 && { tapFailures }),
         });
       }, reject);
     });
