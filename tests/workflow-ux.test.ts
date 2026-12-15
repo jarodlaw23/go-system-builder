@@ -73,6 +73,7 @@ async function fixture(t: TestContext, reply = 'fenced') {
     "const prompt = JSON.parse(readFileSync(0, 'utf8'));",
     "const emit = value => console.log(JSON.stringify({type: 'result', is_error: false, result: value}));",
     "if (prompt.stage === 'develop' || prompt.stage === 'fix') {",
+    "  if (prompt.stage === 'fix') writeFileSync(capture + '.fix', JSON.stringify(prompt));",
     "  const path = prompt.stage === 'fix' && reply === 'test_defect' ? 'tests/receipt-check.txt' : 'receipt.txt';",
     "  appendFileSync(path, prompt.stage === 'develop' ? 'recorded\\n' : 'approved\\n');",
     "  writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], '{\"completed\":true}');",
@@ -261,6 +262,48 @@ test('delivery rejects a passing verdict backed by a failed fixed check', async 
   assert.equal(prompt.directives.evidence[0].exit_code, 1);
   assert.equal(await f.store.readArtifact(state.runId, 'result.json'), undefined);
 });
+
+test('test repair compacts oversized path hints and retains the current failure dossier', async t => {
+  const f = await fixture(t, 'test_defect');
+  const allowedFiles = Array.from({ length: 480 }, (_, i) => `tests/${'fixture-'.repeat(20)}${i}.txt`);
+  allowedFiles.push('receipt.txt', 'tests/receipt-check.txt');
+  await writeFile(f.recipePath, JSON.stringify({ ...f.recipe, allowedFiles }));
+  await f.approve();
+  const delivery = await f.run('run', 'delivery');
+  assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'AwaitingMerge');
+  const body = await readFile(f.capture + '.fix', 'utf8');
+  assert(Buffer.byteLength(body) <= 65_536);
+  const prompt = JSON.parse(body);
+  assert.deepEqual(prompt.directives.allowed_paths, [
+    ...allowedFiles.slice(0, 32), '... (449 more authorized paths; enforced by git static gate)',
+  ]);
+  assert.equal(prompt.context_pack.failure_dossier.previous_result.failure_kind, 'test_defect');
+  assert.equal(prompt.context_pack.failure_dossier.failed_checks[0].command_id, 'receipt');
+  const saved = JSON.parse((await f.store.readArtifact(state.runId, 'delivery-input.json'))!);
+  assert.deepEqual(saved.allowedFiles, allowedFiles);
+});
+
+for (const [label, description, expected] of [
+  ['sensitive data', 'Fixture Bearer sample-opaque-value', /^Stage envelope contains potentially sensitive data$/],
+  ['UTF-8 size', '测'.repeat(22_000), /^Stage envelope exceeds 64 KiB limit \((\d+) bytes\)$/],
+] as const) {
+  test(`delivery reports ${label} errors before editing the candidate`, async t => {
+    const f = await fixture(t);
+    const design = JSON.parse(await readFile(f.designPath, 'utf8'));
+    design.tasks[0].description = description;
+    await writeFile(f.designPath, JSON.stringify(design));
+    await f.approve();
+    const delivery = await f.run('run', 'delivery');
+    assert.equal(delivery.code, 1);
+    const state = JSON.parse(delivery.stdout) as DeliveryState;
+    assert.equal(state.stage, 'Paused');
+    assert.equal(state.candidateSha, f.baseSha);
+    assert.match(state.reason!, expected);
+    if (label === 'UTF-8 size') assert(Number(expected.exec(state.reason!)?.[1]) > 65_536);
+  });
+}
 
 test('delivery accepts passing required evidence with an unexecuted optional criterion', async t => {
   const f = await fixture(t, 'optional');

@@ -9,7 +9,7 @@
 | `docs/guides/`（说明书与教程） | 新接入同事、项目维护人、日常使用者 | [5 分钟上手教程](guides/getting-started.md) · [Orca Bot 日常使用说明书](guides/orca-bot-playbook.md) · [老项目迁移手册](guides/migration-from-legacy.md) · [进阶与底层参考手册](guides/advanced-reference.md) |
 | `docs/architecture/`（现行架构） | 框架维护人、架构审查 | [通用多 Agent 框架架构蓝图](architecture/framework-blueprint.md) |
 | `docs/decisions/`（架构决策 ADR） | 框架维护人、设计追溯 | [ADR-001 核心决策](decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](decisions/ADR-002-ux-and-runtime-evolutions.md) |
-| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.14` 版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
+| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.15` 版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
 
 ---
 
@@ -17,6 +17,7 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
+| `fw-v0.4.15-rc.1` | 大型仓库优先提示本单改动的同包测试，支持为新包补首个测试，分别报告阶段信封的敏感数据与体积超限 | 路径提示优先压缩以保留失败证据，静态门禁仍按 Git 差异逐文件校验 | [决策与复验](plans/fw-v0.4.15.md) · 本地候选 |
 | `fw-v0.4.14-rc.1`，起点 `2434bd7`，发布 `054dadd` | `config_dir` 多后端隔离（Claude 多后端与原生 Codex/ZCode 共存）、`agy` 只读无头修复、内置默认精简配置、`remote-checks/` 独立落盘、同方案多切片连续堆叠规约与文档分类归整 | 沿用既有分层与状态机；新增可选 `RuntimeSpec.config_dir`、内置角色默认值及 `.agent-runtime/remote-checks/`（读取兼容旧路径） | [决策与复验](plans/fw-v0.4.14.md) · [5 分钟上手](guides/getting-started.md) · [Bot 说明书](guides/orca-bot-playbook.md) · [进阶配置](guides/advanced-reference.md) · 已发布候选标签 |
 | `fw-v0.4.13-rc.1`，起点 `4cbe6a4`，验收 `fce1161` | 托管角色覆盖与 `role` 统一切换、授权 `reverify`、远端前 `--probe-qa`、告警误判修复、轻量 Effort/Token 遥测与精简 MR 摘要 | 沿用既有配置加载与指纹校验，新增项目私有 `.agent-runtime/overrides/`，不新增第二套配置层或状态 | [决策与复验](plans/fw-v0.4.13.md) · [安装与切换](../README.md) · [进阶配置](guides/advanced-reference.md) · 已发布候选标签 |
 | `fw-v0.4.12-rc.1`，起点 `bd5377c`，发布 `4cbe6a4` | Codex 强度、按需 QA 探测、复用会议原单与 MR 验收摘要 | 沿用既有阶段，CI 可校验验证版本并关联截图，初始化和审批精简 | [决策与复验](plans/fw-v0.4.12.md) · [原单接入](guides/advanced-reference.md#issue-intake) · [验证版本与截图](guides/advanced-reference.md#ci-identity) · 已发布候选标签 |

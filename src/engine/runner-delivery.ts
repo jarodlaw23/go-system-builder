@@ -501,7 +501,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       kind = failure === 'self_check' ? 'development' : failure;
       const paths = failure === 'test_defect' ? await testRepairPaths(repo, gateBase, {
         kind, write_paths: task.write_paths, forbidden_paths: task.forbidden_paths, allowed_files: input.allowedFiles,
-      }) : (input.allowedFiles ?? task.write_paths);
+      }, { baseSha: base }) : (input.allowedFiles ?? task.write_paths);
       if (!paths.length) throw new Error(`No authorized paths for ${failure} repair`);
       developer = await actions.fix({ ...await editContext(), failureKind: failure }, failure, paths);
       pendingSha = await headSha(cwd);

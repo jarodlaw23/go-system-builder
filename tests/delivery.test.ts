@@ -526,6 +526,77 @@ describe('isolated demo receipt delivery', { concurrency: 5 }, () => {
     });
   });
 
+  test('large test repair scopes prioritize candidate changes and keep per-file write gates', async () => {
+    const root = 'pkg/service';
+    const emptyRoot = 'pkg/new-service';
+    const glob = '**/*{_test.go,.test.*,.spec.*,test_*.py}';
+    const files = Array.from({ length: 1_200 }, (_, i) => `${root}/module-${String(i).padStart(4, '0')}_test.go`);
+    const newTest = `${root}/new_test.go`;
+    const forbiddenTest = `${root}/restricted_test.go`;
+    const production = `${emptyRoot}/service.go`;
+    const scope = { kind: 'test_defect' as const, write_paths: [root], forbidden_paths: [forbiddenTest] };
+    await withWorktree(repo, 'large-test-repair-scope', base, async cwd => {
+      for (const dir of [root, emptyRoot]) await mkdir(join(cwd, dir), { recursive: true });
+      await writeFile(join(cwd, production), 'package service\n');
+      for (const file of files.slice(0, 32)) await writeFile(join(cwd, file), 'package service\n');
+      const small = await commit(cwd, '.');
+      assert.deepEqual(await testRepairPaths(repo, small, scope), files.slice(0, 32));
+      assert.deepEqual(await testRepairPaths(repo, small, { ...scope, write_paths: [emptyRoot, 'pkg/future/', app] }),
+        [`${emptyRoot}/${glob}`, `pkg/future/${glob}`]);
+      assert.deepEqual(await testRepairPaths(repo, small, { ...scope, write_paths: [app] }), []);
+
+      for (const file of files.slice(32)) await writeFile(join(cwd, file), 'package service\n');
+      const large = await commit(cwd, '.');
+      const changed = files.at(-1)!;
+      await appendFile(join(cwd, changed), '\n// Updated by the candidate.\n');
+      for (const file of [newTest, forbiddenTest]) await writeFile(join(cwd, file), 'package service\n');
+      const candidate = await commit(cwd, '.');
+      const paths = await testRepairPaths(repo, candidate, scope, { baseSha: large });
+      assert.deepEqual(paths, [changed, newTest, `${root}/${glob}`]);
+      assert(Buffer.byteLength(JSON.stringify(paths)) < 4 * 1_024);
+      assert.deepEqual(await testRepairPaths(repo, candidate, scope, { baseSha: large, maxConcreteFiles: 1 }),
+        [changed, `${root}/${glob}`]);
+      assert.equal((await checkStaticDelta(repo, large, candidate, scope)).exitCode, 2);
+
+      const firstTest = `${emptyRoot}/service_test.go`;
+      const emptyScope = { ...scope, write_paths: [emptyRoot] };
+      await writeFile(join(cwd, firstTest), 'package service\n');
+      const repaired = await commit(cwd, firstTest);
+      assert.equal((await checkStaticDelta(repo, candidate, repaired, emptyScope)).exitCode, 0);
+      await appendFile(join(cwd, production), '\n// Production change.\n');
+      const mixed = await commit(cwd, production);
+      assert.equal((await checkStaticDelta(repo, repaired, mixed, emptyScope)).exitCode, 1);
+
+      const options = input('large-test-repair-delivery');
+      options.baseSha = large;
+      options.task.write_paths = [root];
+      const flow = actions();
+      let fixed = false;
+      const result = await runDelivery(options, {
+        ...flow,
+        async develop(ctx) {
+          await writeFile(join(ctx.cwd, newTest), 'package service\n');
+          await commit(ctx.cwd, newTest);
+          return developer;
+        },
+        async fix(ctx, kind, allowed) {
+          assert.equal(kind, 'test_defect');
+          assert.deepEqual(allowed, [newTest, `${root}/${glob}`]);
+          await appendFile(join(ctx.cwd, newTest), '\n// Repair the candidate test.\n');
+          await commit(ctx.cwd, newTest);
+          fixed = true;
+          return developer;
+        },
+        async test(ctx) {
+          if (fixed) return flow.test(ctx);
+          return { ...report(ctx), status: 'failed', failure_kind: 'test_defect', acceptance: [] };
+        },
+      });
+      assert.equal(result.stage, 'AwaitingMerge', result.reason);
+      assert.equal(result.testFixes, 1);
+    });
+  });
+
   test('a newer actual Git HEAD makes QA stale and returns to StaticGating', async () => {
     let newHead: string | undefined;
     const verdict = await runDelivery(input('receipt-stale'), actions({

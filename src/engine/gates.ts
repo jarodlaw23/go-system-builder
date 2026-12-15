@@ -86,8 +86,10 @@ const under = (path: string, root: string) => path === root || path.startsWith(r
 const forbidden = (path: string, roots: readonly string[]) =>
   roots.some(root => under(path, root) || under(root, path));
 
-/** Tell the fixer about test directories and concrete tests, never a whole production directory. */
-export async function testRepairPaths(repo: string, head: string, scope: WriteScope): Promise<string[]> {
+/** Describe test repair scope for the fixer. The static gate checks each changed file independently. */
+export async function testRepairPaths(repo: string, head: string, scope: WriteScope,
+  { baseSha, maxConcreteFiles = 32 }: { baseSha?: string; maxConcreteFiles?: number } = {},
+): Promise<string[]> {
   const roots = scope.write_paths.map(path => relativePath(path, true));
   const denied = (scope.forbidden_paths ?? []).map(path => relativePath(path, true));
   const eligible = (path: string) => roots.some(root => under(path, root)) &&
@@ -98,16 +100,30 @@ export async function testRepairPaths(repo: string, head: string, scope: WriteSc
     if (denied.some(path => under(root, path))) continue;
     if (/(?:^|\/)(?:tests?|__tests__|specs?)$/i.test(root)) paths.add(root + '/');
     else if (eligible(root)) paths.add(root);
-    else mixed.push(':(literal)' + root);
+    else mixed.push(root);
   }
-  if (mixed.length) {
-    const tracked = await git(repo, ['ls-tree', '-r', '--name-only', '-z', head, '--', ...mixed]);
-    const dirs = [...paths].filter(path => path.endsWith('/'));
-    for (const path of tracked.split('\0')) {
-      if (eligible(path) && !dirs.some(root => path.startsWith(root))) paths.add(path);
-    }
+  if (!mixed.length) return [...paths];
+
+  const tracked = (await git(repo, ['ls-tree', '-r', '--name-only', '-z', head, '--',
+    ...mixed.map(root => ':(literal)' + root)])).split('\0');
+  const dirs = [...paths].filter(path => path.endsWith('/'));
+  const concrete: string[] = [];
+  for (const path of tracked) {
+    if (!eligible(path) || paths.has(path) || dirs.some(dir => path.startsWith(dir))) continue;
+    concrete.push(path);
+    if (concrete.length > maxConcreteFiles) break;
   }
-  return [...paths];
+  const compact = concrete.length > maxConcreteFiles;
+  if (!compact && (paths.size > 0 || concrete.length > 0)) return [...paths, ...concrete];
+
+  const explicitDirs = new Set(roots.filter((_, i) => scope.write_paths[i]!.endsWith('/')));
+  const globs = mixed.filter(root => explicitDirs.has(root) || tracked.some(path => path.startsWith(root + '/')))
+    .map(root => `${root}/**/*{_test.go,.test.*,.spec.*,test_*.py}`);
+  const changed = compact && baseSha && isSha(baseSha) && baseSha !== head
+    ? await gitDiffEntries(repo, baseSha, head).catch(() => []) : [];
+  const priority = changed.filter(({ status, path }) => (status === 'A' || status === 'M') && eligible(path))
+    .slice(0, maxConcreteFiles).map(({ path }) => path);
+  return [...new Set([...priority, ...paths, ...globs])];
 }
 
 const REGEX_PREFIX_PUNCT = new Set(['(', '[', '{', ',', ';', ':', '?', '!', '~', '=', '+', '-', '*', '%', '&', '|', '^']);

@@ -42,6 +42,7 @@ type RunTelemetry = { stages: StageTelemetry[]; checks: CheckTelemetry[]; totals
 export const DEFAULT_STAGE_TIMEOUT_MS = 3_600_000;
 export const DEFAULT_CHECK_TIMEOUT_MS = 300_000;
 export const MAX_QA_SUPPLEMENT_ROUNDS = 3;
+const MAX_STAGE_ENVELOPE_BYTES = 64 * 1024;
 
 function resolveTimeoutMs(
   envName: string, configured: number | undefined, fallback: number, min: number, max: number,
@@ -591,11 +592,19 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       repo, cwd: ctx.cwd, stage, task: ctx.task, approval: ctx.approval, baseSha, candidateSha: ctx.candidateSha, runId: ctx.runId, store,
     });
     const secrets = environmentSecrets();
+    let stageDirectives = directives;
+    let previewPaths = allowedPaths;
     const buildJson = () => JSON.stringify({
       stage, task: ctx.task, approval: ctx.approval, request_id: ctx.requestId,
-      candidate_sha: ctx.candidateSha, identity, directives, context_pack: contextPack,
+      candidate_sha: ctx.candidateSha, identity, directives: stageDirectives, context_pack: contextPack,
     });
     let prompt = buildJson();
+    if (Buffer.byteLength(prompt) > MAX_STAGE_ENVELOPE_BYTES && allowedPaths.length > 48) {
+      const visiblePaths = allowedPaths.slice(0, 32);
+      previewPaths = [...visiblePaths, `... (${allowedPaths.length - visiblePaths.length} more authorized paths; enforced by git static gate)`];
+      stageDirectives = { ...directives, allowed_paths: previewPaths };
+      prompt = buildJson();
+    }
     for (const trim of [
       () => { if (contextPack.candidate_audit) contextPack.candidate_audit.diff = ''; },
       () => { delete contextPack.matched_references; },
@@ -604,12 +613,16 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       () => { if (contextPack.design_excerpt) { delete contextPack.design_excerpt; contextPack.design_truncated = true; } },
       () => { delete contextPack.failure_dossier; },
     ]) {
-      if (Buffer.byteLength(prompt) <= 65_536) break;
+      if (Buffer.byteLength(prompt) <= MAX_STAGE_ENVELOPE_BYTES) break;
       trim();
       prompt = buildJson();
     }
-    if (redactText(prompt, secrets) !== prompt || Buffer.byteLength(prompt) > 65_536) {
-      throw new Error('Stage envelope contains sensitive data or exceeds its size limit');
+    if (redactText(prompt, secrets) !== prompt) {
+      throw new Error('Stage envelope contains potentially sensitive data');
+    }
+    const promptBytes = Buffer.byteLength(prompt);
+    if (promptBytes > MAX_STAGE_ENVELOPE_BYTES) {
+      throw new Error(`Stage envelope exceeds 64 KiB limit (${promptBytes} bytes)`);
     }
     const started = Date.now();
     const transcript = transcriptSink(store, ctx.runId);
@@ -623,7 +636,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         stage, runtimeKind: runtime.kind as 'codex' | 'claude' | 'agy', model: profile.model,
         effort: profile.effort, allowedTools: toolProfile.allowed_tools,
         task: ctx.task, approval: ctx.approval, candidateSha: ctx.candidateSha,
-        persistSession: profile.persist_session, promptPayload: prompt, allowedPaths, targetCwd: ctx.cwd,
+        persistSession: profile.persist_session, promptPayload: prompt, allowedPaths: previewPaths, targetCwd: ctx.cwd,
         timeoutMs: stageTimeoutMs, signal: ctx.signal,
         onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
       }) : undefined;
