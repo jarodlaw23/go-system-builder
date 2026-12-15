@@ -27,7 +27,7 @@
      - 锁定设计基线文档的 40 位 Git SHA（例如提交设计文档至目标基准分支），撰写临时 `.workflow/design.json`（本机检查在项目命令表登记，远端检查在可信验证入口登记同名命令，每项必检有对应证据），运行：
        `zsh -ic 'agent-workflow approve --brief --project <项目目录>'`
        成功后仅清理本次新建且内容未变的临时 `.workflow/design.json`，保留已有草稿和失败现场。
-     - 启动全流程交付。引擎在 Orca 创建子工作树、日志终端和可见的开发会话。独立 QA 默认通过受限的只读命令行适配器运行，可用 `status` 和 `logs` 查看进度与日志。配置 GitLab 后，引擎推送分支、创建 MR 并回写报告。默认支持堆叠交付。指定任务按确认的 plan_key 逐单执行。仅获全队列授权才用 `gitlab next --run --drain`。合并时按上游到下游顺序执行 `approve --merge`，由引擎校验顺序并调整目标分支。
+     - 启动全流程交付。引擎在 Orca 创建子工作树、日志终端和可见的开发会话。独立 QA 默认通过受限的只读命令行适配器运行，可用 `status` 和 `logs` 查看进度与日志。配置 GitLab 后，引擎推送分支、创建 MR 并回写报告。默认启用堆叠交付：若同一份已确认设计拆为多个关联 `plan_key`（共享同一 `design_ref`/`spec_revision`），按依赖顺序逐个调用 `run delivery --plan-key <PLAN_KEY>` **连续堆叠跑完本组全部切片**（前序切片 `qa: passed` 进入 `AwaitingMerge` 后直接续跑下一切片，中途不停下催合 MR；仅在某切片暂停/失败，或本组全部切片均达 `AwaitingMerge` 时才统一汇报整组 MR 请主人一次性确认并按序合并），同时严禁触碰看板中不属于本组批准列表的其他无关待办 Issue（仅获全队列授权才用 `gitlab next --run --drain`）。合并时按上游到下游顺序执行 `approve --merge`，由引擎校验顺序并调整目标分支。
        `zsh -ic 'AGENT_WORKFLOW_ORCA=1 agent-workflow run delivery --project <项目目录> --plan-key <PLAN_KEY>'`
    - 按需查看 `runs`、`status`、`logs`，变更运行状态须获授权。GitLab 合并前经主人确认，按依赖顺序执行 `agent-workflow approve --merge --project <项目目录> --run <RUN_ID>` 核对候选和目标分支。返回 `ready_to_merge` 后等待人工合入，再执行同一命令收尾。
    - 有 `post_merge_stage` 时，合入后仍待验。读取项目根目录下的 `.agents/references/gitlab-and-remote-ci.md`，根据实际部署版本和业务实测整理一份批次 JSON，核对本单的完整候选。经授权后逐单运行 `agent-workflow gitlab close --project <项目目录> --plan-key KEY --evidence FILE`。缺证或未通过时保留待验。
