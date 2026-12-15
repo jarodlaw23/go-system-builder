@@ -40,3 +40,8 @@
 - **AC1（必选 · `fixed-e2e`）**：当混合写路径目录下存在超过 `32` 个（如 `1,200` 个）同包 `*_test.go` 文件时，`testRepairPaths` 优先输出 `baseSha..head` 变更的测试文件并折叠为目录级测试通配项（JSON 体积 `< 4 KiB`）；中小型范围（`<= 32` 个同包测试文件）保持原有精确返回列表不变；目录级写路径（如 `pkg/newsvc/` 仅含 `service.go` 尚无测试）可返回同包测试通配项以支持新建测试，而单一生产文件写路径（如 `src/app.ts`）仍返回空列表；`checkStaticDelta` 对 `test_defect` 依然严格放行新建/修改测试文件并拦截任何生产代码改动（`exit 1`）与禁改路径（`exit 2`）。
 - **AC2（必选 · `fixed-e2e`）**：`workflows.ts` 在大路径列表场景下不会挤掉 `context_pack.failure_dossier`，信封总大小保持 `<= 65,536` 字节；敏感信息拦截单独报 `Stage envelope contains potentially sensitive data`，超体积单独报 `Stage envelope exceeds 64 KiB limit (<bytes> bytes)`。
 - **AC3（必选 · `self-check` & `fixed-e2e`）**：版本更新为 `0.4.15-rc.1`，`README.md` 与 `docs/README.md` 同步且无任何业务/内网硬编码，`npm run build` 与全量 `npm test` 通过且无删测或弱化断言。
+
+## 实施与验收记录
+
+- **交付与独立验收**：基于基线 `c646af7`，由锁定调度器（`fw-v0.4.14-rc.1`）在隔离工作树完成开发（`gpt-6.2-sol`）与严格只读独立 QA（`claude` / `glm-5.4`，仅暴露 `Read/Glob/Grep`），首轮零返修通过（候选 `0feb26e` → `AwaitingMerge` / `qa: "passed"`）。
+- **回归验证**：`npm run build` 与全量 `npm test` 通过（223 项中 222 项通过、0 失败、1 项默认跳过的 opt-in 真实 CLI 冒烟）。

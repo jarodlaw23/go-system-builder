@@ -31,6 +31,8 @@
 
 [fw-v0.4.14](../plans/fw-v0.4.14.md) 为 `RuntimeSpec` 新增可选 `config_dir`（为 `claude` 注入独立 `CLAUDE_CONFIG_DIR` 并剥离父进程串号环境变量、为 `codex` 注入独立 `CODEX_HOME`，支持多供应商共存且纳入配置指纹），修复 `agy` 只读无头 `--mode plan` 冲突，内置角色/工具/本地环境缺省值以进一步瘦身 `project.yaml`，将新建远端意图隔离至 `.agent-runtime/remote-checks/`（读取兼容旧路径），明确同设计多切片默认连续堆叠交付规约，并将框架文档统一划分为 `guides/`、`architecture/`、`decisions/`、`plans/` 四区。
 
+[fw-v0.4.15](../plans/fw-v0.4.15.md) 对大型单体仓库的 `testRepairPaths` 做有界化压缩（当同包存量测试文件超过阈值时，优先列出本单 `baseSha..head` 已改动的测试文件并折叠为目录级同包测试通配项，同时支持尚无测试的新包目录创建首个测试文件，提交后仍由 `checkStaticDelta` 逐文件执行硬写域校验），在 `workflows.ts` 裁剪信封时优先折叠超长 `allowed_paths` 以保护 `failure_dossier`，并将敏感信息报错与 64 KiB 体积上限报错精确拆分。
+
 ## v3.0 及 ADR-002 历史基线
 
 > **当前架构演进增补（相对下方 v3.0 终审基线，详见 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)）**：
