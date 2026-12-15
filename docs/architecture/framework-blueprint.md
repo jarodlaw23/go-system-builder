@@ -1,6 +1,6 @@
 # 通用多 Agent 框架架构蓝图
 
-从[版本索引](../README.md)查当前候选、发布点和验证结果。下方 v3.0 正文保留原始设计和目标目录，部分目标跨越多个里程碑。历史取舍见 [ADR-001](../decisions/ADR-001-core-decisions.md) 与 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)，历史范围见 [V0 执行计划](../plans/active-v0-execution-plan.md)和 [v3.0 签字版](../plans/2026-12-06-final-execution-plan-v3.md)。
+从[版本索引](../README.md)查当前候选、发布点和验证结果。下方 v3.0 正文保留原始设计和目标目录，部分目标跨越多个里程碑。历史取舍见 [ADR-001](../decisions/ADR-001-core-decisions.md) 与 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)，历史范围见 [V0 执行计划](../plans/archive/active-v0-execution-plan.md)和 [v3.0 签字版](../plans/archive/2026-12-06-final-execution-plan-v3.md)。
 
 ## 当前实现与候选增量
 
@@ -15,17 +15,21 @@
 | QA → 返修或合入 | 固定检查和验收逐项核实，失败原因随当前候选交给修复者 | 旧结果不能替代新版本验收，测试修复与产品修复的写域分开 |
 | 引擎 → GitLab | 区分运行中断、测试结论、合入与后续环境验收 | 设计版本、开发起点、测试候选、合入版本和环境制品各有来源，按项目风险决定是否补充整批验证 |
 
-[fw-v0.4.7](../plans/fw-v0.4.7.md) 继续沿用以上分层。项目可给执行目标绑定一个已登记的隔离环境，新任务选择位置时随目标解析。个人 SSH 身份留在调用端，项目保留取码、执行入口及验收责任。远端按任务选择必检命令，保留默认检查。交接使用稳定的信息结构与自然语言说明，输出和证据分离。参见[团队接入](../advanced-reference.md#team-qa)。
+[fw-v0.4.7](../plans/fw-v0.4.7.md) 继续沿用以上分层。项目可给执行目标绑定一个已登记的隔离环境，新任务选择位置时随目标解析。个人 SSH 身份留在调用端，项目保留取码、执行入口及验收责任。远端按任务选择必检命令，保留默认检查。交接使用稳定的信息结构与自然语言说明，输出和证据分离。参见[团队接入](../guides/advanced-reference.md#team-qa)。
 
-[fw-v0.4.8](../plans/fw-v0.4.8.md) 在 QA 必检队列前增加可选的[构建选择](../advanced-reference.md#build-checks)。引擎比较锁定基线与候选的 Git 差异，按所选执行目标的目录或文件规则追加构建，再执行原有必检。项目维护受信命令及运行环境。浏览器入口分别留证，复用原有 QA、返修和人工确认流程。示例业务仓 的临时数据库、文档渲染和浏览器安装属于 215 的项目配置。
+[fw-v0.4.8](../plans/fw-v0.4.8.md) 在 QA 必检队列前增加可选的[构建选择](../guides/advanced-reference.md#build-checks)。引擎比较锁定基线与候选的 Git 差异，按所选执行目标的目录或文件规则追加构建，再执行原有必检。项目维护受信命令及运行环境。浏览器入口分别留证，复用原有 QA、返修和人工确认流程。示例业务仓 的临时数据库、文档渲染和浏览器安装属于 215 的项目配置。
 
-[fw-v0.4.9](../plans/fw-v0.4.9.md) 沿用相同的命令派发与回执校验机制。[集成验证指南](../advanced-reference.md#integration-checks)按业务风险选择实测范围。示例业务仓 在受保护的验证入口登记定期开票专项，隔离数据库、浏览器与测试身份由项目维护，现有项目无需增加配置文件。
+[fw-v0.4.9](../plans/fw-v0.4.9.md) 沿用相同的命令派发与回执校验机制。[集成验证指南](../guides/advanced-reference.md#integration-checks)按业务风险选择实测范围。示例业务仓 在受保护的验证入口登记定期开票专项，隔离数据库、浏览器与测试身份由项目维护，现有项目无需增加配置文件。
 
-[fw-v0.4.10](../plans/fw-v0.4.10.md) 保留原有调度和审批阶段。GitLab 项目配置了 `post_merge_stage` 时，本地运行结束后任务仍待环境实测。关单时核对[验收人提交的批次记录](../advanced-reference.md#deployment-evidence)和已合入的 QA 候选，在一次 Issue 更新中保存本单验收结果、更新标签并关闭。没有环境阶段的项目保持原流程。[交接快照](../advanced-reference.md#handoff-snapshot)从本轮运行记录生成，供跨工作区查找原始依据，授权和当前任务状态仍由原流程判断。
+[fw-v0.4.10](../plans/fw-v0.4.10.md) 保留原有调度和审批阶段。GitLab 项目配置了 `post_merge_stage` 时，本地运行结束后任务仍待环境实测。关单时核对[验收人提交的批次记录](../guides/advanced-reference.md#deployment-evidence)和已合入的 QA 候选，在一次 Issue 更新中保存本单验收结果、更新标签并关闭。没有环境阶段的项目保持原流程。[交接快照](../guides/advanced-reference.md#handoff-snapshot)从本轮运行记录生成，供跨工作区查找原始依据，授权和当前任务状态仍由原流程判断。
 
-[fw-v0.4.11](../plans/fw-v0.4.11.md) 在同一调度目录内按 GitLab 项目和 Issue 互斥交付，保留对当前候选的授权只读复验。独立 QA 默认按序检查，GitLab CI 目标可用 [parallel_checks](../advanced-reference.md#parallel-checks) 指定已隔离的相邻固定检查，最多两路。已配置环境验收的项目可校验部署作业是否包含本单落地提交。实际运行版本和业务结果仍须现场确认。
+[fw-v0.4.11](../plans/fw-v0.4.11.md) 在同一调度目录内按 GitLab 项目和 Issue 互斥交付，保留对当前候选的授权只读复验。独立 QA 默认按序检查，GitLab CI 目标可用 [parallel_checks](../guides/advanced-reference.md#parallel-checks) 指定已隔离的相邻固定检查，最多两路。已配置环境验收的项目可校验部署作业是否包含本单落地提交。实际运行版本和业务结果仍须现场确认。
 
-[fw-v0.4.12](../plans/fw-v0.4.12.md) 继续使用原有角色、检查目标与环境。按模型验证强度，真实 QA 探测只在显式请求时运行。单项审批可以[复用原 Issue](../advanced-reference.md#issue-intake)。GitLab CI 可[锁定验证分支提交](../advanced-reference.md#ci-identity)，结合环境构建标识核验作业。已核实归属、MR 和候选的交付可更新一条 QA 摘要，按需附上本次作业的截图目录。合并条件仍由原有证据和审批流程决定。
+[fw-v0.4.12](../plans/fw-v0.4.12.md) 继续使用原有角色、检查目标与环境。按模型验证强度，真实 QA 探测只在显式请求时运行。单项审批可以[复用原 Issue](../guides/advanced-reference.md#issue-intake)。GitLab CI 可[锁定验证分支提交](../guides/advanced-reference.md#ci-identity)，结合环境构建标识核验作业。已核实归属、MR 和候选的交付可更新一条 QA 摘要，按需附上本次作业的截图目录。合并条件仍由原有证据和审批流程决定。
+
+[fw-v0.4.13](../plans/fw-v0.4.13.md) 在既有配置加载器与有效配置指纹之上引入受控的 `role show/set/clear/default` 统一角色切换入口，把任务级临时覆盖收口到项目私有 `.agent-runtime/overrides/`（告别手写 `once.yaml`，结单自动清理），并补充远端 CI 前可选 `--probe-qa` 预检与已有完整候选换模型重审 `reverify --run ID`。
+
+[fw-v0.4.14](../plans/fw-v0.4.14.md) 为 `RuntimeSpec` 新增可选 `config_dir`（为 `claude` 注入独立 `CLAUDE_CONFIG_DIR` 并剥离父进程串号环境变量、为 `codex` 注入独立 `CODEX_HOME`，支持多供应商共存且纳入配置指纹），修复 `agy` 只读无头 `--mode plan` 冲突，内置角色/工具/本地环境缺省值以进一步瘦身 `project.yaml`，将新建远端意图隔离至 `.agent-runtime/remote-checks/`（读取兼容旧路径），明确同设计多切片默认连续堆叠交付规约，并将框架文档统一划分为 `guides/`、`architecture/`、`decisions/`、`plans/` 四区。
 
 ## v3.0 及 ADR-002 历史基线
 
@@ -460,115 +464,119 @@ flowchart TD
 
 ## 三、目录蓝图与核心契约细化规格
 
-### 3.1 框架仓库（`go-system-builder`）整理后的完整目标结构
+### 3.1 框架仓库（`go-system-builder`）整理后的完整现行结构
 
 ```text
 go-system-builder/
-├── AGENTS.md                                    # 全局共享极简底线规则（≤15行）
+├── AGENTS.md                                    # 全局共享极简底线规则（≤15行，默认总控编排路由）
 ├── CLAUDE.md                                    # @AGENTS.md
-├── README.md                                    # 框架快速上手、全局安装与多项目接入指南
+├── README.md                                    # 框架首页、安装方式、极简配置与常用命令速查
 ├── LICENSE
 ├── .gitignore                                   # 严格白名单 + 忽略 .agent-runtime/、dist/、node_modules/、output/
 ├── package.json                                 # Node >=22, ESM, bin: agent-workflow, 仅依赖 ajv / ajv-formats / yaml
 ├── tsconfig.json
 │
 ├── .agents/                                     # 【Layer A 同步区：随 init/sync 同步到业务项目】
-│   ├── skills/
-│   │   ├── project-design/SKILL.md (+ agents/openai.yaml)
-│   │   ├── project-dev/SKILL.md (+ agents/openai.yaml)
-│   │   ├── project-fix/SKILL.md (+ agents/openai.yaml)
-│   │   ├── project-test/SKILL.md (+ agents/openai.yaml)
-│   │   ├── project-review/SKILL.md (+ agents/openai.yaml)
-│   │   └── project-compound/SKILL.md (+ agents/openai.yaml)
-│   └── references/                              # 9 份高密度按需短参考（每份 30–60 行，命中才读）
+│   ├── skills/                                  # 8 套双宿主标准技能（含 agents/openai.yaml）
+│   │   ├── project-orchestrator/SKILL.md        # 统一自然语言总控入口（方案对齐、配置切换、确定性调度、合前确认）
+│   │   ├── project-ops/SKILL.md                 # 运行期查询、暂停、插话纠偏、续跑、重验与取消
+│   │   ├── project-design/SKILL.md              # 需求四态澄清、风险路由与独立验收设计基线
+│   │   ├── project-dev/SKILL.md                 # 隔离工作区切片实现、开发自测与候选交接
+│   │   ├── project-fix/SKILL.md                 # 失败复现定位与按缺陷归属最小返修
+│   │   ├── project-test/SKILL.md                # 固定 SHA 只读独立验收、同 SHA 补测与 AC 级证据核对
+│   │   ├── project-review/SKILL.md              # 代码、设计、测试差异与交付证据审查
+│   │   └── project-compound/SKILL.md            # 返修/踩坑后硬约束防线或 ≤1 页复利经验沉淀
+│   └── references/                              # 9 份高密度按需短参考（命中才读）
 │       ├── cross-layer-verification.md          # 跨层真实链路与反例核对
 │       ├── blackbox-test-governance.md          # 自描述黑盒目录、同名成对、禁工单号命名、防删测与防合谋
 │       ├── design-router-and-tracks.md          # 6档深度、A/B/C多选、高风险升级、plan_key拆单检查
-│       ├── domain-modeling.md                   # 洗净自旧版 DDD Skill + 3档架构 Profile
-│       ├── state-machine-and-events.md          # 洗净自旧版状态机 Skill + 事件建模三分法
-│       ├── database-change.md                   # 洗净自旧版数据库变更与迁移回滚规范
-│       ├── security-review.md                   # 洗净自旧版安全与权限边界审查规范
-│       ├── ui-prototype-seam.md                 # 原型模拟数据标注与真实接口映射规范
-│       └── gitlab-and-remote-ci.md              # GitLab看板、/agent权限与防自激、4行设计冲突模板、远程215与L1-L4加载
+│       ├── domain-modeling.md                   # 领域建模与 3 档架构 Profile
+│       ├── state-machine-and-events.md          # 状态机与事件建模三分法
+│       ├── database-change.md                   # 数据库变更与迁移回滚规范
+│       ├── security-review.md                   # 安全与权限边界审查规范
+│       ├── ui-prototype-seam.md                 # 原型草稿隔离、模拟数据标注与真实接口接缝回填规范
+│       └── gitlab-and-remote-ci.md              # GitLab 看板、原单接入、远程 CI 双 SHA、环境批次关单与分层加载
 │
-├── .claude/skills/project-*/SKILL.md            # Claude Code 6 个薄入口指针（disable-model-invocation: true）
+├── .claude/skills/project-*/SKILL.md            # Claude Code 8 个薄入口指针（disable-model-invocation: true）
 │
-├── templates/                                   # 【通用初始化模板】
-│   ├── implementation-plan.md                   # 跨模块功能计划模板
-│   ├── gitlab/                                  # dev-task.md / test-only-task.md / handoff-mr.md（支持 plan_key）
-│   ├── ci/                                      # remote-verify.sh 与特性分支 .gitlab-ci.example.yml
-│   └── scheduler/                               # launchd.plist / windows-task.xml / systemd.timer 示例
+├── templates/                                   # 【通用初始化与集成模板】
+│   ├── docs-readme.md                           # 业务仓 docs/README.md 导航与仓库卫生红线模板
+│   ├── implementation-plan.md                   # 跨模块功能与版本实施计划模板
+│   ├── orca/bot-soul.md                         # Orca Bot 通用总控托管区块模板（setup --orca-bot 幂等刷新）
+│   ├── gitlab/                                  # dev-task.md / test-only-task.md / handoff-mr.md
+│   ├── ci/                                      # remote-verify.sh / gitlab-ci.yml / .gitlab-ci.example.yml
+│   └── scheduler/                               # launchd.plist / windows-task.xml / systemd service & timer
 │
 ├── config/                                      # 【配置样例与安全命令策略表】
-│   ├── agents.example.yaml                      # 六维角色 Profile 样例（零硬编码模型）
-│   ├── project.example.yaml                     # 业务项目命令、唯一 dispatcher_host、Execution Targets、4步环境契约
-│   ├── defaults.yaml                            # 默认预算（产品≤2、测试≤2、总修复≤3、自修≤1、日志摘要≤4KB）
-│   └── protected-commands.json                  # 提取自 0bea691 的危险发布/强推拦截规则表
+│   ├── agents.example.yaml                      # 六维角色与运行时样例（零硬编码模型）
+│   ├── project.example.yaml                     # 项目检查命令、多后端角色、SSH / GitLab CI 目标与隔离环境样例
+│   ├── defaults.yaml                            # 默认返修预算与日志摘要上限
+│   └── protected-commands.json                  # 危险发布/强推拦截规则表
 │
 ├── contracts/                                   # 【6 份标准 JSON Schema】
-│   ├── task.schema.json                         # 含 plan_key, depth, risks[], depends_on[], write_paths[]
-│   ├── agent-config.schema.json                 # 六维配置 + dispatcher_host + 触发者白名单校验
+│   ├── task.schema.json                         # plan_key, depth, risks[], depends_on[], write_paths[], forbidden_paths[]
+│   ├── agent-config.schema.json                 # 六维配置、config_dir、build_checks、parallel_checks 等契约校验
 │   ├── workflow.schema.json                     # 阶段路由、paused_from_stage 与预算定义
-│   ├── handoff.schema.json                      # 含唯一 request_id, commit_sha, dev actual_runtime/model/host, pipeline_id
-│   ├── environment.schema.json                  # 4步环境生命周期与 expected_build_id
-│   └── result.schema.json                       # 含每条AC的 executed/status/producer/evidence_ref 与 failure_kind
+│   ├── handoff.schema.json                      # request_id, commit_sha, spec_revision, 实际执行身份与流水线快照
+│   ├── environment.schema.json                  # 4步隔离环境生命周期与 expected_build_id
+│   └── result.schema.json                       # AC 级 executed/status/producer/evidence_ref 与 failure_kind
 │
-├── src/                                         # 【Layer B 引擎源码：全局编译使用，不拷入业务项目】
+├── src/                                         # 【Layer B 确定性引擎源码：全局编译使用，不拷入业务项目】
 │   ├── types/index.ts
-│   ├── contracts/validator.ts                   # ajv Schema 校验 + AC归属与证据文件真实存在校验
-│   ├── config/loader.ts                         # 全局/项目/任务三级配置合并 + 有效配置哈希
+│   ├── contracts/validator.ts                   # ajv Schema 校验 + AC 归属与密封证据真实存在核验
+│   ├── config/
+│   │   ├── loader.ts                            # 全局/项目/任务三级合并、简写语法糖、内置缺省填充与有效配置指纹
+│   │   └── overrides.ts                         # .agent-runtime/overrides/ 任务级托管覆盖读写与自动清理
 │   ├── adapters/                                # AI 推理适配器（AgentAdapter）
-│   │   ├── interface.ts
-│   │   ├── process-tree.ts                      # 非 shell spawn + 跨平台进程树终止 + 输入输出脱敏与截断
-│   │   ├── mock.ts
-│   │   ├── codex.ts
-│   │   ├── antigravity.ts
-│   │   ├── zcode.ts                             # ZCode CLI（GLM 官方客户端，支持自定义路径与任意模型）
-│   │   ├── claude.ts
-│   │   └── generic-cli.ts                       # 通用 YAML 参数模板适配器（接入未来任意新 CLI）
-│   ├── executors/                               # 确定性计算适配器（ExecutionAdapter）
-│   │   ├── interface.ts
-│   │   ├── mock.ts
-│   │   ├── local.ts                             # 白名单本地脚本执行（兼容 Mac/Win Git Bash）
-│   │   ├── ssh.ts                               # 远程 215 标准脚本（带 client_request_id 与远程状态查询）
-│   │   └── gitlab-ci.ts                         # GitLab Pipeline/Job 精确查询、对账与 L1-L3 分层拉取 Artifacts
+│   │   ├── interface.ts / index.ts / native.ts / options.ts
+│   │   ├── process-tree.ts                      # 非 shell spawn、跨平台进程树回收、脱敏与环境净化
+│   │   ├── codex.ts                             # 原生 Codex CLI（支持 effort 与 CODEX_HOME 隔离）
+│   │   ├── claude.ts                            # Claude Code CLI（支持只读限制与 CLAUDE_CONFIG_DIR 多后端隔离）
+│   │   ├── antigravity.ts                       # Antigravity (agy) CLI（兼容只读 plan 模式无头调用）
+│   │   ├── zcode.ts                             # ZCode CLI（严格禁用写入工具白名单）
+│   │   ├── generic-cli.ts                       # 通用 YAML 参数槽启动器
+│   │   └── mock.ts
+│   ├── executors/                               # 确定性检查执行器（ExecutionAdapter）
+│   │   ├── interface.ts / mock.ts / local.ts
+│   │   ├── ssh.ts                               # 远程 SSH 标准脚本（带 client_request_id 与断线状态对账）
+│   │   └── gitlab-ci.ts                         # GitLab CI Pipeline/Job 触发、验证分支 SHA 锁定、截图与分层 Artifacts 回收
 │   ├── engine/
-│   │   ├── store.ts                             # StateStore 6方法接口 + 默认零依赖 FileStateStore（原子JSON+JSONL）
-│   │   ├── lease.ts                             # 单机目录互斥锁 + dispatcher_host 校验 + fencing_token
+│   │   ├── store.ts                             # FileStateStore（runs/ 与 remote-checks/ 原子持久化与兼容回读）
+│   │   ├── lease.ts                             # 目录互斥租约、dispatcher_host 校验与 fencing_token
 │   │   ├── router.ts                            # Design Router & Test Router
-│   │   ├── prompt-builder.ts                    # 统一上下文信封、脱敏检查与 File-Out 协议组装器
-│   │   ├── gates.ts                             # 设计锁SHA / 删测exit 2红线 / 最小写边界 / 自测 / AC归属验收 / MR合前SHA核对
+│   │   ├── prompt-builder.ts                    # 上下文信封、设计切片、复利经验检索、失败卷宗与 QA 审计包组装
+│   │   ├── gates.ts                             # 设计锁 SHA、删测 exit 2 红线、写边界、AC 归属与 MR 合前门禁
 │   │   ├── policy.ts                            # protected-commands.json 拦截器
-│   │   ├── state-machine.ts                     # 唯一合法状态转换器 + paused_from_stage + 持久化预算计数
-│   │   ├── runner-design.ts                     # 设计层执行流 + approve + plan_key 幂等拆单
-│   │   ├── runner-delivery.ts                   # 执行层交付流 + 人工 submit 接管 + run-summary.md
-│   │   └── dispatcher.ts                        # dispatch --once 单轨去重、触发者鉴权、预写意图对账
+│   │   ├── state-machine.ts                     # 唯一合法状态转换器与持久化预算计数
+│   │   ├── runner-design.ts                     # 设计层执行流、approve 与原单复用
+│   │   ├── runner-delivery.ts                   # 交付主循环、build_checks、QA 密封补测与 run-summary.md
+│   │   └── dispatcher.ts                        # dispatch --once 单轨互斥、触发鉴权与远端预写意图对账
 │   ├── integrations/
-│   │   ├── worktree.ts                          # .agent-runtime/worktrees/ 隔离检出与回收
-│   │   ├── git.ts                               # 40位 SHA、MR HEAD 核对、测试篡改检测、写边界核对
-│   │   ├── environment.ts                       # prepare / verify_identity / reset_data / teardown
-│   │   ├── task-backend.ts                      # TaskBackend 接口（含 syncPlanByKey）+ LocalTaskBackend
-│   │   └── gitlab.ts                            # GitLab API、YAML头读写、/agent鉴权防自激解析、4行设计冲突回写
+│   │   ├── worktree.ts                          # 隔离 Worktree 检出与回收
+│   │   ├── git.ts                               # 40 位 SHA、测试篡改检测与写边界校验
+│   │   ├── orca.ts                              # Orca 子工作树、实时日志终端与可见开发/返修会话桥接
+│   │   ├── task-backend.ts                      # TaskBackend 接口与本地任务存储
+│   │   ├── gitlab.ts                            # GitLab API、看板列、堆叠 MR 基线解析与自动 retarget、交付摘要回写
+│   │   └── environment-evidence.ts              # 合后环境验收批次记录与可选部署作业落地 SHA 校验
 │   └── cli/
-│       ├── index.ts                             # init / sync / doctor / validate / run / approve / submit / dispatch / status / resume / cancel
-│       └── init.ts                              # 双模式多项目初始化（init：空仓补齐业务区 / sync：仅更新同步区）
+│       ├── index.ts                             # CLI 统一命令路由与版本输出
+│       ├── init.ts                              # setup / setup --orca-bot / init [--minimal] / sync
+│       ├── role.ts                              # role show / set / clear / default [--apply]
+│       ├── probe-qa.ts                          # doctor [--check-remote] [--probe-qa]
+│       ├── workflows.ts                         # run design|delivery / approve / dispatch / reverify
+│       ├── lifecycle.ts                         # submit / resume / cancel / approve --merge
+│       ├── ops.ts                               # runs / status / logs / pause / steer
+│       ├── gitlab.ts                            # gitlab bootstrap / branches / next [--run [--drain]] / close
+│       └── migrate.ts                           # migrate --cleanup-legacy 旧框架安全迁移与资产抢救
 │
-├── tests/                                       # 框架自身测试套件（node:test）
-│   ├── contracts-and-init.test.ts               # Schema 正反测 + 空仓 init 与老仓 sync 双场景单测
-│   ├── git-gates-redline.test.ts                # 删测 exit 2 红线、命名正则、product/test_defect 写边界、MR 新Push失效
-│   ├── router-and-plan-sync.test.ts             # 风险路由与 plan_key 幂等同步
-│   ├── fault-injection.test.ts                  # 14 项零 Token 故障注入自动化测试
-│   └── real-cli-smoke.test.ts                   # 仅 RUN_REAL_CLI_TESTS=1 时运行的真实 CLI 冒烟
-│
-├── examples/demo-receipt-app/                   # 隔离虚构收款核销验证项目（零公司数据）
-└── docs/                                        # 框架自身精简文档区
-    ├── architecture/framework-blueprint.md      # 唯一现行架构蓝图
-    ├── decisions/ADR-001-core-decisions.md      # 架构决策记录
-    ├── capability-matrix.md                     # 本机与环境实测能力表
-    ├── knowledge/design-methodology/            # 6 份设计方法论精简归档（不自动注入）
-    └── plans/
-        ├── active-v0-execution-plan.md          # 当前唯一施工单
-        └── archive/                             # 历史讨论方案统一归档目录
+├── tests/                                       # 30+ 份框架自动化测试套件（node:test，覆盖契约、门禁、容错与集成）
+├── examples/demo-receipt-app/                   # 隔离虚构收款核销演示项目（零业务隐私数据）
+└── docs/                                        # 【四区规范化框架文档】
+    ├── README.md                                # 文档总导航与版本变更索引
+    ├── guides/                                  # 说明书与实操教程（5分钟上手 / Orca Bot 说明书 / 迁移手册 / 进阶参考）
+    ├── architecture/framework-blueprint.md      # 唯一现行架构蓝图（本文档）
+    ├── decisions/                               # ADR-001 / ADR-002 长期架构决策记录
+    └── plans/                                   # fw-v0.4.* 版本实施单与 archive/ 历史基线归档
 ```
 
 ### 3.2 关键机制精确规格

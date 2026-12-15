@@ -27,7 +27,7 @@ AC3　原构建和测试套件回归通过，文档链接可复核，不修改�
 
 调度机使用集成分支的最新 [项目配置](https://gitlab.example.invalid/team/sample-business/-/blob/1ef1646534839f3343497d862a76dcf06d78da7a/.workflow/project.yaml)。向 示例业务仓 Bot 说明要验证同一期的并发领取、规则保存和暂停后的真实回读，指定 `web-e2e-recurring-live` 为必验。业务候选须含专项用例。用其他工作区重验历史提交时，应沿用最新目标和环境锁定值，不能用过期配置指向已更新的验证分支。
 
-日常回归继续使用 `ci-verify`。涉及发票持久化、并发、汇率或渲染时选 `go-invoice-test`。仅在需要从实际页面确认定期开票链路时，补选上面的专项命令。详见[按业务风险选择集成验证](../advanced-reference.md#integration-checks)。
+日常回归继续使用 `ci-verify`。涉及发票持久化、并发、汇率或渲染时选 `go-invoice-test`。仅在需要从实际页面确认定期开票链路时，补选上面的专项命令。详见[按业务风险选择集成验证](../guides/advanced-reference.md#integration-checks)。
 
 ## 核查与复验
 

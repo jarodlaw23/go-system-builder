@@ -1,6 +1,6 @@
 # 进阶与底层参考手册
 
-本文档承接完整六维配置、单次契约执行、单机双工作流、GitLab 异步评论派单、SSH / GitLab CI 远端脚本以及操作系统定时调度等进阶说明；新用户快速起手请先阅读 [README](../README.md)。
+本文档承接完整六维配置、单次契约执行、单机双工作流、GitLab 异步评论派单、SSH / GitLab CI 远端脚本以及操作系统定时调度等进阶说明；新用户快速起手请先阅读 [README](../../README.md)。
 
 ---
 
@@ -8,10 +8,10 @@
 
 如仅希望在 IDE 中手动使用纯文本方法，不安装全局引擎：
 
-1. 将根目录 [AGENTS.md](../AGENTS.md) 的通用约定并入项目规则，在 `CLAUDE.md` 中写入 `@AGENTS.md` 导入，保留项目自己的权限、架构、运行与发布要求。
-2. 按相同相对路径复制 8 套 [.agents Skill](../.agents/skills/)、9 份[短参考](../.agents/references/)、[.claude 薄入口](../.claude/skills/)及[实施计划模板](../templates/implementation-plan.md)。
+1. 将根目录 [AGENTS.md](../../AGENTS.md) 的通用约定并入项目规则，在 `CLAUDE.md` 中写入 `@AGENTS.md` 导入，保留项目自己的权限、架构、运行与发布要求。
+2. 按相同相对路径复制 8 套 [.agents Skill](../../.agents/skills/)、9 份[短参考](../../.agents/references/)、[.claude 薄入口](../../.claude/skills/)及[实施计划模板](../../templates/implementation-plan.md)。
 3. 在新会话显式调用 `$project-orchestrator` / `$project-design` 等入口；独立 QA 须在新会话中获得已批准规格、完整候选 SHA 与脱敏证据。
-4. 参考 [GitLab 模板](../templates/gitlab/)与[远端验证脚本模板](../templates/ci/remote-verify.sh)规范交接与固定检查。受保护命令受[策略数据](../config/protected-commands.json)约束。
+4. 参考 [GitLab 模板](../../templates/gitlab/)与[远端验证脚本模板](../../templates/ci/remote-verify.sh)规范交接与固定检查。受保护命令受[策略数据](../../config/protected-commands.json)约束。
 
 ---
 
@@ -19,7 +19,7 @@
 
 配置按 **`全局 (~/.config/agent-workflow/config.yaml) → 项目 (.workflow/agents.yaml → .workflow/project.yaml) → 任务或运行覆盖`** 合并：映射按键合并、数组整体替换；使用简写键（`dev`/`qa`/`fix`/`checks`）时先在内存展开再做完整六维 Schema 与引用校验，并计算不可变 `config_hash`。
 
-- **参考样例**：[模型与宿主样例](../config/agents.example.yaml)、[执行与环境样例](../config/project.example.yaml)。
+- **参考样例**：[模型与宿主样例](../../config/agents.example.yaml)、[执行与环境样例](../../config/project.example.yaml)。
 - **六大维度**：`model`、`runtime`（`mock` / `codex` / `agy` / `zcode` / `claude` / `generic-cli`）、`agent_host`（`local` / `remote-approved`）、`tool_profile`（如 `qa-readonly` 禁写）、`execution_target`（`local` / `ssh` / `gitlab-ci` / `mock`）、`environment_target`（`isolated_test` 等，`verify_identity` 必须输出 `{candidate_sha, build_id}`）。
 - **ZCode 与 Generic CLI** 可用 `binary_path` 或 `node_script_path`。参数槽 `{{model}}` 必填，`{{prompt}}`、`{{output_path}}`、`{{cwd}}` 按需使用，每个槽各占一个参数。显式指定推理强度时须提供 `{{effort}}`，非空工具清单须提供 `{{allowed_tools}}`。仅使用确实执行工具限制的受信任启动器。空清单表示禁用工具，旧版无工具启动器可不传工具槽。独立 QA 只读，禁止开启 `persist_session`。
 
@@ -43,7 +43,7 @@ runtimes:
 - `config_dir` 仅用于 Claude 和 Codex。支持 `~/`，相对路径以项目根目录解析。配置指纹包含解析后的目录，客户端设置与凭据留在本机。
 - Claude 设置 `CLAUDE_CONFIG_DIR`，清除继承的 `ANTHROPIC_*` 和 `CLAUDE_CODE_*`，再从指定目录的 `settings.json` 读取这两类变量。角色显式 `effort` 优先。Codex 设置 `CODEX_HOME` 并保留固定沙箱参数。未配置目录的运行时沿用客户端原有配置。
 - `doctor --probe-qa` 用同一个原生只读适配器和合成输入验证通道。探测仅传基本系统变量及该客户端所需的允许列表，工作流凭据由进程边界过滤。`role show` 的候选只反映登记配置，客户端可用性、模型访问和额度需另行验证。
-- 精简项目可省略已引用的内置定义。框架补齐本机 `developer`、`dev-write`、`qa-readonly`、`no-tools` 和本地 `isolated-project`，保留显式定义。远端目标仍须登记配套隔离环境。[项目示例](../config/project.example.yaml)
+- 精简项目可省略已引用的内置定义。框架补齐本机 `developer`、`dev-write`、`qa-readonly`、`no-tools` 和本地 `isolated-project`，保留显式定义。远端目标仍须登记配套隔离环境。[项目示例](../../config/project.example.yaml)
 
 ---
 
@@ -186,7 +186,7 @@ agent-workflow run delivery --plan-key YOUR_KEY
 
 **普通同事**　在项目 Bot 中提供 Issue 或 MR，例如“复测 MR 135，用 team-qa-ci，开发不变”。已有项目绑定和默认目标时，连机器名也可省略。新需求沿用项目默认分支，只有偏离默认时才指定基线或合入目标。已有 MR 核对项目路径、源分支、目标和完整候选 SHA。测试中途有新提交，旧证据只属于原版本。现有 CLI 交付仍使用已批准任务的 `--plan-key` 或交付文件。
 
-**维护人**　从[项目模板](../config/project.example.yaml)取所需片段，合并进项目 `.workflow/project.yaml` 的已有映射。只登记实际准备接入的目标。示例地址、脚本和构建标识须替换。每个仓库独立维护项目 ID、默认分支、受信测试命令和环境，不要把所有公司的目标写到每个人的全局配置。
+**维护人**　从[项目模板](../../config/project.example.yaml)取所需片段，合并进项目 `.workflow/project.yaml` 的已有映射。只登记实际准备接入的目标。示例地址、脚本和构建标识须替换。每个仓库独立维护项目 ID、默认分支、受信测试命令和环境，不要把所有公司的目标写到每个人的全局配置。
 
 | 变化 | 谁改什么 |
 | --- | --- |
@@ -228,7 +228,7 @@ Host qa-ledger
 
 #### GitLab CI
 
-在受保护的验证分支上使用[API 验证作业模板](../templates/ci/gitlab-ci.yml)。顶层 `gitlab.project_id` 指业务项目，执行目标的 `project_id`、`ref`、`job_name` 指验证项目、可信脚本分支与作业。Runner 由项目及作业标签选择。不要替换已有发布作业。模板从 Runner 的检出中取得 `CANDIDATE_SHA`，另仓验证须另行提供受控的候选来源，不能假设验证仓已有业务提交。核对作业与 `workflow/receipt.json`。可按 `level: 1..3` 拉取已声明的脱敏文本产物。
+在受保护的验证分支上使用[API 验证作业模板](../../templates/ci/gitlab-ci.yml)。顶层 `gitlab.project_id` 指业务项目，执行目标的 `project_id`、`ref`、`job_name` 指验证项目、可信脚本分支与作业。Runner 由项目及作业标签选择。不要替换已有发布作业。模板从 Runner 的检出中取得 `CANDIDATE_SHA`，另仓验证须另行提供受控的候选来源，不能假设验证仓已有业务提交。核对作业与 `workflow/receipt.json`。可按 `level: 1..3` 拉取已声明的脱敏文本产物。
 
 `agent-workflow gitlab branches` 盘点及清理时会保留本项目登记的 GitLab CI 验证分支。请在任务与验证配置中统一使用同一 API 地址及同一种项目标识，额外保留的分支用 `--protect` 指定。
 
@@ -333,7 +333,7 @@ build_checks:
 #### 什么时候算接通
 
 1. `doctor` 核对选择与来源。`--check-remote` 会探测所有已登记目标，只能确认接口可读或 SSH 脚本可执行。连通成功不代表业务验证成功。
-2. 双方按约定实现[项目检查函数](../templates/ci/remote-verify.sh)。SSH 默认 `fixed-e2e`，CI 默认 `ci-verify`。自动派发还会加入任务的必检命令。项目须在受信脚本登记每个实际 ID，并在 CI 作业放行同名 ID。脚本模板保留未配置时失败的行为。检查退出码、候选、请求、命令与实际构建标识。环境生命周期命令仍由调度机发起，需对接真实隔离资源，不能只回显本机版本。
+2. 双方按约定实现[项目检查函数](../../templates/ci/remote-verify.sh)。SSH 默认 `fixed-e2e`，CI 默认 `ci-verify`。自动派发还会加入任务的必检命令。项目须在受信脚本登记每个实际 ID，并在 CI 作业放行同名 ID。脚本模板保留未配置时失败的行为。检查退出码、候选、请求、命令与实际构建标识。环境生命周期命令仍由调度机发起，需对接真实隔离资源，不能只回显本机版本。
 3. 用远端可取的候选分别做一次成功与受控失败的测试，确认旧提交、另一项目、缺少必检证据均无法误报通过。再跑一轮完整交付。浏览器回执区分模拟接口和真实集成，部署后按实际制品与业务路径另行验收。部署状态不会由测试机名推断。
 
 ### 操作系统定时调度模板
@@ -342,14 +342,14 @@ build_checks:
 
 | 系统 | 模板及加载命令 |
 | --- | --- |
-| **macOS** | 复制 [launchd.plist](../templates/scheduler/launchd.plist) 至 `~/Library/LaunchAgents/org.agent-workflow.dispatch.plist`，执行 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.agent-workflow.dispatch.plist` |
-| **Windows** | 在任务计划程序导入 [windows-task.xml](../templates/scheduler/windows-task.xml)，填写真实路径与运行账号 |
-| **Linux** | 复制 [service](../templates/scheduler/agent-workflow-dispatch.service) 与 [timer](../templates/scheduler/agent-workflow-dispatch.timer) 至 `~/.config/systemd/user/`，执行 `systemctl --user daemon-reload && systemctl --user enable --now agent-workflow-dispatch.timer` |
+| **macOS** | 复制 [launchd.plist](../../templates/scheduler/launchd.plist) 至 `~/Library/LaunchAgents/org.agent-workflow.dispatch.plist`，执行 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.agent-workflow.dispatch.plist` |
+| **Windows** | 在任务计划程序导入 [windows-task.xml](../../templates/scheduler/windows-task.xml)，填写真实路径与运行账号 |
+| **Linux** | 复制 [service](../../templates/scheduler/agent-workflow-dispatch.service) 与 [timer](../../templates/scheduler/agent-workflow-dispatch.timer) 至 `~/.config/systemd/user/`，执行 `systemctl --user daemon-reload && systemctl --user enable --now agent-workflow-dispatch.timer` |
 
 ---
 
 ## 6. 里程碑与追溯文档
 
-- [架构蓝图](architecture/framework-blueprint.md) · [ADR-001 核心决策](decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](decisions/ADR-002-ux-and-runtime-evolutions.md)
-- [能力与实测矩阵](capability-matrix.md) · [现行执行计划](plans/active-v0-execution-plan.md)
-- [v3.0 原始终审版](plans/2026-12-06-final-execution-plan-v3.md) · [历史讨论稿](plans/archive/) · 旧版基线保留于 Git 历史标签/提交 `upstream-v0.3.2-workflow`（`0bea691`）。
+- [架构蓝图](../architecture/framework-blueprint.md) · [ADR-001 核心决策](../decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](../decisions/ADR-002-ux-and-runtime-evolutions.md)
+- [能力与实测矩阵](../plans/archive/capability-matrix.md) · [现行执行计划](../plans/archive/active-v0-execution-plan.md)
+- [v3.0 原始终审版](../plans/archive/2026-12-06-final-execution-plan-v3.md) · [历史讨论稿](../plans/archive/) · 旧版基线保留于 Git 历史标签/提交 `upstream-v0.3.2-workflow`（`0bea691`）。

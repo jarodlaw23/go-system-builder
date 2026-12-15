@@ -44,7 +44,7 @@ execution_targets:
   # project-local:
   #   kind: local
   #   environment_target: isolated-project
-  # 只把已部署目标合并进对应项目，详见 docs/advanced-reference.md 的团队远程 QA。
+  # 只把已部署目标合并进对应项目，详见 docs/guides/advanced-reference.md 的团队远程 QA。
   # 新任务可用 qa: { where: team-qa-ci }。qa-ledger 是发起机的 SSH Host 别名。
   # team-qa-ci:
   #   kind: ssh

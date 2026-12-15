@@ -63,7 +63,7 @@ agent-workflow migrate --cleanup-legacy --project . --apply --purge-evidence
 完成后，手工移除已抢救完毕的旧定制 Skill 目录（若无需再留）。
 
 ### Step 5：对齐 `AGENTS.md`、`CLAUDE.md` 与 `.workflow/project.yaml`
-- 将旧版 `AGENTS.md` 中**真正属于业务项目的规范**（技术栈、端口、`.claude/rules/` 入口、验证命令、禁止触碰的发布分支）精简并入新版 [AGENTS.md](../AGENTS.md) 底部，`CLAUDE.md` 指向 `@AGENTS.md`；
+- 将旧版 `AGENTS.md` 中**真正属于业务项目的规范**（技术栈、端口、`.claude/rules/` 入口、验证命令、禁止触碰的发布分支）精简并入新版 [AGENTS.md](../../AGENTS.md) 底部，`CLAUDE.md` 指向 `@AGENTS.md`；
 - 按项目实际命令补全 `.workflow/project.yaml`（绝不写入明文 Token，一律用 `token_env`）。
 
 ### Step 6：最终硬校验与提交

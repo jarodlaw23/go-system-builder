@@ -21,7 +21,7 @@
 | 215 SSH | V0.4a 经批准核实固定命令、候选 SHA、Build ID、Playwright 证据、退出码和脱敏回收。V0.0 未访问。 |
 | 105 / 200 | V0.5+ 才考虑 Staging 和 Production 的同制品晋级。V0.0 未访问。 |
 
-范围和阶段见[现行执行计划](plans/active-v0-execution-plan.md)。
+范围和阶段见[现行执行计划](active-v0-execution-plan.md)。
 
 ## V0.1 验收记录
 
@@ -78,7 +78,7 @@
 | `FIN-DEMO-06` 快捷流与 Orca 双可见会话 | [GitLab Issue 5](https://gitlab.example.invalid/team/workflow-demo/-/issues/5) / `MR 5`（`1eb4ac0`） | 跑通 `bug_fix` 快捷流、Orca 规范子 Worktree 与 Dev/QA 双可见原生 Chat 闭环并收尾关闭。 |
 | `FIN-DEMO-07` 完整 Feature 与结构化审计 | [GitLab Issue 6](https://gitlab.example.invalid/team/workflow-demo/-/issues/6) / `MR 6`（`077a5e2b`） | 锁定 `docs/plans/invoice-void.md` 基线 SHA，HTTP GitLab 推送建 MR，`codex:gpt-6.2-sol` 开发 + `claude:sonnet` 只读 QA、结构化中文审计摘要与合前检查、`approve --merge --close` 收尾（`stage:done`）。 |
 | `FIN-DEMO-08` 自动返修、密封命令校验与 `stale` | [GitLab Issue 7](https://gitlab.example.invalid/team/workflow-demo/-/issues/7) / `MR 7`（`e5f5685f`） | 触发真实 `product_defect` 自动返修（`648632d2` → `FixingProduct` → `e05ebb31`），验证 `AC-3` 密封 `qa_supplement` `self-check` 命令强校验、`compound_tip` 提示；`MR 7` 补推 `d9a2ad22` 触发 `stale` 退回并通过 `resume` 重验关闭（`stage:done`）。 |
-| `FIN-DEMO-09` Orca Bot 宿主配置与并发冲突恢复 | [GitLab Issue 8](https://gitlab.example.invalid/team/workflow-demo/-/issues/8) / `MR 8`（`a09897ad`） | 通过 `agent-workflow setup --orca-bot`（[templates/orca/bot-soul.md](../templates/orca/bot-soul.md) 托管块）配置 `sample-app` Bot 完成两轮交互对齐与交付（`docs/plans/health-check.md`）；并发 MR 冲突合并 `c836c195` 后全量 `stale` 重验关闭，`workflow-demo` `main` 23/23 通过。 |
+| `FIN-DEMO-09` Orca Bot 宿主配置与并发冲突恢复 | [GitLab Issue 8](https://gitlab.example.invalid/team/workflow-demo/-/issues/8) / `MR 8`（`a09897ad`） | 通过 `agent-workflow setup --orca-bot`（[templates/orca/bot-soul.md](../../../templates/orca/bot-soul.md) 托管块）配置 `sample-app` Bot 完成两轮交互对齐与交付（`docs/plans/health-check.md`）；并发 MR 冲突合并 `c836c195` 后全量 `stale` 重验关闭，`workflow-demo` `main` 23/23 通过。 |
 | 阶段 2 结束时待实跑项 | — | `215` 真实 `SSHExecutor`（含 Playwright 证据回收）、`GitLabCIExecutor` Runner 现场运行、定时轮询（`launchd` / Orca `automations` 已按要求延后）、真模型 `test_defect` / `design_defect` 现场分支、原生 `zcode`。 |
 
 ## V0.4a 业务沙盒接入与 215 SSH 混跑实测记录（阶段 3）
@@ -91,5 +91,5 @@
 | 阶段 2：沙盒全本地基线闭环（`SAMPLE-SBX-01`） | [GitLab Issue 1](https://gitlab.example.invalid/team/sample-business-sandbox/-/issues/1) / `MR 1`（`30147bee`） | 完成 `dev: local` + `qa: local` 全闭环：`codex:gpt-6.2-sol` 开发、`claude:sonnet` 触发 `go-unit` 密封补测、0 返修一次通过并合并关闭（`stage:done`）。 |
 | 阶段 3：`215` 独立沙盒与 SSH 固定 E2E 冒烟 | `215` 部署 `/opt/qa-sandbox/agent-workflow-sandbox`；`agent-workflow run --profile qa --check fixed-e2e` | 通过独立只读 Deploy Token 与 `bin/verify` 完成远端校验（`run_id: 999df298`），`buildId: sample-sandbox-qa-1` 执行 Go + Node + Playwright `crm56/entry.spec.ts` `4 passed / 0 skipped`（总耗时 `50s`）。 |
 | 阶段 3：`dev: local + qa: ssh` 混合交付闭环（`SAMPLE-SBX-02`） | [GitLab Issue 2](https://gitlab.example.invalid/team/sample-business-sandbox/-/issues/2) / `MR 2`（`00b280d8`） | `codex:gpt-6.2-sol` 在本机与 Orca 会话完成改动及 `self-check`（`local`），`claude:sonnet` 配合 `SSHExecutor` 在 `215` 完成 `fixed-e2e`（`63.8s`，`ssh` `qa-user@172.16.0.20`），0 返修一次通过；合并清理后 `stage:done`。 |
-| 阶段 3 后续复验 | `GitLabCIExecutor` | 示例业务仓 已在 215 的专用 Runner 上实跑，见 [fw-v0.4.7 接入记录](plans/fw-v0.4.7.md#sample-app-215)。 |
+| 阶段 3 后续复验 | `GitLabCIExecutor` | 示例业务仓 已在 215 的专用 Runner 上实跑，见 [fw-v0.4.7 接入记录](../fw-v0.4.7.md#sample-app-215)。 |
 | 其余待实跑项 | — | 定时轮询（`launchd` / Orca `automations` 已按要求延后）、真模型 `test_defect` / `design_defect` 现场分支、原生 `zcode`。 |

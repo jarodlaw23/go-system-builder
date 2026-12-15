@@ -26,7 +26,7 @@
 
 ## 验证与交接
 
-`go-system-builder` 本地分支 `codex/workflow-lightweight`。设计提交 `7a76aeb`，实现 `8c41447`，本地候选 `fw-v0.4.10-rc.1`。框架未推送外部仓库。安装升级方式见 [README](../../README.md)，关单示例和边界见[批次验收](../advanced-reference.md#deployment-evidence)。
+`go-system-builder` 本地分支 `codex/workflow-lightweight`。设计提交 `7a76aeb`，实现 `8c41447`，本地候选 `fw-v0.4.10-rc.1`。框架未推送外部仓库。安装升级方式见 [README](../../README.md)，关单示例和边界见[批次验收](../guides/advanced-reference.md#deployment-evidence)。
 
 - 交接快照　任务 FW-0410 · 运行 `9d5af0fe-913e-465d-80da-6784248b5b6a` · 本地隔离工作区 · MR 未绑定 · 业务候选 `8c41447b41d46238c5cfb81b46f971d1b9f53315` · 独立 QA 通过 · 请求 `1cdba39c-9824-41ad-92a4-ccb97eebe0c9` · 首份回执 `fixed-client-9fb5ca3fac68d4e120b98233e2ec49e7.json`。
 - `agent-workflow` 完成设计路由、审批、隔离开发、静态门禁、自测和独立 QA。运行停在 `AwaitingMerge`，没有操作任何外部 MR。使用 `npm run build` 和 `npm test` 回归。共 178 项，177 项通过、0 项失败、1 项既有的真实双客户端合成冒烟测试跳过。独立 QA 与此可选冒烟测试分别执行。

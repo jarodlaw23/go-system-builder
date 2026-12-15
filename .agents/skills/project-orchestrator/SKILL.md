@@ -19,7 +19,7 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 
 ## 1. 初始化与简写选型
 
-1. 若全局或项目尚未接入，经用户确认后执行 `agent-workflow setup --dev <runtime:model> --qa <runtime:model> --auto-fix`（一次性写入全局默认，已有时可用 `--force` 更新）与 `agent-workflow init . --minimal`。若 `init` 或 `doctor` 探测到旧版 `loop-harness` 残留，只用一句话提示用户先运行 `agent-workflow migrate --cleanup-legacy --project . --dry-run` 核对待清理与待抢救业务资产清单，**经人工确认后再执行 `--apply`**（仅在确认旧基线分支已在 Git 历史留存时才追加 `--purge-evidence`），迁移手册位于框架源码仓的 `docs/migration-from-legacy.md`。
+1. 若全局或项目尚未接入，经用户确认后执行 `agent-workflow setup --dev <runtime:model> --qa <runtime:model> --auto-fix`（一次性写入全局默认，已有时可用 `--force` 更新）与 `agent-workflow init . --minimal`。若 `init` 或 `doctor` 探测到旧版 `loop-harness` 残留，只用一句话提示用户先运行 `agent-workflow migrate --cleanup-legacy --project . --dry-run` 核对待清理与待抢救业务资产清单，**经人工确认后再执行 `--apply`**（仅在确认旧基线分支已在 Git 历史留存时才追加 `--purge-evidence`），迁移手册位于框架源码仓的 `docs/guides/migration-from-legacy.md`。
 2. 与用户只确认关心的选型（其余由引擎自动展开）：
    - `dev` / `qa` / `fix` 的客户端、模型与可选 `effort`（若已在全局 `~/.config/agent-workflow/config.yaml` 配好默认模型，项目 `.workflow/project.yaml` **可免写模型**，临时切换用 `role set --plan-key KEY`，恢复与合前确认读取运行快照）；
    - 默认沿用项目的测试位置。用户指定 `where` 时只从受信项目的已登记目标选择，核对执行目标与隔离环境。单次覆盖示例为 `qa: { where: qa-215 }`，前提是该项目已给目标绑定环境。区分客户端主机和检查位置。旧目标无绑定时同时核对角色环境。连通检查不代表验收通过。

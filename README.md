@@ -1,6 +1,6 @@
 # 通用多 Agent 自动化开发框架（`agent-workflow`）
 
-[版本、架构与每轮变更记录](docs/README.md) · [角色模型与项目配置](#role-models)
+[5 分钟上手教程](docs/guides/getting-started.md) · [Orca Bot 使用说明书](docs/guides/orca-bot-playbook.md) · [文档与版本总索引](docs/README.md) · [角色模型与项目配置](#role-models)
 
 把 **T3 Code / Orca / Codex / Claude Code** 接进同一条确定性研发流水线：平时你只跟总控（`Orchestrator`）用自然语言对话，框架在背后自动拉起隔离工作区、按角色配置调度开发与独立只读验收、拦截删测越界，最后把验收证据汇总给你拍板合并。
 
@@ -57,7 +57,7 @@ agent-workflow setup --orca-bot <bot名> [--project /path/to/your-project]
 
 > 已有全局配置需要更新时加 `--force`。CLI 凭据只通过本机客户端登录态或受控环境变量注入，**严禁**将 Token 或 API Key 写入配置文件。
 
-可在全局 `runtimes` 以不同名称登记多个 Claude 兼容后端，每个条目设自己的 `config_dir`。原生 Codex 可用独立 `CODEX_HOME`，原生 ZCode 可同时登记并保留自己的启动参数。项目通过角色引用运行时名称。经授权可用 `doctor --probe-qa` 预检当前 QA 的只读客户端。[多后端配置示例](docs/advanced-reference.md#runtime-config-dir)
+可在全局 `runtimes` 以不同名称登记多个 Claude 兼容后端，每个条目设自己的 `config_dir`。原生 Codex 可用独立 `CODEX_HOME`，原生 ZCode 可同时登记并保留自己的启动参数。项目通过角色引用运行时名称。经授权可用 `doctor --probe-qa` 预检当前 QA 的只读客户端。[多后端配置示例](docs/guides/advanced-reference.md#runtime-config-dir)
 
 ### 第二步：绑定业务项目（`init` / `sync`）
 
@@ -116,7 +116,7 @@ checks:
 
 ### 团队如何选测试位置
 
-先在业务仓执行 `agent-workflow doctor --project .`，查看项目、角色、执行目标和环境。新项目先用本机。已有 MR 时，直接告诉项目 Bot “复测 MR 135 的最新候选，用已登记的 team-qa-ci，开发和返修不变”。核对项目与候选提交后再执行。缺少目标时请维护人按[远程接入说明](docs/advanced-reference.md#team-qa)登记，勿让模型自行猜测主机。
+先在业务仓执行 `agent-workflow doctor --project .`，查看项目、角色、执行目标和环境。新项目先用本机。已有 MR 时，直接告诉项目 Bot “复测 MR 135 的最新候选，用已登记的 team-qa-ci，开发和返修不变”。核对项目与候选提交后再执行。缺少目标时请维护人按[远程接入说明](docs/guides/advanced-reference.md#team-qa)登记，勿让模型自行猜测主机。
 
 新任务只切 QA 位置时，Bot 使用任务级覆盖。调度机会保存覆盖并在运行启动时建立快照。
 
@@ -128,17 +128,17 @@ agent-workflow run delivery --project . --plan-key KEY --probe-qa
 
 使用 `--probe-qa` 前由用户授权模型调用。探测通过后才启动交付。已有完整候选时，Bot 使用 `reverify --run ID` 发起独立复验。原运行继续使用自己的配置快照。
 
-维护人可在 QA 目标下配置 [`build_checks`](docs/advanced-reference.md#build-checks)，按实际改动先构建再跑原有必检，并根据[要验证的业务行为](docs/advanced-reference.md#integration-checks)选择数据库、浏览器或部署验证。
+维护人可在 QA 目标下配置 [`build_checks`](docs/guides/advanced-reference.md#build-checks)，按实际改动先构建再跑原有必检，并根据[要验证的业务行为](docs/guides/advanced-reference.md#integration-checks)选择数据库、浏览器或部署验证。
 
-默认逐项检查。如需并行执行已隔离的 GitLab CI 固定检查，在该目标下配置 [`parallel_checks`](docs/advanced-reference.md#parallel-checks)，最多两路。用 `agent-workflow doctor --project .` 查看当前配置。`agent-workflow gitlab next --run --drain --max-tasks 2` 会按看板优先级顺序处理最多两张任务。只批准指定需求时，逐项执行 `agent-workflow run delivery --plan-key KEY`。数量上限不能限定具体任务。
+默认逐项检查。如需并行执行已隔离的 GitLab CI 固定检查，在该目标下配置 [`parallel_checks`](docs/guides/advanced-reference.md#parallel-checks)，最多两路。用 `agent-workflow doctor --project .` 查看当前配置。`agent-workflow gitlab next --run --drain --max-tasks 2` 会按看板优先级顺序处理最多两张任务。只批准指定需求时，逐项执行 `agent-workflow run delivery --plan-key KEY`。数量上限不能限定具体任务。
 
 ### 从会议需求进入交付
 
-在项目的 GitLab 创建普通 Issue，写清需求，标为 `stage:backlog`。让 Bot 按指定编号读取原文，核对影响和验收，先确认再启动。单一任务可以[复用原单](docs/advanced-reference.md#issue-intake)，多个独立任务保留父需求并分别关联。普通评论和标签不会代替设计审批。
+在项目的 GitLab 创建普通 Issue，写清需求，标为 `stage:backlog`。让 Bot 按指定编号读取原文，核对影响和验收，先确认再启动。单一任务可以[复用原单](docs/guides/advanced-reference.md#issue-intake)，多个独立任务保留父需求并分别关联。普通评论和标签不会代替设计审批。
 
 ### 交接与环境验收
 
-换工作区时，请 Bot 按原计划或 MR 的[交接快照](docs/advanced-reference.md#handoff-snapshot)核对当前提交和独立 QA。启用 `post_merge_stage` 后，即使本地运行已结束，GitLab 任务仍待环境验收。可直接说“按这次部署的实际版本和实测结果整理一份批次记录，列出能关单的任务，等我确认”。见[批次示例与可选的部署作业核对](docs/advanced-reference.md#deployment-evidence)。
+换工作区时，请 Bot 按原计划或 MR 的[交接快照](docs/guides/advanced-reference.md#handoff-snapshot)核对当前提交和独立 QA。启用 `post_merge_stage` 后，即使本地运行已结束，GitLab 任务仍待环境验收。可直接说“按这次部署的实际版本和实测结果整理一份批次记录，列出能关单的任务，等我确认”。见[批次示例与可选的部署作业核对](docs/guides/advanced-reference.md#deployment-evidence)。
 
 ### 分别指定开发、验收和返修
 
@@ -169,7 +169,7 @@ runtimes:
 qa: { runtime: review, model: review-model, effort: medium }
 ```
 
-参数槽必须各占一项。启动器须按 `{{allowed_tools}}` 的逗号分隔清单限制工具，空串表示无工具。若自定义启动器含 `{{effort}}`，必须指定档位。需要客户端默认值时，维护人应从参数模板移除 `--effort` 及其占位符。更多细节见[进阶参考](docs/advanced-reference.md)。
+参数槽必须各占一项。启动器须按 `{{allowed_tools}}` 的逗号分隔清单限制工具，空串表示无工具。若自定义启动器含 `{{effort}}`，必须指定档位。需要客户端默认值时，维护人应从参数模板移除 `--effort` 及其占位符。更多细节见[进阶参考](docs/guides/advanced-reference.md)。
 
 
 ---
@@ -182,7 +182,7 @@ qa: { runtime: review, model: review-model, effort: medium }
 2. **只读预览与抢救业务定制资产（默认 `--dry-run` 零删除）**：运行 `agent-workflow migrate --cleanup-legacy --project . --dry-run`，逐项核对 `[受保护保留]` 与 `[需先抢救/确认去向]`（引擎会自动扫描 `git grep` 代码/测试硬编码引用与定制修改，禁止静默删除），将有价值的领域文档迁至 `docs/architecture/` 或 `docs/solutions/`。
 3. **人工确认后执行清理与体检**：运行 `agent-workflow migrate --cleanup-legacy --project . --apply`（确认旧基线已在 Git 留存时可追加 `--purge-evidence`），最后用 `agent-workflow doctor --project .` 核验双框架混装与 `docs/` 仓库卫生。
 
-完整边界对照表和 6 步迁出核对清单见 [老项目迁移指南](docs/migration-from-legacy.md)。
+完整边界对照表和 6 步迁出核对清单见 [老项目迁移指南](docs/guides/migration-from-legacy.md)。
 
 ---
 
@@ -208,10 +208,13 @@ qa: { runtime: review, model: review-model, effort: medium }
 
 | 目的 | 命令 |
 | --- | --- |
-| 项目健康体检 / 远端连通自检 / 旧框架迁移 | `agent-workflow doctor --project . [--check-remote]` / `agent-workflow migrate --cleanup-legacy --project . --dry-run` |
+| 新项目接入 / 框架升级同步 / Bot 同步 | `agent-workflow init . --minimal` / `agent-workflow sync .` / `agent-workflow setup --orca-bot <bot名>` |
+| 项目体检 / 远端连通自检 / QA 只读通道预检 | `agent-workflow doctor --project . [--check-remote] [--probe-qa]` |
+| 旧框架只读预览与迁移清理 | `agent-workflow migrate --cleanup-legacy --project . --dry-run`（确认后加 `--apply`） |
+| 查询 / 单次切换 / 恢复 / 修改默认角色模型 | `agent-workflow role show` / `role set --plan-key KEY --role <dev\|qa\|fix> ...` / `role clear` / `role default [--apply]` |
 | 查看最近运行列表与状态 | `agent-workflow runs --limit 10` / `agent-workflow status --run RUN_ID` |
 | 初始化 GitLab 看板与盘点分支 | `agent-workflow gitlab bootstrap` / `agent-workflow gitlab branches` |
-| 按优先级自动领单 / 堆叠连跑 / 免胶水交付 | `agent-workflow gitlab next [--run [--drain]]` / `agent-workflow run delivery --plan-key KEY` |
+| 免胶水交付 / 已有候选换 QA 复验 / 队列领单 | `agent-workflow run delivery --plan-key KEY` / `agent-workflow reverify --run RUN_ID` / `agent-workflow gitlab next [--run [--drain]]` |
 | 实时查看脱敏运行日志 | `agent-workflow logs --run RUN_ID -f` |
 | 暂停 / 插话纠偏 / 续跑 | `agent-workflow pause --run RUN_ID` → `steer --run RUN_ID --message TEXT` → `resume --run RUN_ID` |
 | 取消运行或合前确认 | `agent-workflow cancel --run RUN_ID` / `agent-workflow approve --merge --run RUN_ID` |
@@ -228,9 +231,8 @@ qa: { runtime: review, model: review-model, effort: medium }
 
 ---
 
-## 7. 延伸文档索引
+## 7. 延伸文档索引（按分类查阅）
 
-- **迁移实操**：[老项目清理旧框架与迁移手册](docs/migration-from-legacy.md)
-- **进阶参考**：[完整六维配置、手动工作流、GitLab CI 与定时调度](docs/advanced-reference.md)
-- **架构与决策**：[框架架构蓝图](docs/architecture/framework-blueprint.md) · [ADR-001 核心决策](docs/decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](docs/decisions/ADR-002-ux-and-runtime-evolutions.md)
-- **版本与验证**：[当前方案、历史标签与提交](docs/README.md) · [本机与联调能力矩阵](docs/capability-matrix.md)
+- **快速上手与说明书（`docs/guides/`）**：[新项目与同事 5 分钟上手教程](docs/guides/getting-started.md) · [Orca Bot 日常使用说明书](docs/guides/orca-bot-playbook.md) · [老项目清理旧框架与迁移手册](docs/guides/migration-from-legacy.md) · [进阶与底层参考手册](docs/guides/advanced-reference.md)
+- **架构与决策（`docs/architecture/` · `docs/decisions/`）**：[框架架构蓝图](docs/architecture/framework-blueprint.md) · [ADR-001 核心决策](docs/decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](docs/decisions/ADR-002-ux-and-runtime-evolutions.md)
+- **版本计划与历史归档（`docs/plans/`）**：[版本与架构总索引](docs/README.md) · [早期能力与联调实测归档](docs/plans/archive/capability-matrix.md)

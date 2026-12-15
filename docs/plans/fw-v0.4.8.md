@@ -22,7 +22,7 @@ AC3　项目说明、总控与 Bot 明确按需浏览器验收及证据边界，
 
 ## 维护和使用
 
-**框架**　代码快照 `729d6ba` 以 `0c9ff8d` 为起点。配置契约、交付引擎与 CLI 一起变更。沿用已有 QA 和人工合前确认，在所选目标的原有必检前追加构建。项目可在 [build_checks](../advanced-reference.md#build-checks) 逐个登记命令和字面路径。未配置的目标继续按原流程运行。模型和强度仍在 `profiles` 中选择。
+**框架**　代码快照 `729d6ba` 以 `0c9ff8d` 为起点。配置契约、交付引擎与 CLI 一起变更。沿用已有 QA 和人工合前确认，在所选目标的原有必检前追加构建。项目可在 [build_checks](../guides/advanced-reference.md#build-checks) 逐个登记命令和字面路径。未配置的目标继续按原流程运行。模型和强度仍在 `profiles` 中选择。
 
 **示例业务仓**　`.workflow/project.yaml` 中的 `execution_targets.team-qa-ci.build_checks` 把 `web/` 与 `server/` 分别映射到 `web-build`、`go-build`。框架按真实提交差异选择，返修仍从原基线计算。仅改其他目录时保留默认回归和显式验收。验收方可按需声明 `web-cdp-smoke` 或 `go-invoice-test`。单独指定 `--check` 只运行这一项。纯验证任务的基线和候选相同则没有差异，仍需构建时把命令列为必验。
 

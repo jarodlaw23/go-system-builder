@@ -1,7 +1,7 @@
 # 通用多 Agent 自动化开发框架：完整架构蓝图、数据流与逐步骤实施方案（v3.0 最终签字版）
 
-本文件是 V0.0–V0.4b 的历史施工基线，保留 v3.0 终审全文。后续变更和验证从[版本索引](../README.md)进入。架构查阅见[框架蓝图](../architecture/framework-blueprint.md)，定稿取舍见 [ADR-001](../decisions/ADR-001-core-decisions.md)，实测见[能力矩阵](../capability-matrix.md)。
-[原始签字版](2026-12-06-final-execution-plan-v3.md)和[历史讨论稿](archive/)供追溯。每次仅实施得到授权的阶段。
+本文件是 V0.0–V0.4b 的历史施工基线，保留 v3.0 终审全文。后续变更和验证从[版本索引](../../README.md)进入。架构查阅见[框架蓝图](../../architecture/framework-blueprint.md)，定稿取舍见 [ADR-001](../../decisions/ADR-001-core-decisions.md)，实测见[能力矩阵](capability-matrix.md)。
+[原始签字版](2026-12-06-final-execution-plan-v3.md)和[历史讨论稿](./)供追溯。每次仅实施得到授权的阶段。
 
 
 > **版本**：Final Master Plan v3.0-final（2026-12-06，已吸收交叉审查全部有效补丁）

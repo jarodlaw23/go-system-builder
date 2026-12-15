@@ -1,6 +1,6 @@
 # ADR-002 交互总控、简写配置与运行期演进
 
-状态为已定稿，作为 [ADR-001](ADR-001-core-decisions.md) 的增量演进记录，不修改原始 `ADR-001` 与 v3.0 终审基线的历史追溯性。现行实测状态见[能力矩阵](../capability-matrix.md)。
+状态为已定稿，作为 [ADR-001](ADR-001-core-decisions.md) 的增量演进记录，不修改原始 `ADR-001` 与 v3.0 终审基线的历史追溯性。现行实测状态见[能力矩阵](../plans/archive/capability-matrix.md)。
 
 | 演进编号 | 主题 | 定稿决策与边界 |
 | --- | --- | --- |

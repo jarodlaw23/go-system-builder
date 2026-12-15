@@ -1,7 +1,7 @@
 # ADR-001 通用多 Agent 框架核心决策
 
-状态为已定稿，依据 [v3.0 终审计划](../plans/2026-12-06-final-execution-plan-v3.md)。
-实现状态与设计状态分别记录。架构用语、完整图表及契约见[框架蓝图](../architecture/framework-blueprint.md)，里程碑与硬验收见[现行执行计划](../plans/active-v0-execution-plan.md)。
+状态为已定稿，依据 [v3.0 终审计划](../plans/archive/2026-12-06-final-execution-plan-v3.md)。
+实现状态与设计状态分别记录。架构用语、完整图表及契约见[框架蓝图](../architecture/framework-blueprint.md)，里程碑与硬验收见[现行执行计划](../plans/archive/active-v0-execution-plan.md)。
 
 | 决策 | 定稿及约束 |
 | --- | --- |

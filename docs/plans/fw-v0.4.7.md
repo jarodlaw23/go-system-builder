@@ -44,7 +44,7 @@ FW-047 · go-system-builder / codex/workflow-lightweight。框架基于 bd5377c 
 
 **独立 QA 提醒**　固定检查回执仅含末尾摘要，独立验收结合测试源码复核。旧目标未绑定环境时须核对沿用的角色环境。定时调度默认不带个人覆盖。SSH 缺失有效回执可能提示状态不明。实际环境版本须依赖项目实现的 `verify_identity`，CI 模板未自动提供实际构建标识。
 
-**框架验收时的接入状态**　示例业务仓 在 `feature/test7` 仅登记 `project-local`。`sync --dry-run` 预览 34 项，仅总控技能说明有更新。首次接入按[团队说明](../advanced-reference.md#team-qa)完成，用可读候选做成功与受控失败复验，核对回执和环境后再调整默认值。用户随后授权的现场接入单列如下。
+**框架验收时的接入状态**　示例业务仓 在 `feature/test7` 仅登记 `project-local`。`sync --dry-run` 预览 34 项，仅总控技能说明有更新。首次接入按[团队说明](../guides/advanced-reference.md#team-qa)完成，用可读候选做成功与受控失败复验，核对回执和环境后再调整默认值。用户随后授权的现场接入单列如下。
 
 **复查版本**　增量快照 `output/go-system-builder-fw-v0.4.7-review.bundle` 需要仓库已有 `bd5377c`。用 `git bundle verify output/go-system-builder-fw-v0.4.7-review.bundle` 检查。取出 `refs/heads/review/fw-v0.4.7` 后可用 `git diff c93c03d..9a6fb45 --stat` 核对本轮变更。
 
