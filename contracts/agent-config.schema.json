@@ -201,6 +201,7 @@
         "base_branch": { "$ref": "#/definitions/gitRefName" },
         "target_branch": { "$ref": "#/definitions/gitRefName" },
         "auto_mr": { "type": "boolean" },
+        "auto_merge": { "type": "boolean" },
         "remove_source_branch": { "type": "boolean" },
         "post_merge_stage": { "type": "string", "maxLength": 64, "pattern": "^stage:[a-z][a-z0-9]*(?:-[a-z0-9]+)*$(?![\\s\\S])" },
         "deployment_job": {

@@ -13,7 +13,7 @@ import { checkGraph, ready, validatePlan, type DesignApproval, type LocalTask, t
 
 export interface GitLabConfig {
   api_base_url: string; project_id: number | string; token_env: string; timeout_ms?: number; allow_insecure_http?: boolean;
-  remote?: string; base_branch?: string; target_branch?: string; auto_mr?: boolean; remove_source_branch?: boolean;
+  remote?: string; base_branch?: string; target_branch?: string; auto_mr?: boolean; auto_merge?: boolean; remove_source_branch?: boolean;
   post_merge_stage?: `stage:${string}`; close_issue_on_done?: boolean; require_different_host?: boolean; host_label?: string;
   deployment_job?: { name: string; ref: string; environment: string };
   trust_issue_authors?: boolean; auto_classify_labels?: boolean; stack_on_ready_merge?: boolean;
@@ -41,7 +41,7 @@ export function defaultHostLabel(configured?: string): string {
 
 const gitlabConfigKeys = [
   'api_base_url', 'project_id', 'token_env', 'timeout_ms', 'allow_insecure_http', 'remote', 'base_branch',
-  'target_branch', 'auto_mr', 'remove_source_branch', 'post_merge_stage', 'deployment_job', 'close_issue_on_done',
+  'target_branch', 'auto_mr', 'auto_merge', 'remove_source_branch', 'post_merge_stage', 'deployment_job', 'close_issue_on_done',
   'require_different_host', 'host_label', 'trust_issue_authors', 'auto_classify_labels', 'stack_on_ready_merge',
 ] as const;
 
@@ -1149,6 +1149,18 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   async retargetMergeRequest(iid: string | number, targetBranch: string, signal?: AbortSignal): Promise<void> {
     assertSafeBranchName(targetBranch);
     await this.request(`merge_requests/${gitlabId(iid)}`, { method: 'PUT', signal, body: { target_branch: targetBranch } });
+  }
+
+  async mergeMergeRequest(iid: string | number, options: {
+    expectedHeadSha: string; removeSourceBranch?: boolean; signal?: AbortSignal;
+  }): Promise<GitLabMergeStatus> {
+    if (!exact(sha, options.expectedHeadSha)) throw new Error('Invalid GitLab merge request head SHA');
+    if (this.config.auto_merge === false) throw new Error('Automated GitLab merge is disabled by project configuration');
+    const removeSource = options.removeSourceBranch ?? this.config.remove_source_branch ?? true;
+    await this.request(`merge_requests/${gitlabId(iid)}/merge`, {
+      method: 'PUT', signal: options.signal, body: { sha: options.expectedHeadSha, should_remove_source_branch: removeSource },
+    });
+    return this.getMergeRequestStatus(iid, options.signal);
   }
 
   async getMergeRequestStatus(iid: string | number, signal?: AbortSignal): Promise<GitLabMergeStatus> {

@@ -655,7 +655,20 @@ test('the Bot authorization guidance includes the preflight, review and escalati
     assert.match(doc, /黄灯.*总控按已批准设计复核，交独立 QA 二次校验.*resume --run ID --redline-reviewed/, path);
     assert.match(doc, /红灯.*design_defect.*受保护分支.*人工决定/, path);
     assert.match(doc, /①.*②.*③.*A\/B.*推荐/, path);
+    assert.match(doc, /绿灯.*按推荐自动推进/, path);
+    assert.match(doc, /approve --merge --execute --run ID/, path);
+    assert.match(doc, /一命令一 AC.*acceptance.*command/, path);
+    assert.doesNotMatch(doc, /sample-business|(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+|\/(?:Users|home)\//, path);
   }
+});
+
+test('gitlab.auto_merge is optional and accepts only booleans', () => {
+  for (const gitlab of [gitlabSettings, { ...gitlabSettings, auto_merge: true }, { ...gitlabSettings, auto_merge: false }]) {
+    assert.doesNotThrow(() => validateContract('agent-config', { ...config, gitlab }));
+  }
+  assert.throws(() => validateContract('agent-config', {
+    ...config, gitlab: { ...gitlabSettings, auto_merge: 'false' },
+  }), /Invalid agent-config/);
 });
 
 test('setup --orca-bot safely creates, appends, updates idempotently, combines with config, and rejects unsafe targets', async t => {

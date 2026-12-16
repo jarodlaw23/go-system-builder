@@ -26,7 +26,7 @@ type MrNote = { id: number; iid: number; body: string; author: { id: number } };
 async function harness(t: TestContext, options: {
   mrNotes?: MrNote[]; screenshotJobs?: string[]; userUnavailable?: boolean;
   offlineDuringFix?: boolean; preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean; stackOnReadyMerge?: boolean;
-  removeSourceBranch?: boolean;
+  removeSourceBranch?: boolean; autoMerge?: boolean; beforeMerge?: () => number | void;
   deployment?: { job: Record<string, unknown>; ancestors: string[] };
 } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'gitlab-automr-')));
@@ -58,10 +58,11 @@ async function harness(t: TestContext, options: {
   const notes: { id: number; issueIid: number; body: string; author: { username: string }; created_at: string }[] = [];
   const mrs: {
     iid: number; title: string; description: string; source_branch: string; target_branch: string;
-    state: string; remove_source_branch: boolean; sha?: string; web_url: string;
+    state: string; remove_source_branch: boolean; sha?: string; merge_commit_sha?: string; web_url: string;
   }[] = [];
 
   const writes: string[] = [];
+  const mergeAttempts: { iid: number; targetBranch: string; body: unknown }[] = [];
   const mrNotes = options.mrNotes ?? [];
   const server = createServer(async (req, res) => {
     const route = new URL(req.url!, 'http://127.0.0.1');
@@ -192,6 +193,24 @@ async function harness(t: TestContext, options: {
       mrs.push(mr);
       return json(mr);
     }
+    const mergeIid = /^merge_requests\/(\d+)\/merge$/.exec(path)?.[1];
+    if (mergeIid && method === 'PUT') {
+      const mr = mrs.find(row => row.iid === Number(mergeIid));
+      if (!mr) return res.writeHead(404).end();
+      mergeAttempts.push({ iid: mr.iid, targetBranch: mr.target_branch, body: input });
+      const failure = options.beforeMerge?.();
+      if (failure) return res.writeHead(failure).end();
+      if (mr.state !== 'opened') return res.writeHead(405).end();
+      const sourceRef = `refs/heads/${mr.source_branch}`;
+      const head = git('--git-dir', remoteDir, 'rev-parse', sourceRef);
+      if (input.sha !== head) return res.writeHead(409).end();
+      mr.sha = head;
+      mr.state = 'merged';
+      mr.merge_commit_sha = head;
+      mr.remove_source_branch = Boolean(input.should_remove_source_branch);
+      if (mr.remove_source_branch) git('--git-dir', remoteDir, 'update-ref', '-d', sourceRef);
+      return json(mr);
+    }
     const mrIid = /^merge_requests\/(\d+)$/.exec(path)?.[1];
     if (mrIid) {
       const mr = mrs.find(m => m.iid === Number(mrIid));
@@ -223,6 +242,7 @@ async function harness(t: TestContext, options: {
     ...(options.postMergeStage ? { post_merge_stage: options.postMergeStage as `stage:${string}` } : {}),
     ...(options.requireDiffHost ? { require_different_host: true } : {}),
     ...(options.stackOnReadyMerge !== undefined ? { stack_on_ready_merge: options.stackOnReadyMerge } : {}),
+    ...(options.autoMerge !== undefined ? { auto_merge: options.autoMerge } : {}),
     ...(options.removeSourceBranch !== undefined ? { remove_source_branch: options.removeSourceBranch } : {}),
   };
 
@@ -298,7 +318,7 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
       return failure;
     }
   };
-  return { root, remoteDir, repo, git, baseSha, gitlab, writes, labels, boards, issues, notes, mrs, configPath, runCli };
+  return { root, remoteDir, repo, git, baseSha, gitlab, writes, labels, boards, issues, notes, mrs, mergeAttempts, configPath, runCli };
 }
 
 test('GitLab handoff template uses plain pre-merge notes', async () => {
@@ -854,6 +874,10 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
   const premature = await h.runCli('approve', '--merge', '--run', run2);
   assert.equal(premature.code, 1);
   assert.match(premature.stderr, /Upstream dependency STK-01 must be merged before STK-02/);
+  const prematureExecute = await h.runCli('approve', '--merge', '--execute', '--run', run2);
+  assert.equal(prematureExecute.code, 1);
+  assert.match(prematureExecute.stderr, /Upstream dependency STK-01 must be merged before STK-02/);
+  assert.deepEqual(h.mergeAttempts, []);
 
   // Merge STK-01 (enters stage:verify-staging, which counts as merged in stack_on_ready_merge mode)
   h.mrs[0].state = 'merged';
@@ -878,6 +902,21 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
 
   assert.ok(h.issues[1].labels.includes('stage:verify-staging'));
   assert.equal(h.issues[1].state, 'opened');
+
+  // Execute directly against the last stacked MR, with no separate retarget command.
+  const run3 = summary.runs[2].runId as string;
+  const stackState = await new FileStateStore(h.repo).readState<DeliveryState>(run3);
+  assert.equal(h.mrs[2].target_branch, h.mrs[1].source_branch);
+  const executed = await h.runCli('approve', '--merge', '--execute', '--run', run3);
+  assert.equal(executed.code, 0, executed.stderr);
+  assert.equal(JSON.parse(executed.stdout).stage, 'Done');
+  assert.deepEqual(h.mergeAttempts, [{
+    iid: 3, targetBranch: 'feature/test6',
+    body: { sha: stackState?.passedQaSha, should_remove_source_branch: true },
+  }]);
+  assert.equal(h.mrs[2].state, 'merged');
+  assert.equal(h.git('ls-remote', 'origin', `refs/heads/${h.mrs[2].source_branch}`), '');
+  assert.deepEqual(h.issues[2].labels.filter(label => label.startsWith('stage:')), ['stage:verify-staging']);
 
   // Diamond unmerged dependencies (2 unmerged stage:ready-merge parents) must fail closed
   await writeFile(join(h.repo, '.workflow', 'design.json'), JSON.stringify({
@@ -1325,4 +1364,111 @@ test('managed reverify binds the new QA request to the original MR and rejects a
   assert.equal(h.mrs.length, 1);
   assert.equal(mrNotes.length, 1);
   assert.match(before.body, /QA 通过[\s\S]*开发自测本轮未重跑[\s\S]*Manual suffix for the original note$/);
+});
+
+async function deliverForMerge(h: Awaited<ReturnType<typeof harness>>) {
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [{
+    plan_key: 'merge-candidate', title: 'Deliver a checked candidate', depth: 'feature', risks: [], depends_on: [],
+    write_paths: ['src/app.txt'], acceptance: [{ id: 'AC-1', description: 'Output is ok', required: true }],
+  }]);
+  const delivery = await h.runCli('run', 'delivery', '--plan-key', 'merge-candidate');
+  assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
+  const state = JSON.parse(delivery.stdout) as DeliveryState;
+  assert.equal(state.stage, 'AwaitingMerge');
+  assert.equal(state.passedQaSha, state.candidateSha);
+  return state;
+}
+
+test('GitLab merge execution is opt-in, preserves a configured source branch and confirms Done in one command', async t => {
+  const h = await harness(t, { removeSourceBranch: false });
+  const state = await deliverForMerge(h);
+  const mr = h.mrs[0]!;
+  const args = ['approve', '--merge', '--run', state.runId];
+  const store = new FileStateStore(h.repo);
+
+  const preflight = await h.runCli(...args);
+  assert.equal(preflight.code, 0, preflight.stderr);
+  assert.equal(JSON.parse(preflight.stdout).merge_check, 'ready_to_merge');
+  assert.equal(mr.state, 'opened');
+  assert.deepEqual(h.mergeAttempts, []);
+  assert.equal((await store.readState<DeliveryState>(state.runId))?.stage, 'AwaitingMerge');
+  assert.deepEqual(h.issues[0]!.labels, ['stage:ready-merge']);
+
+  const merged = await h.runCli(...args, '--execute');
+  assert.equal(merged.code, 0, merged.stderr);
+  assert.equal(JSON.parse(merged.stdout).stage, 'Done');
+  assert.equal((await store.readState<DeliveryState>(state.runId))?.stage, 'Done');
+  assert.deepEqual(h.mergeAttempts, [{
+    iid: mr.iid, targetBranch: h.gitlab.target_branch,
+    body: { sha: state.passedQaSha, should_remove_source_branch: false },
+  }]);
+  assert.equal(mr.state, 'merged');
+  assert.equal(h.git('ls-remote', 'origin', `refs/heads/${mr.source_branch}`), `${state.passedQaSha}\trefs/heads/${mr.source_branch}`);
+  assert.deepEqual(h.issues[0]!.labels, ['stage:done']);
+  assert.ok(h.issues[0]!.description.includes(`合入提交 \`${state.passedQaSha}\``));
+
+  const replay = await h.runCli(...args, '--execute');
+  assert.equal(replay.code, 0, replay.stderr);
+  assert.equal(JSON.parse(replay.stdout).stage, 'Done');
+  assert.equal(h.mergeAttempts.length, 1);
+});
+
+test('GitLab project configuration can deny merge execution while allowing preflight', async t => {
+  const h = await harness(t, { autoMerge: false });
+  const { runId } = await deliverForMerge(h);
+  const args = ['approve', '--merge', '--run', runId];
+  const preflight = await h.runCli(...args);
+  assert.equal(preflight.code, 0, preflight.stderr);
+  assert.equal(JSON.parse(preflight.stdout).merge_check, 'ready_to_merge');
+
+  const denied = await h.runCli(...args, '--execute');
+  assert.equal(denied.code, 1);
+  assert.match(denied.stderr, /Automated GitLab merge is disabled by project configuration/);
+  assert.deepEqual(h.mergeAttempts, []);
+  assert.equal(h.mrs[0]!.state, 'opened');
+  assert.deepEqual(h.issues[0]!.labels, ['stage:ready-merge']);
+  assert.equal((await new FileStateStore(h.repo).readState<DeliveryState>(runId))?.stage, 'AwaitingMerge');
+});
+
+test('GitLab merge execution invalidates QA on a concurrent head change and rejects other HTTP merge failures', async t => {
+  let beforeMerge: () => number | void = () => 405;
+  const h = await harness(t, { beforeMerge: () => beforeMerge() });
+  const state = await deliverForMerge(h);
+  const mr = h.mrs[0]!;
+  const store = new FileStateStore(h.repo);
+  const args = ['approve', '--merge', '--execute', '--run', state.runId];
+
+  for (const status of [405, 409]) {
+    beforeMerge = () => status;
+    const refused = await h.runCli(...args);
+    assert.equal(refused.code, 1);
+    assert.ok(refused.stderr.includes(`GitLab refused to merge MR !${mr.iid} (HTTP ${status})`));
+    assert.equal(mr.state, 'opened');
+    assert.deepEqual(h.issues[0]!.labels, ['stage:ready-merge']);
+    assert.deepEqual(await store.readState(state.runId), state);
+  }
+
+  beforeMerge = () => {
+    h.git('--git-dir', h.remoteDir, 'update-ref', `refs/heads/${mr.source_branch}`, h.baseSha, state.candidateSha);
+  };
+  const refused = await h.runCli(...args);
+  assert.equal(refused.code, 1, refused.stderr);
+  const stale = JSON.parse(refused.stdout);
+  assert.equal(stale.stage, 'StaticGating');
+  assert.equal(stale.qa, 'stale');
+  assert.equal(stale.candidateSha, h.baseSha);
+  assert.equal(stale.exitCode, 1);
+  assert.deepEqual(await store.readState(state.runId), stale);
+  assert.equal(mr.state, 'opened');
+  assert.ok(!h.issues[0]!.labels.includes('stage:done'));
+  assert.equal(h.mergeAttempts.length, 3);
+});
+
+test('the CLI rejects --execute outside approve --merge', async () => {
+  for (const args of [['approve', '--execute'], ['status', '--execute=true'], ['gitlab', 'branches', '--execute']]) {
+    await assert.rejects(exec(process.execPath, [cli, ...args]), {
+      code: 1, stderr: /--execute is only supported by approve --merge/,
+    });
+  }
 });

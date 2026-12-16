@@ -31,7 +31,7 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本轮候选为 `fw-v0.4.17-rc.1`。
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本地候选为 `fw-v0.4.18-rc.1`。
 
 ```bash
 which agent-workflow
@@ -109,6 +109,7 @@ checks:
 #   token_env: WORKFLOW_GITLAB_TOKEN
 #   allow_insecure_http: true   # 仅允许内网 RFC1918 私网 HTTP，禁止公网明文 HTTP
 #   base_branch: main           # 可选：功能短分支的基线
+#   auto_merge: false          # 可选：禁用 --execute 主动合并
 #   target_branch: main         # 可选：MR 目标分支；未写 mrIid 时自动推分支并建 MR
 #   post_merge_stage: stage:verify-staging  # 可选：MR 合入后停在待验列，实测后凭批次记录关单
 #   stack_on_ready_merge: false         # 可选：默认开启堆叠 MR（上游 ready-merge 自动叠单并防越序）；设为 false 可强制合并关单后才解锁下游
@@ -190,8 +191,15 @@ qa: { runtime: review, model: review-model, effort: medium }
 
 - **建单前检索测试**。改动既有业务逻辑、编号、文件名、文案、响应头或旧测试前，先用 `rg` 或 `git grep` 全仓检索受影响的测试，将文件列入 `write_paths`，并在 `test_diff_justification` 中引用已批准设计的完整 SHA。
 - **先校验二进制附件**。下载 PDF、DOCX 或图片后，用 shell 核对文件大小和文件头，例如用 `wc -c` 和 `od -An -tx1 -N8` 核对字节数及魔数（`%PDF-`、`PK`、PNG、JPEG）。完成校验后才调用读图或读文件工具，避免无效附件使会话报错。
+- **一命令一 AC**。每条必检命令对应一条独立的 `acceptance`，并填入该条的 `command`。多条必检命令须拆成多条 AC。
+- **绿灯按推荐自动推进**。常规流程动作不涉及业务逻辑、功能交互、架构、数据结构或生产环境时，按下列范围推进，无需发送 `Needs you`。
+  1. 将已确认方案的纯设计文档（`docs/plans/*.md`）提交到开发集成分支锁定基线 SHA。这次提交只包含设计文档。
+  2. 多任务默认单轨串行排队。可采用仅作用于本机仓库的无害 Git 传输参数。
+  3. 开发集成分支的 MR 已走完交付工作流、必检和独立 QA 均通过、候选与已验 SHA 一致且未触发红灯时，按依赖顺序用 `agent-workflow approve --merge --execute --run ID` 原子合并并按配置清理本单源分支。使用引擎入口，禁止手写合并脚本。若 `gitlab.auto_merge: false`，沿用人工合入后的收尾流程。
+  4. 无数据库 SQL 迁移或环境配置变更的常规批次，已获合后验证或批次授权时，自动推进测试验证环境实测，凭验收记录执行 `agent-workflow gitlab close` 并汇总汇报。
 - **黄灯可原地续跑**。仅因漏填 `test_diff_justification` 或漏列 1～2 个同契约测试文件而暂停时，总控先逐文件只读检查差异，确认符合已批准设计，无删除或替换测试、无新增 `skip`、`only` 或 `t.Skip`，无弱化断言，也不涉及金额、权限、租户、并发或迁移的高风险断言。仅补齐说明或增补遗漏路径，注明“总控按已批准设计复核，交独立 QA 二次校验”，再执行 `agent-workflow resume --run ID --redline-reviewed` 重新过完整静态门禁，最终合并汇报用一句话说明。
-- **红灯停下请示**。删除或替换测试，新增跳测或聚焦，疑似弱化断言或无法确认影响，变更业务口径或出现 `design_defect`，高风险核心断言偏离，合并 MR、改受保护分支、删分支、发布、使用未授权的付费模型，或返修预算耗尽，均须人工决定。
+  - 若仅因建单漏配一条已有白名单检查命令而使 QA 判为 `inconclusive`，补齐该命令及对应 AC，复用原候选 SHA 重跑验收，并在合并汇报中用一句话说明。
+- **红灯停下请示**。删除或替换测试、新增跳测或聚焦、疑似弱化断言或无法确认影响、高风险核心断言偏离、新需求首次定稿、变更业务口径、功能交互、接口契约或架构、出现 `design_defect`、新增或修改数据库表结构（SQL 迁移）、外部依赖或部署环境配置、未经授权合并生产或发布分支、改受保护分支（绿灯范围内已确认的纯设计文档除外）、删除非本单分支、发布生产环境、使用未授权的付费模型或返修预算耗尽，均须人工决定。
 - **请示只写三点**。① 用一句业务语言说明发生了什么。② 说明为何需要拍板及影响的业务或风险。③ 给出 A/B 两个选项并推荐其中一个。报错栈和文件清单留在诊断记录里。
 
 ## 5. 日常怎么用（T3 Code / Orca 对话 + 常用命令）
@@ -225,7 +233,7 @@ qa: { runtime: review, model: review-model, effort: medium }
 | 免胶水交付 / 已有候选换 QA 复验 / 队列领单 | `agent-workflow run delivery --plan-key KEY` / `agent-workflow reverify --run RUN_ID` / `agent-workflow gitlab next [--run [--drain]]` |
 | 实时查看脱敏运行日志 | `agent-workflow logs --run RUN_ID -f` |
 | 暂停 / 插话纠偏 / 续跑 | `agent-workflow pause --run RUN_ID` → `steer --run RUN_ID --message TEXT` → `resume --run RUN_ID` |
-| 取消运行或合前确认 | `agent-workflow cancel --run RUN_ID` / `agent-workflow approve --merge --run RUN_ID` |
+| 取消运行或合前确认 | `agent-workflow cancel --run RUN_ID` / `agent-workflow approve --merge [--execute] --run RUN_ID` |
 | 已配置环境验收的项目获授权后逐单关闭 | `agent-workflow gitlab close --plan-key KEY --evidence FILE` |
 
 ---

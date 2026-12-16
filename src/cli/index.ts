@@ -24,7 +24,7 @@ import { formatLegacyDoctorWarning, inspectLegacy, migrateCli } from './migrate.
 import { remoteCheck, runWorkflowCommand } from './workflows.js';
 import { gitlabCli } from './gitlab.js';
 import { roleCli } from './role.js';
-import { lifecycle } from './lifecycle.js';
+import { assertMergeExecuteOption, lifecycle } from './lifecycle.js';
 import { ops } from './ops.js';
 
 const usage = `agent-workflow --version
@@ -38,7 +38,7 @@ agent-workflow sync DIR [--dry-run]
 agent-workflow migrate --cleanup-legacy [--project DIR] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]
 agent-workflow gitlab bootstrap|next|branches|close [--project DIR] [--run [--drain]]
 agent-workflow approve [--request FILE] [--brief] [--issue IID (--preview | --issue-digest HEX)]
-agent-workflow approve --merge --run ID [--close]
+agent-workflow approve --merge [--execute] --run ID [--close]
 agent-workflow submit --run ID --commit SHA
 agent-workflow dispatch --once [--probe-qa] [--plan-key KEY | --recipe FILE] [--notes FILE] [--project DIR]
 agent-workflow run test --request FILE [--plan-key KEY | --recipe FILE]
@@ -334,6 +334,7 @@ async function run(argv: string[]): Promise<number> {
 }
 
 async function main([command, ...argv]: string[]): Promise<number> {
+  assertMergeExecuteOption(command, argv);
   if (command === '--version') { console.log(await frameworkVersion()); return 0; }
   if (!command || command === '--help') {
     console.log(usage);

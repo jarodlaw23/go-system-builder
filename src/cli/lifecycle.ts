@@ -12,12 +12,20 @@ import { type DeliveryInput, type DeliveryState, runDelivery, runSnapshot, sessi
 import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
 import { FileStateStore } from '../engine/store.js';
 import { assertCleanCandidate, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
-import { GitLabTaskBackend } from '../integrations/gitlab.js';
+import { GitLabHttpError, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertIsolatedWorktree, recoverOwnedWorktree } from '../integrations/worktree.js';
 import { finalizeOrcaRun } from '../integrations/orca.js';
 import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, requireQaProbe, resolveApprovedTask, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
+export function assertMergeExecuteOption(command: string | undefined, argv: string[]): void {
+  if ((command !== 'approve' || !argv.includes('--merge')) &&
+      argv.some(arg => arg === '--execute' || arg.startsWith('--execute='))) {
+    throw new Error('--execute is only supported by approve --merge');
+  }
+}
+
 export async function lifecycle(command: string, argv: string[]): Promise<number> {
+  assertMergeExecuteOption(command, argv);
   if (command !== 'resume' && argv.some(arg => arg === '--redline-reviewed' || arg.startsWith('--redline-reviewed='))) {
     throw new Error('--redline-reviewed is only supported by resume');
   }
@@ -25,7 +33,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
   const { values } = parseArgs({ args: argv, options: {
     project: { type: 'string' }, run: { type: 'string' }, once: { type: 'boolean' }, 'plan-key': { type: 'string' },
     request: { type: 'string' }, notes: { type: 'string' }, recipe: { type: 'string' },
-    commit: { type: 'string' }, to: { type: 'string' }, merge: { type: 'boolean' }, close: { type: 'boolean' },
+    commit: { type: 'string' }, to: { type: 'string' }, merge: { type: 'boolean' }, close: { type: 'boolean' }, execute: { type: 'boolean' },
     global: { type: 'string' }, override: { type: 'string' }, 'probe-qa': { type: 'boolean' }, 'redline-reviewed': { type: 'boolean' },
   } });
   const repo = await realpath(resolve(values.project ?? '.')), store = new FileStateStore(repo);
@@ -218,6 +226,9 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
 
   const saved = await savedRecipe(repo, runId);
   const { config, config_hash } = await configured();
+  if (values.execute && config.gitlab?.auto_merge === false) {
+    throw new Error('Automated GitLab merge is disabled by project configuration');
+  }
   if (saved.configHash !== config_hash) {
     throw new Error('Run configuration changed. Restore the original project, --global and --override settings on the owning dispatcher. ' +
       'For a different configuration start a new run with fresh QA evidence.');
@@ -229,6 +240,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       if (state.stage !== 'Done' && state.stage !== 'AwaitingMerge') throw new Error('An independent QA pass is required');
       const { planKey, mrIid, baseSha } = saved.recipe;
       const gitlab = backend instanceof GitLabTaskBackend ? backend : undefined;
+      if (values.execute && !gitlab) throw new Error('--execute requires a GitLab merge request');
       const entry = await gitlab?.getEntry(planKey);
       const approved = gitlab ? entry : await backend.get(planKey);
       const manifest = await store.readArtifact(runId, 'delivery-input.json');
@@ -238,7 +250,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         throw new Error('Merge no longer matches the approved task');
       }
       if (gitlab && !mrIid) throw new Error('A GitLab MR IID is required to confirm a merge');
-      const mr = gitlab && mrIid ? await gitlab.getMergeRequestStatus(mrIid) : undefined;
+      let mr = gitlab && mrIid ? await gitlab.getMergeRequestStatus(mrIid) : undefined;
       const route = entry?.routing;
       const finalTarget = config.gitlab?.target_branch ?? saved.recipe.finalTargetBranch ?? route?.final_target_branch ??
         saved.recipe.targetBranch ?? route?.target_branch;
@@ -263,8 +275,8 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         console.log(JSON.stringify(state));
         return state.exitCode;
       }
-      const live = mr?.headSha ?? await (await deliveryRecipe(repo, config, saved.recipe)).actions.mergeHead(state.candidateSha, runId);
-      const stage = mergeHeadGate(live, state.passedQaSha).status === 'passed' ? 'Done' : 'StaticGating';
+      let live = mr?.headSha ?? await (await deliveryRecipe(repo, config, saved.recipe)).actions.mergeHead(state.candidateSha, runId);
+      let stage: 'Done' | 'StaticGating' = mergeHeadGate(live, state.passedQaSha).status === 'passed' ? 'Done' : 'StaticGating';
       if (stage === 'Done' && gitlab && mr && mrIid) {
         const parents = await gitlab.assertDependenciesMerged(planKey);
         await gitlab.assertReady(planKey);
@@ -276,10 +288,34 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         if (mr.state !== 'merged') {
           if (mr.state !== 'opened') throw new Error('The GitLab MR is neither open nor merged');
           if (wrongTarget) await gitlab.retargetMergeRequest(mrIid, finalTarget!);
-          console.log(JSON.stringify({ ...state, merge_check: 'ready_to_merge', mr_state: mr.state,
-            ...(wrongTarget ? { retargeted_to: finalTarget } : {}),
-            message: 'Confirm the run again after the MR is merged in GitLab.' }));
-          return 0;
+          if (!values.execute) {
+            console.log(JSON.stringify({ ...state, merge_check: 'ready_to_merge', mr_state: mr.state,
+              ...(wrongTarget ? { retargeted_to: finalTarget } : {}),
+              message: 'Confirm the run again after the MR is merged in GitLab.' }));
+            return 0;
+          }
+          if (wrongTarget) mr = await gitlab.getMergeRequestStatus(mrIid);
+          if (mr.targetBranch !== finalTarget) throw new Error('The GitLab MR does not target the intended branch');
+          const expectedHeadSha = state.passedQaSha;
+          try {
+            mr = await lease.fenced(() => gitlab.mergeMergeRequest(mrIid, { expectedHeadSha }));
+          } catch (error) {
+            if (!(error instanceof GitLabHttpError)) throw error;
+            if (error.status === 409) {
+              const latest = await gitlab.getMergeRequestStatus(mrIid);
+              if (mergeHeadGate(latest.headSha, expectedHeadSha).status === 'stale') {
+                live = latest.headSha;
+                stage = 'StaticGating';
+              }
+            }
+            if (stage !== 'StaticGating') throw new Error(`GitLab refused to merge MR !${mrIid} (HTTP ${error.status})`);
+          }
+          if (stage === 'Done') {
+            if (mr.state !== 'merged') throw new Error(`GitLab MR !${mrIid} is not merged yet (state: ${mr.state})`);
+            if (mr.headSha !== expectedHeadSha || mr.targetBranch !== finalTarget) {
+              throw new Error('The GitLab MR no longer confirms the recorded merge');
+            }
+          }
         }
       }
       const next = transition(state, stage, { action: stage === 'Done' ? 'merge' : 'stale', mrHeadSha: live });

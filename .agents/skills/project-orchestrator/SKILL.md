@@ -14,7 +14,7 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 **四条铁律**：
 - 严禁亲自修改正式业务代码（含 `web/src/` 共享组件库）或正式测试替代开发任务，所有实现与修复必须经 `agent-workflow` 在隔离 Worktree 中完成；设计期仅允许按 `project-design` 与项目原型规范在设计文档及原型草稿路径（如 `docs/plans/`、`docs/design/prototypes/`、`web/prototypes/`）内迭代方案与原型，无需为纯原型草稿建交付单。
 - 严禁亲自替代独立 QA 判定 `passed`，严禁手改 `.agent-runtime/`。
-- 执行审批、交付、暂停、纠偏、续跑、取消或合前确认须获用户明确确认。下文黄灯规则授权的原地续跑是例外。合并 MR 须获人工授权。
+- 执行审批、交付、暂停、纠偏、续跑、取消或合前确认须获用户明确确认。下文绿灯和黄灯已授权的动作可直接推进。其余 MR 合并须获人工授权。
 - 严禁在配置或提问中写入/暴露明文 Token 或密码，GitLab 凭据一律通过 `token_env` 环境变量名引用。
 
 ## 1. 初始化与简写选型
@@ -41,8 +41,15 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 
 - **建单前检索测试**。改动既有业务逻辑、编号、文件名、文案、响应头或旧测试前，先用 `rg` 或 `git grep` 全仓检索受影响的测试，将文件列入 `write_paths`，并在 `test_diff_justification` 中引用已批准设计的完整 SHA。
 - **先校验二进制附件**。下载 PDF、DOCX 或图片后，用 shell 核对文件大小和文件头，例如用 `wc -c` 和 `od -An -tx1 -N8` 核对字节数及魔数（`%PDF-`、`PK`、PNG、JPEG）。完成校验后才调用读图或读文件工具，避免无效附件使会话报错。
+- **一命令一 AC**。每条必检命令对应一条独立的 `acceptance`，并填入该条的 `command`。多条必检命令须拆成多条 AC。
+- **绿灯按推荐自动推进**。常规流程动作不涉及业务逻辑、功能交互、架构、数据结构或生产环境时，按下列范围推进，无需发送 `Needs you`。
+  1. 将已确认方案的纯设计文档（`docs/plans/*.md`）提交到开发集成分支锁定基线 SHA。这次提交只包含设计文档。
+  2. 多任务默认单轨串行排队。可采用仅作用于本机仓库的无害 Git 传输参数。
+  3. 开发集成分支的 MR 已走完交付工作流、必检和独立 QA 均通过、候选与已验 SHA 一致且未触发红灯时，按依赖顺序用 `agent-workflow approve --merge --execute --run ID` 原子合并并按配置清理本单源分支。使用引擎入口，禁止手写合并脚本。若 `gitlab.auto_merge: false`，沿用人工合入后的收尾流程。
+  4. 无数据库 SQL 迁移或环境配置变更的常规批次，已获合后验证或批次授权时，自动推进测试验证环境实测，凭验收记录执行 `agent-workflow gitlab close` 并汇总汇报。
 - **黄灯可原地续跑**。仅因漏填 `test_diff_justification` 或漏列 1～2 个同契约测试文件而暂停时，总控先逐文件只读检查差异，确认符合已批准设计，无删除或替换测试、无新增 `skip`、`only` 或 `t.Skip`，无弱化断言，也不涉及金额、权限、租户、并发或迁移的高风险断言。仅补齐说明或增补遗漏路径，注明“总控按已批准设计复核，交独立 QA 二次校验”，再执行 `agent-workflow resume --run ID --redline-reviewed` 重新过完整静态门禁，最终合并汇报用一句话说明。
-- **红灯停下请示**。删除或替换测试，新增跳测或聚焦，疑似弱化断言或无法确认影响，变更业务口径或出现 `design_defect`，高风险核心断言偏离，合并 MR、改受保护分支、删分支、发布、使用未授权的付费模型，或返修预算耗尽，均须人工决定。
+  - 若仅因建单漏配一条已有白名单检查命令而使 QA 判为 `inconclusive`，补齐该命令及对应 AC，复用原候选 SHA 重跑验收，并在合并汇报中用一句话说明。
+- **红灯停下请示**。删除或替换测试、新增跳测或聚焦、疑似弱化断言或无法确认影响、高风险核心断言偏离、新需求首次定稿、变更业务口径、功能交互、接口契约或架构、出现 `design_defect`、新增或修改数据库表结构（SQL 迁移）、外部依赖或部署环境配置、未经授权合并生产或发布分支、改受保护分支（绿灯范围内已确认的纯设计文档除外）、删除非本单分支、发布生产环境、使用未授权的付费模型或返修预算耗尽，均须人工决定。
 - **请示只写三点**。① 用一句业务语言说明发生了什么。② 说明为何需要拍板及影响的业务或风险。③ 给出 A/B 两个选项并推荐其中一个。报错栈和文件清单留在诊断记录里。
 
 ## 3. 双主路径自动分流与闭环
@@ -55,11 +62,11 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
    - 当用户提出“这里有个 bug / XX 报错”时，先只读定位根因与最小修复范围；若未命中金额/权限/并发等高风险词，**跳过重型设计仪式**，说明复现、根因、保留行为、写入与禁改范围及执行选型，请用户确认；
    - 获确认后登记 `depth: "bug_fix"` 的 `.workflow/design.json`（无需另写 `delivery.json`），执行 `agent-workflow approve` 与 `agent-workflow run delivery --plan-key <KEY>` 完成隔离修复与独立复验并汇报。
 3. **异步派单与运行介入**：
-   - 通过 GitLab Issue `/agent test` 异步触发独立验收时，直接执行 `agent-workflow dispatch --once --plan-key <KEY>`（免手写 `delivery.json`）；用户点名的会议需求先按编号核对原文、范围与验收，按[原单接入说明](../../references/gitlab-and-remote-ci.md)处理。同一份已确认设计拆为多个关联切片时，默认按本次批准的 `plan_key` 依赖顺序连续调用 `run delivery --plan-key <KEY>` 堆叠交付（前序切片通过 QA 达 `AwaitingMerge` 后直接续跑本组下一切片，中途不催合 MR；仅当某切片受阻暂停，或本组全部切片均达 `AwaitingMerge` 时才集中汇报整组 MR 请用户一次性确认并按序合入），且不得触碰看板中其他无关待办工单。仅在获得全队列授权、按看板排序自动领单时，才使用 `agent-workflow gitlab next [--role dev|qa] [--run [--drain]]`（默认支持基于上游 `stage:ready-merge` 分支连续交付堆叠 MR，合前由 `approve --merge` 强制按上游到下游顺序校验合并与自动 retarget，需要禁止叠单时可在 `gitlab` 下设 `stack_on_ready_merge: false`）；
+   - 通过 GitLab Issue `/agent test` 异步触发独立验收时，直接执行 `agent-workflow dispatch --once --plan-key <KEY>`（免手写 `delivery.json`）；用户点名的会议需求先按编号核对原文、范围与验收，按[原单接入说明](../../references/gitlab-and-remote-ci.md)处理。同一份已确认设计拆为多个关联切片时，默认按本次批准的 `plan_key` 依赖顺序连续调用 `run delivery --plan-key <KEY>` 堆叠交付（前序切片通过 QA 达 `AwaitingMerge` 后直接续跑本组下一切片，中途不催合 MR；仅当某切片受阻暂停，或本组全部切片均达 `AwaitingMerge` 时才集中汇报整组 MR 并按分级授权处理），且不得触碰看板中其他无关待办工单。仅在获得全队列授权、按看板排序自动领单时，才使用 `agent-workflow gitlab next [--role dev|qa] [--run [--drain]]`（默认支持基于上游 `stage:ready-merge` 分支连续交付堆叠 MR，合前由 `approve --merge` 强制按上游到下游顺序校验合并与自动 retarget，需要禁止叠单时可在 `gitlab` 下设 `stack_on_ready_merge: false`）；
    - 用户询问进度、要求暂停、插话改思路、续跑或取消时，转译调用 `agent-workflow runs` / `status` / `logs -f` / `pause` / `steer` / `resume` / `cancel`（参照 [运行操作](../project-ops/SKILL.md)，变更状态前先一句话确认）。
 4. **合前确认与收尾**：
    - 只读核对 `status`、`run-summary.md` 与 `git diff --stat`。跨工作区只摘录“交接快照”一行。接手时按原计划、MR 和 Issue 回复核对实际运行状态、最新候选与独立 QA。当前仓未查到时说明查询范围，不能推断从未运行。未绑定的本地记录不能代替 GitLab 合前确认。
-   - 获用户明确同意后执行 `agent-workflow approve --merge --run ID`。GitLab 模式等待网页人工合并 MR 后，再执行同一命令收尾。可用 `gitlab branches` 只读盘点短分支。
+   - 绿灯 MR 按上文规则执行合并。走人工合入流程时，获用户明确同意后执行 `agent-workflow approve --merge --run ID`，在 GitLab 网页合入后再执行同一命令收尾。可用 `gitlab branches` 只读盘点短分支。
    - 配置了 `post_merge_stage` 时，合入后仍待环境验证。按[环境验收说明](../../references/gitlab-and-remote-ci.md#deployment-evidence)整理同批实测记录，经授权用 `agent-workflow gitlab close --plan-key KEY --evidence FILE` 逐单关单。缺证或未通过的保留待验。
    - 仅在交付经历返修或合后环境实测发现真实问题时，收尾附一句“要把这次问题沉淀为硬测试或一页经验吗？”未回复就跳过。用户确认后用 `project-compound` 处理。个人与运维习惯记入 `MEMORY.md`，团队共享业务不变量优先固化为硬约束，判断类经验放在 `docs/solutions/`。
 
