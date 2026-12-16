@@ -33,6 +33,8 @@
 
 [fw-v0.4.15](../plans/fw-v0.4.15.md) 对大型单体仓库的 `testRepairPaths` 做有界化压缩（当同包存量测试文件超过阈值时，优先列出本单 `baseSha..head` 已改动的测试文件并折叠为目录级同包测试通配项，同时支持尚无测试的新包目录创建首个测试文件，提交后仍由 `checkStaticDelta` 逐文件执行硬写域校验），在 `workflows.ts` 裁剪信封时优先折叠超长 `allowed_paths` 以保护 `failure_dossier`，并将敏感信息报错与 64 KiB 体积上限报错精确拆分。
 
+[fw-v0.4.16](../plans/fw-v0.4.16.md) 消除长耗时实跑中的 4 类确定性摩擦：① QA 身份漂移逐字段报错，同步只读 QA 在 `request_id`/`build_id` 匹配时自动规范化 `tested_commit` 1～2 位抄写偏差或 `>=7` 位合法前缀并写入 transcript；② 新增 `resume --redline-reviewed`，支持 `PausedRedline` 在仅更新 `test_diff_justification` 或严格扩充 `write_paths` 时原地续跑并重跑完整静态门禁；③ `pushCandidateBranch` 对瞬时网络/5xx 退避重试，0 改动返修透传脱敏 `handoff.summary` 且不覆盖既有交接文件，重复缓存检查遥测按四元组去重；④ 在 Bot 模板与说明书沉淀建单前 grep、二进制魔数校验、红/黄灯分级授权与三点人话请示模板。
+
 ## v3.0 及 ADR-002 历史基线
 
 > **当前架构演进增补（相对下方 v3.0 终审基线，详见 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)）**：

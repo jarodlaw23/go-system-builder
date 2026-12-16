@@ -58,3 +58,9 @@
 - **AC2（必选 · `fixed-e2e`）**：`agent-workflow resume --run ID --redline-reviewed` 在 `PausedRedline` 状态下允许仅增补 `write_paths` 与/或更新 `test_diff_justification` 的原地续跑并刷新 `delivery-input.json`，保留原 `edit-handoff-<sha>.json` 且重新执行 `checkStaticDelta`（删测与 `skip`/`only` 仍被 `exit 2` 拦截）；未传 `--redline-reviewed` 或越权修改 `approval`/`forbidden_paths`/`acceptance`/`configHash` 或缩减 `write_paths` 时严格拒绝；非 `resume` 命令传入 `--redline-reviewed` 报错。
 - **AC3（必选 · `fixed-e2e`）**：`pushCandidateBranch` 对瞬时 5xx/断连按 `retryDelaysMs` 重试后成功，对非瞬时错误不重试且仍拒绝受保护分支；`edit` 在 `fix` 阶段返回 `completed:false` + `blocked_reason` 时报 `Fix blocked: ...`，返回 0 改动时抛出含 `handoff.summary` 的 `Fix must produce a new candidate SHA: ...` 且不覆写既有 `edit-handoff-<sha>.json`；`recordTelemetry` 对同 `stage`/`commandId`/`evidenceRef`/`exitCode` 的重复检查记录去重。
 - **AC4（必选 · `self-check` & `fixed-e2e`）**：`templates/orca/bot-soul.md`、`.agents/skills/project-orchestrator/SKILL.md`、`docs/guides/orca-bot-playbook.md`、`README.md` 与 `docs/README.md` 已更新（含前置 grep、二进制魔数校验、红/黄灯分级授权、三点人话汇报模板，零项目/内网/禁用词硬编码）；版本升至 `0.4.16-rc.1`；`npm run build` 与全量 `npm test` 全部通过且无删测或弱化断言。
+
+## 实施与验收记录
+
+- **交付与独立验收**：基于基线 `8de573c`，由锁定调度器（`fw-v0.4.15-rc.1`）在隔离工作树完成开发（`gpt-6.2-sol`，候选 `bf5305a`）与严格只读独立 QA（`claude` / `glm-5.4`，仅暴露 `Read/Glob/Grep`），首轮零返修通过（`AwaitingMerge` / `qa: "passed"`）。期间因 `tests/workflow-ux.test.ts` 扩展共享 `fixture` 桩分支触发 `PausedRedline`，总控只读逐行核对确认零删测、零 `skip/only`、零改弱既有断言后，按黄灯规程补齐锚定 `e905b69` 的 `test_diff_justification`（注明“总控按已批准设计复核，交独立 QA 二次校验”）并复用原候选提交交由独立 QA 二次校验通过。
+- **回归验证**：`npm run build` 与全量 `npm test` 通过（238 项中 237 项通过、0 失败、1 项默认跳过的 opt-in 真实 CLI 冒烟）。
+- **后续可选加固项（QA 残留提示）**：① 在引擎侧进一步约束 `--redline-reviewed` 新增的 `write_paths` 仅限测试路径并在 `events.jsonl` 记录复审审计标记；② 仅漏列新增测试文件而未改旧断言时（`exit 1` `Paused(StaticGating)`）当前仍需取消旧 Run 补齐后复用候选 SHA，后续可按需扩展原地续跑。

@@ -17,8 +17,8 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
-| `fw-v0.4.16-rc.1` | QA 身份差异明细和轻微 SHA 抄写纠正，复审后原地续跑，推送退避重试，返修原因和检查遥测 | 原地续跑沿用原运行与候选并重跑完整静态门禁。总控执行红黄灯授权 | [设计与验收](plans/fw-v0.4.16.md) · 本地候选 |
-| `fw-v0.4.15-rc.1` | 大型仓库优先提示本单改动的同包测试，支持为新包补首个测试，分别报告阶段信封的敏感数据与体积超限 | 路径提示优先压缩以保留失败证据，静态门禁仍按 Git 差异逐文件校验 | [决策与复验](plans/fw-v0.4.15.md) · 本地候选 |
+| `fw-v0.4.16-rc.1`，起点 `8de573c`，发布 `bf5305a` | QA 身份差异明细和轻微 SHA 抄写纠正，复审后原地续跑，推送退避重试，返修原因和检查遥测 | 原地续跑沿用原运行与候选并重跑完整静态门禁。总控执行红黄灯授权 | [设计与验收](plans/fw-v0.4.16.md) · 已发布候选标签 |
+| `fw-v0.4.15-rc.1`，起点 `c646af7`，发布 `8de573c` | 大型仓库优先提示本单改动的同包测试，支持为新包补首个测试，分别报告阶段信封的敏感数据与体积超限 | 路径提示优先压缩以保留失败证据，静态门禁仍按 Git 差异逐文件校验 | [决策与复验](plans/fw-v0.4.15.md) · 已发布候选标签 |
 | `fw-v0.4.14-rc.1`，起点 `2434bd7`，发布 `054dadd` | `config_dir` 多后端隔离（Claude 多后端与原生 Codex/ZCode 共存）、`agy` 只读无头修复、内置默认精简配置、`remote-checks/` 独立落盘、同方案多切片连续堆叠规约与文档分类归整 | 沿用既有分层与状态机；新增可选 `RuntimeSpec.config_dir`、内置角色默认值及 `.agent-runtime/remote-checks/`（读取兼容旧路径） | [决策与复验](plans/fw-v0.4.14.md) · [5 分钟上手](guides/getting-started.md) · [Bot 说明书](guides/orca-bot-playbook.md) · [进阶配置](guides/advanced-reference.md) · 已发布候选标签 |
 | `fw-v0.4.13-rc.1`，起点 `4cbe6a4`，验收 `fce1161` | 托管角色覆盖与 `role` 统一切换、授权 `reverify`、远端前 `--probe-qa`、告警误判修复、轻量 Effort/Token 遥测与精简 MR 摘要 | 沿用既有配置加载与指纹校验，新增项目私有 `.agent-runtime/overrides/`，不新增第二套配置层或状态 | [决策与复验](plans/fw-v0.4.13.md) · [安装与切换](../README.md) · [进阶配置](guides/advanced-reference.md) · 已发布候选标签 |
 | `fw-v0.4.12-rc.1`，起点 `bd5377c`，发布 `4cbe6a4` | Codex 强度、按需 QA 探测、复用会议原单与 MR 验收摘要 | 沿用既有阶段，CI 可校验验证版本并关联截图，初始化和审批精简 | [决策与复验](plans/fw-v0.4.12.md) · [原单接入](guides/advanced-reference.md#issue-intake) · [验证版本与截图](guides/advanced-reference.md#ci-identity) · 已发布候选标签 |
