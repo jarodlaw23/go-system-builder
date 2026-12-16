@@ -50,3 +50,9 @@
 
 - **AC1（必选 · `fixed-e2e`）**：`src/cli/workflows.ts` 生成的 MR 描述以 `## 合前说明` 普通列表替代原 `- [ ]` 复选框（不含 `/^\s*-\s*\[[ xX]\]/m`），保留 `Refs #<id>` 且不含 `Closes #`；默认配置显示 `默认合并后删除源分支`，`remove_source_branch: false` 时显示 `默认合并后保留源分支` 且 `ensureMergeRequest` 传参保持一致；`templates/gitlab/handoff-mr.md` 同步为 `## 合前说明` 且不含 Markdown 任务复选框。
 - **AC2（必选 · `self-check` & `fixed-e2e`）**：版本号升至 `0.4.17-rc.1`，`README.md` 与 `docs/README.md` 同步且无任何项目/内网/敏感硬编码；`npm run build` 与全量 `npm test` 通过且无删测或弱化断言。
+
+## 实施与验收记录
+
+- **交付与独立验收**：基于基线 `4216fa3`（设计锁 `9d85920`），由锁定调度器（`fw-v0.4.16-rc.1`，运行 `483dc2c1-7aaf-48c7-9451-a031ca0e2b79`）在隔离工作树完成开发（`gpt-6.2-sol`，候选 `6f7317f`）与严格只读独立 QA（`claude` / `glm-5.4`，仅暴露 `Read/Glob/Grep`），首轮零返修通过（`AwaitingMerge` → `Done` / `qa: "passed"`）。
+- **回归验证**：锁定 `self-check`（`npm run build`）与 `fixed-e2e`（`npm run build && npm test`）均退出 `0`（239 项中 238 项通过、0 失败、1 项默认跳过的 opt-in 真实 CLI 冒烟）。
+- **边界说明**：未修改 GitLab 项目合并保护设置，未新增讨论线程锁；存量已合并或未再交付的 MR 不会回填，仅新创建或后续重新交付的 MR 采用 `## 合前说明`。
