@@ -26,6 +26,7 @@ type MrNote = { id: number; iid: number; body: string; author: { id: number } };
 async function harness(t: TestContext, options: {
   mrNotes?: MrNote[]; screenshotJobs?: string[]; userUnavailable?: boolean;
   offlineDuringFix?: boolean; preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean; stackOnReadyMerge?: boolean;
+  removeSourceBranch?: boolean;
   deployment?: { job: Record<string, unknown>; ancestors: string[] };
 } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'gitlab-automr-')));
@@ -185,7 +186,7 @@ async function harness(t: TestContext, options: {
       const iid = mrs.length + 1;
       const mr = {
         iid, title: input.title, description: input.description, source_branch: input.source_branch,
-        target_branch: input.target_branch, state: 'opened', remove_source_branch: Boolean(input.remove_source_branch),
+        target_branch: input.target_branch, state: 'opened', remove_source_branch: input.remove_source_branch,
         web_url: `http://127.0.0.1/team/demo/-/merge_requests/${iid}`,
       };
       mrs.push(mr);
@@ -222,6 +223,7 @@ async function harness(t: TestContext, options: {
     ...(options.postMergeStage ? { post_merge_stage: options.postMergeStage as `stage:${string}` } : {}),
     ...(options.requireDiffHost ? { require_different_host: true } : {}),
     ...(options.stackOnReadyMerge !== undefined ? { stack_on_ready_merge: options.stackOnReadyMerge } : {}),
+    ...(options.removeSourceBranch !== undefined ? { remove_source_branch: options.removeSourceBranch } : {}),
   };
 
   const agentScript = join(root, 'agent.mjs');
@@ -299,6 +301,12 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
   return { root, remoteDir, repo, git, baseSha, gitlab, writes, labels, boards, issues, notes, mrs, configPath, runCli };
 }
 
+test('GitLab handoff template uses plain pre-merge notes', async () => {
+  const template = await readFile(new URL('../templates/gitlab/handoff-mr.md', import.meta.url), 'utf8');
+  assert.match(template, /^## 合前说明$/m);
+  assert.doesNotMatch(template, /^\s*-\s*\[[ xX]\]/m);
+});
+
 test('gitlab bootstrap creates color labels, upgrades bare #6699cc labels, populates single board, and is idempotent', async t => {
   const h = await harness(t, { preSeedBoard: true, postMergeStage: 'stage:verify-staging' });
   const logs: string[] = [];
@@ -358,6 +366,10 @@ test('GitLab delivery without mrIid auto-pushes branch, creates Refs MR, handles
   assert.equal(h.mrs[0].remove_source_branch, true);
   assert.match(h.mrs[0].description, /Refs #1/);
   assert.doesNotMatch(h.mrs[0].description, /Closes #1/i);
+  assert.match(h.mrs[0].description, /^## 合前说明$/m);
+  assert.doesNotMatch(h.mrs[0].description, /^\s*-\s*\[[ xX]\]/m);
+  assert.doesNotMatch(h.mrs[0].description, /Closes #/i);
+  assert.match(h.mrs[0].description, /默认合并后删除源分支/);
   assert.match(h.mrs[0].description, /修正收据显示。只读用户不可录入，重开收据验证。/);
   assert.doesNotMatch(h.mrs[0].description, /录入后显示收据|\/close|Closes #7|\/Users\/private|fictional-long-token/);
   assert.match(h.mrs[0].description, new RegExp(h.baseSha));
@@ -642,7 +654,7 @@ test('protected branch push is refused, require_different_host blocks same-host 
 });
 
 test('GitLab cross-machine SSOT, board next prioritization, classification labels, and zero-glue --plan-key delivery', async t => {
-  const h = await harness(t);
+  const h = await harness(t, { removeSourceBranch: false });
   const b1 = {
     plan_key: 'KAN-01', depth: 'feature' as const, priority: 'p2' as const, risks: [], depends_on: [],
     write_paths: ['src/app.txt'], acceptance: [{ id: 'AC-1', description: 'Fix app', required: true }],
@@ -685,6 +697,13 @@ test('GitLab cross-machine SSOT, board next prioritization, classification label
   assert.equal(state.qa, 'passed');
   assert.ok(h.issues[1].labels.includes('type:fix') && h.issues[1].labels.includes('prio:p0') && h.issues[1].labels.includes('stage:ready-merge'));
   assert.match(h.issues[1].description, /- \[x\] \*\*AC-1\*\*/);
+  assert.equal(h.mrs.length, 1);
+  assert.equal(h.mrs[0].remove_source_branch, false);
+  assert.match(h.mrs[0].description, /^## 合前说明$/m);
+  assert.doesNotMatch(h.mrs[0].description, /^\s*-\s*\[[ xX]\]/m);
+  assert.match(h.mrs[0].description, /Refs #2/);
+  assert.doesNotMatch(h.mrs[0].description, /Closes #/i);
+  assert.match(h.mrs[0].description, /默认合并后保留源分支/);
 
   // Zero-glue dispatch --once --plan-key without delivery.json
   h.notes.push({

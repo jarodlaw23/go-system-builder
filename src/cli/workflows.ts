@@ -766,9 +766,9 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
           ...(stack ? [`- **堆叠上游**：\`${stack.parentPlanKey}\`${stack.parentMrIid ? ` (!${stack.parentMrIid})` : ''} · \`${stack.baseBranch}\`（须先合并上游 MR 再合本单）`] : []),
           `- **开发端 / 请求模型**：\`${hostTag}\` (${devHost}) / \`${devModelStr}\``,
           '', '## 自测与检查', `- 自测命令 \`${recipe.selfCheckCommand}\` (\`${selfCmdLine}\`) → \`PASS\``,
-          '', '## 合前检查（维护人确认）',
-          '- [ ] MR 最新提交 SHA 与独立测试报告 `PASS` 的 `candidate_sha` 完全一致',
-          '- [ ] 确认合并后' + (config.gitlab?.remove_source_branch === false ? '保留' : '删除') + '源分支，按项目流程完成验收',
+          '', '## 合前说明',
+          '- **SHA 与 QA 核对**：由 `agent-workflow approve --merge` 在合并前自动校验 MR 最新提交 SHA 与独立测试报告 `PASS` 的 `candidate_sha` 一致（若有新提交将自动标 `stale` 并退回重验）。',
+          `- **源分支与验收**：默认合并后${config.gitlab?.remove_source_branch === false ? '保留' : '删除'}源分支，合并后按项目流程完成验收；实时 QA 结论见下方评论区。`,
         ].join('\n');
         const mr = await backend.ensureMergeRequest({
           issueIid: approved.id, sourceBranch: branchName, targetBranch,

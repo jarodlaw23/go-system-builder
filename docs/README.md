@@ -9,7 +9,7 @@
 | `docs/guides/`（说明书与教程） | 新接入同事、项目维护人、日常使用者 | [5 分钟上手教程](guides/getting-started.md) · [Orca Bot 日常使用说明书](guides/orca-bot-playbook.md) · [老项目迁移手册](guides/migration-from-legacy.md) · [进阶与底层参考手册](guides/advanced-reference.md) |
 | `docs/architecture/`（现行架构） | 框架维护人、架构审查 | [通用多 Agent 框架架构蓝图](architecture/framework-blueprint.md) |
 | `docs/decisions/`（架构决策 ADR） | 框架维护人、设计追溯 | [ADR-001 核心决策](decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](decisions/ADR-002-ux-and-runtime-evolutions.md) |
-| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.16` 版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
+| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.17` 版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
 
 ---
 
@@ -17,6 +17,7 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
+| `fw-v0.4.17-rc.1` | 自动生成的 MR 描述和交接模板改用「合前说明」普通列表，消除虚假的未完成任务计数 | 沿用现有合并前 SHA 校验和源分支配置 | [设计与验收](plans/fw-v0.4.17.md) · 本地候选 |
 | `fw-v0.4.16-rc.1`，起点 `8de573c`，发布 `bf5305a` | QA 身份差异明细和轻微 SHA 抄写纠正，复审后原地续跑，推送退避重试，返修原因和检查遥测 | 原地续跑沿用原运行与候选并重跑完整静态门禁。总控执行红黄灯授权 | [设计与验收](plans/fw-v0.4.16.md) · 已发布候选标签 |
 | `fw-v0.4.15-rc.1`，起点 `c646af7`，发布 `8de573c` | 大型仓库优先提示本单改动的同包测试，支持为新包补首个测试，分别报告阶段信封的敏感数据与体积超限 | 路径提示优先压缩以保留失败证据，静态门禁仍按 Git 差异逐文件校验 | [决策与复验](plans/fw-v0.4.15.md) · 已发布候选标签 |
 | `fw-v0.4.14-rc.1`，起点 `2434bd7`，发布 `054dadd` | `config_dir` 多后端隔离（Claude 多后端与原生 Codex/ZCode 共存）、`agy` 只读无头修复、内置默认精简配置、`remote-checks/` 独立落盘、同方案多切片连续堆叠规约与文档分类归整 | 沿用既有分层与状态机；新增可选 `RuntimeSpec.config_dir`、内置角色默认值及 `.agent-runtime/remote-checks/`（读取兼容旧路径） | [决策与复验](plans/fw-v0.4.14.md) · [5 分钟上手](guides/getting-started.md) · [Bot 说明书](guides/orca-bot-playbook.md) · [进阶配置](guides/advanced-reference.md) · 已发布候选标签 |

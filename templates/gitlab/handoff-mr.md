@@ -12,7 +12,6 @@ Refs #<Issue 编号>
 ## 自测与检查
 - 自测命令 `<selfCheckCommand>` → `PASS`
 
-## 合前检查（维护人确认）
-- [ ] MR 最新提交 SHA 与独立测试报告 `PASS` 的 `candidate_sha` 完全一致
-- [ ] 若合入更新触发了新提交，旧 QA 结论自动标 `stale` 并按新 SHA 复验
-- [ ] 合并时保持勾选 **Delete source branch**；禁止写 `Closes #`，统一通过验收清单闭环
+## 合前说明
+- **SHA 与 QA 核对**：由 `agent-workflow approve --merge` 在合并前自动校验 MR 最新提交 SHA 与独立测试报告 `PASS` 的 `candidate_sha` 一致；若合入更新触发了新提交，旧 QA 结论自动标 `stale` 并按新 SHA 复验。
+- **源分支与关单**：默认按项目配置决定合并后是否删除源分支（可在合并页面调整）；禁止写 `Closes #`，统一通过项目验收流程闭环。
