@@ -66,6 +66,7 @@ export interface DeliveryInput {
   signal?: AbortSignal; requestId?: string; configHash?: string; recipe?: object; backend?: TaskBackend;
   resumeStage?: PauseSource | 'ReadyForDev'; recoverUnstarted?: boolean;
   overrideSnapshot?: Record<string, unknown>; reverify?: boolean;
+  redlineReviewed?: boolean;
 }
 export interface DeliveryState {
   runId: string; candidateSha: string; stage: DeliveryStage; history: DeliveryStage[];
@@ -200,6 +201,19 @@ function receiptOutput(result: ExecutionResult): string {
 
 function safeLine(value: string): string {
   return redactText(value, environmentSecrets()).replace(/[\r\n]+/g, ' ').slice(0, 1024);
+}
+
+function reviewedManifestChange(old: string | undefined, manifest: string): boolean {
+  if (!old) return false;
+  const { task: before, ...locked } = JSON.parse(old);
+  const { task: after, ...current } = JSON.parse(manifest);
+  if (!before || !isDeepStrictEqual(locked, current)) return false;
+  const { test_diff_justification: oldReason, write_paths: oldPaths, ...oldTask } = before as TaskSpec;
+  const { test_diff_justification: newReason, write_paths: newPaths, ...newTask } = after as TaskSpec;
+  if (!Array.isArray(oldPaths) || !isDeepStrictEqual(oldTask, newTask)) return false;
+  const expanded = new Set(newPaths);
+  return oldPaths.every(path => expanded.has(path)) &&
+    (!isDeepStrictEqual(oldReason, newReason) || expanded.size > new Set(oldPaths).size);
 }
 // Nested JSON escapes quotes in masked values. Keep the placeholder without its credential label.
 const promptNote = (text: string) => text.replace(/\b[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*"\[REDACTED\]"/gi, '[REDACTED]');
@@ -424,18 +438,27 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     if (input.candidateSha === previous.candidateSha) throw new Error('Submit requires a new candidate SHA');
   }
   const revisedDesign = previous?.stage === 'PausedDesign' && resume === 'ReadyForDev';
+  const redlineResume = previous?.stage === 'PausedRedline' && resume === 'StaticGating' && input.candidateSha === undefined;
   const reuseDraft = Boolean(previous?.worktreePreserved && input.candidateSha === undefined);
   if (previous) {
     const old = await store.readArtifact(runId, 'delivery-input.json');
     if (revisedDesign && previous.specRevision === approval.specRevision) {
       throw new Error('Resume from a design conflict requires a newly approved revision');
     }
-    if (old !== manifest && !revisedDesign) throw new Error('Delivery approval or execution configuration changed');
+    const reviewedUpdate = old !== manifest && redlineResume && input.redlineReviewed === true &&
+      reviewedManifestChange(old, manifest);
+    if (old !== manifest && !revisedDesign && !reviewedUpdate) {
+      throw new Error('Delivery approval or execution configuration changed');
+    }
+    if (redlineResume && input.redlineReviewed !== true) {
+      throw new Error('Redline recovery requires an explicit human-reviewed resume');
+    }
     if (input.candidateSha !== undefined) await assertDescendant(repo, base, input.candidateSha);
     if (!reuseDraft) await recoverOwnedWorktree(repo, runId, previous.candidateSha,
       previous.worktreePreserved ? { submittedSha: input.candidateSha } : undefined);
     if (!reuseDraft) delete state.worktreePreserved;
     await recoverOwnedWorktree(repo, qaId, previous.candidateSha);
+    if (reviewedUpdate) await artifact('delivery-input.json', manifest);
     state.exitCode = 0;
     state.reason = undefined;
     state.pausedFrom = undefined;
@@ -466,7 +489,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         }
       }
       await mark(resume!, { action: 'resume', designApproved: resume === 'ReadyForDev',
-        redlineReviewed: previous.stage === 'PausedRedline' });
+        redlineReviewed: input.redlineReviewed === true });
     }
   }
   if (!previous || revisedDesign) {
@@ -692,10 +715,16 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           return;
         }
         try {
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            const expected = { request_id: ctx.requestId, tested_commit: ctx.candidateSha, build_id: expectedBuildId };
+            const actual = raw as Record<string, unknown>;
+            const display = (value: unknown) => safeLine(typeof value === 'string' ? value : String(JSON.stringify(value))).slice(0, 140);
+            const mismatches = Object.entries(expected).flatMap(([field, value]) => actual[field] === value ? []
+              : [`${field} (expected ${display(value)}, got ${display(actual[field])})`]);
+            if (mismatches.length) throw new Error(`QA report identity drift: ${mismatches.join('; ')}`);
+          }
           validateContract('result', raw);
           const result = raw as QaResult;
-          if (result.request_id !== ctx.requestId || result.tested_commit !== ctx.candidateSha ||
-              result.build_id !== expectedBuildId) throw new Error('QA report identity drift');
           const body = JSON.stringify(result, null, 2);
           if (JSON.stringify(redactEvidence(result), null, 2) !== body) throw new Error('QA result contains sensitive data');
           const seal = recovered ?? { digest: digest(body), requestId: ctx.requestId, proofs: Object.fromEntries(proofs) };

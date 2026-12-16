@@ -167,3 +167,86 @@ test('a failed product repair pauses durably, then resumes or accepts CLI submit
   assert.equal(resumed.passedQaSha, resumed.candidateSha);
   assert.equal(resumed.productFixes, 1);
 });
+
+test('reviewed resume refreshes only the allowed task fields and repeats the static gate', async t => {
+  const repo = await mkdtemp(join(tmpdir(), 'redline-review-'));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  await git(repo, ['init', '-q', '--initial-branch=main']);
+  await writeFile(join(repo, '.gitignore'), '/.agent-runtime/\n');
+  await writeFile(join(repo, 'design.md'), '# Receipt\n\nThe status must be 201.\n');
+  const spec = 'receipt.test.ts';
+  const original = "test('status', () => assert.equal(status, 200));\n";
+  await writeFile(join(repo, spec), original);
+  const baseSha = await commit(repo, 201);
+  const approval = { specRevision: baseSha, designRef: 'design.md' };
+  const backend = new LocalTaskBackend(repo);
+  const { configHash, globalPath } = await cliConfig(repo);
+  const store = new FileStateStore(repo);
+
+  const candidates = [
+    ['assertion', original.replace('200', '201')],
+    ['skip', original.replace('test(', 'test.skip(')],
+    ['only', original.replace('test(', 'test.only(')],
+    ['delete', undefined],
+  ] as const;
+  for (const [kind, contents] of candidates) {
+    const planKey = 'receipt.review-' + kind;
+    const runId = 'redline-' + kind;
+    const [{ task }] = await backend.syncPlanByKey(approval, [{
+      plan_key: planKey, depth: 'feature', risks: [], write_paths: [receipt], depends_on: [],
+      acceptance: [{ id: 'AC-1', required: true, description: 'Receipt status is 201.' }],
+    }]);
+    await git(repo, ['reset', '--hard', baseSha]);
+    if (contents === undefined) await rm(join(repo, spec));
+    else await writeFile(join(repo, spec), contents);
+    const candidateSha = await commit(repo, 201, ' ');
+    const recipe: DeliveryRecipe = {
+      planKey, developProfile: 'demo', testProfile: 'demo', baseSha,
+      selfCheckCommand: 'self', supplementCommands: ['receipt'],
+    };
+    const input = {
+      ...recipe, repo, approval, task, runId, configHash, recipe,
+      candidateSha, developer: agent, expectedBuildId: build,
+    };
+    const paused = await runDelivery(input, flow({}));
+    assert.equal(paused.stage, 'PausedRedline', paused.reason);
+    const manifest = await store.readArtifact(runId, 'delivery-input.json');
+    const handoff = `edit-handoff-${candidateSha}.json`;
+    await store.writeArtifact(runId, handoff, 'original handoff');
+    const reviewed = {
+      ...task, write_paths: [receipt, spec],
+      test_diff_justification: { spec_revision: baseSha, design_ref: approval.designRef, reason: 'Align expected receipt status.' },
+    };
+    const [{ task: updated }] = await backend.syncPlanByKey(approval, [reviewed]);
+    const resume = (command: string, ...flags: string[]) => exec(process.execPath, [
+      cli, command, '--project', repo, '--global', globalPath, '--run', runId, ...flags,
+    ]);
+    if (kind === 'assertion') {
+      await assert.rejects(resume('resume'), { stderr: /Delivery approval or execution configuration changed/ });
+      await assert.rejects(resume('status', '--redline-reviewed'), { stderr: /only supported by resume/ });
+      const retry = { ...input, task: updated, candidateSha: undefined, resumeStage: 'StaticGating', redlineReviewed: true } as const;
+      await assert.rejects(runDelivery({ ...retry, configHash: 'changed' }, flow({})), /execution configuration changed/);
+      for (const task of [
+        { ...updated, write_paths: [spec] },
+        { ...updated, forbidden_paths: ['unrelated.md'] },
+        { ...updated, acceptance: [{ ...updated.acceptance![0]!, description: 'Different acceptance' }] },
+      ]) {
+        await backend.syncPlanByKey(approval, [task]);
+        await assert.rejects(resume('resume', '--redline-reviewed'), { stderr: /execution configuration changed/ });
+      }
+      await backend.syncPlanByKey(approval, [updated]);
+      assert.equal(await store.readArtifact(runId, 'delivery-input.json'), manifest);
+    }
+    await assert.rejects(resume('resume', '--redline-reviewed'), (error: { code: number; stdout: string }) => {
+      const next = JSON.parse(error.stdout) as DeliveryState;
+      assert.equal(next.runId, runId);
+      assert.equal(next.candidateSha, candidateSha);
+      assert.equal(error.code, kind === 'assertion' ? 1 : 2);
+      assert.deepEqual(next.history.slice(paused.history.length), kind === 'assertion'
+        ? ['StaticGating', 'SelfChecking', 'Paused'] : ['StaticGating', 'PausedRedline']);
+      return true;
+    });
+    assert.deepEqual(JSON.parse((await store.readArtifact(runId, 'delivery-input.json'))!).task, updated);
+    assert.equal(await store.readArtifact(runId, handoff), 'original handoff');
+  }
+});

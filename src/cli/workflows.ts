@@ -246,6 +246,8 @@ function modelProse(raw: string): string {
   return publicText(raw).replace(/<!--[\s\S]*?(?:-->|$)|https?:\/\/\S+|\]\([^)]*\)/giu, '')
     .replace(/</gu, '＜').replace(/>/gu, '＞').replace(/[`#@]/gu, '');
 }
+const fixReason = (value: unknown) => typeof value === 'string'
+  ? modelProse(value).replace(/\s+/gu, ' ').trim().slice(0, 300) : '';
 const handoffLabels = { summary: '本轮摘要', behavior: '行为变化', limitations: '边界与限制', retest: '复测建议' };
 const handoffKeys = Object.keys(handoffLabels) as (keyof typeof handoffLabels)[];
 function businessHandoff(raw: unknown) {
@@ -703,6 +705,9 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       human_interventions: ctx.humanInterventions, worktree_wip_summary: ctx.worktreeWipSummary,
     }, paths);
     ctx.signal?.throwIfAborted();
+    if (stage === 'fix' && body?.completed === false && typeof body.blocked_reason === 'string' && body.blocked_reason.trim()) {
+      throw new Error(`Fix blocked: ${fixReason(body.blocked_reason) || '[REDACTED]'}`);
+    }
     if (body?.completed !== true) throw new Error('No completed edit receipt');
     if (await headSha(ctx.cwd) !== ctx.candidateSha) throw new Error('Only the workflow may commit in this worktree');
     if (await git(ctx.cwd, ['status', '--porcelain', '-z'])) {
@@ -711,6 +716,10 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         '-c', 'commit.gpgSign=false', 'commit', '--no-verify', '-m', `workflow: ${ctx.task.plan_key}`]);
     }
     const sha = await headSha(ctx.cwd);
+    if (stage === 'fix' && sha === ctx.candidateSha) {
+      const summary = fixReason(typeof body.handoff === 'string' ? body.handoff : body.handoff?.summary);
+      throw new Error('Fix must produce a new candidate SHA' + (summary ? `: ${summary}` : ''));
+    }
     const handoff = businessHandoff(body.handoff);
     // Even a legacy completed-only reply records which edit must be published on resume.
     await ctx.lease.fenced(() => store.writeArtifact(ctx.runId, `edit-handoff-${sha}.json`, JSON.stringify({ candidateSha: sha, stage, previousSha: ctx.candidateSha, handoff })));
@@ -803,11 +812,13 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         return remoteCheck(repo, ctx.runId, activeExec, request, { candidateSha: ctx.candidateSha,
           commandId: ctx.stage === 'ReadyForTest' || ctx.retryFromRequestId ? clientId : command, clientRequestId: clientId, stage, resumePaused: true }, ctx.lease);
       })();
+      const evidenceRef = ctx.stage === 'ReadyForTest' ? `fixed-${clientId}.json` : ctx.stage === 'Testing' ? `supplement-${clientId}.json`
+        : res.exitCode === 1 && !res.aborted && !res.timedOut && !res.transportUncertain ? `self-${clientId}.json` : undefined;
       await recordTelemetry(store, ctx.runId, data => {
+        if (evidenceRef !== undefined && data.checks.some(entry => entry.stage === ctx.stage && entry.commandId === command &&
+            entry.evidenceRef === evidenceRef && entry.exitCode === res.exitCode)) return;
         data.checks.push({ commandId: command, commandLine: formatCommandSpec(activeTarget, command), stage: ctx.stage,
-          exitCode: res.exitCode, durationMs: Date.now() - started, tapSummary: res.tapSummary ?? parseTapSummary(res.stdout),
-          evidenceRef: ctx.stage === 'ReadyForTest' ? `fixed-${clientId}.json` : ctx.stage === 'Testing' ? `supplement-${clientId}.json`
-            : res.exitCode === 1 && !res.aborted && !res.timedOut && !res.transportUncertain ? `self-${clientId}.json` : undefined });
+          exitCode: res.exitCode, durationMs: Date.now() - started, tapSummary: res.tapSummary ?? parseTapSummary(res.stdout), evidenceRef });
       });
       return res;
     },
@@ -931,6 +942,18 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         allowSupplement = fresh.length > 0 && round + 1 < MAX_QA_SUPPLEMENT_ROUNDS &&
           route.supplementCommandIds.some(id => !supplementProofs.has(id));
         reply = await report([...ctx.fixedEvidence, ...supplementProofs.values()], allowSupplement);
+      }
+      const tested = reply.body?.tested_commit;
+      if (typeof reply.body?.status === 'string' && !Array.isArray(reply.body.supplement_commands) &&
+          reply.body.request_id === ctx.requestId &&
+          reply.body?.build_id === ctx.buildId && typeof tested === 'string' &&
+          tested !== ctx.candidateSha && tested !== input.baseSha && isSha(ctx.candidateSha) &&
+          (tested.length >= 7 && ctx.candidateSha.startsWith(tested) ||
+            isSha(tested) && [...tested].filter((char, i) => char !== ctx.candidateSha[i]).length <= 2)) {
+        await store.appendTranscript(ctx.runId, {
+          type: 'workflow', text: `QA tested_commit normalized: ${tested} -> ${ctx.candidateSha}`,
+        });
+        return { ...reply.body, tested_commit: ctx.candidateSha, ...reply.identity };
       }
       return { ...reply.body, ...reply.identity };
     },

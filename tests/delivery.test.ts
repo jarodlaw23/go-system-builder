@@ -114,6 +114,20 @@ function passed(ctx: QaContext, proof: Supplement) {
   };
 }
 
+test('delivery reports every mismatched QA identity field and leaves the result unsealed', async () => {
+  const options = input('qa-identity-drift');
+  const state = await runDelivery(options, actions({
+    async test(ctx) {
+      return { ...report(ctx), request_id: 'other-request', tested_commit: base, build_id: 'other-build',
+        status: 'blocked', failure_kind: 'version_mismatch', acceptance: [] };
+    },
+  }));
+  assert.equal(state.stage, 'Paused');
+  assert.equal(state.reason, `QA report identity drift: request_id (expected ${state.requestId}, got other-request); ` +
+    `tested_commit (expected ${state.candidateSha}, got ${base}); build_id (expected ${buildId}, got other-build)`);
+  assert.equal(await new FileStateStore(repo).readArtifact(state.runId, 'result-seal.json'), undefined);
+});
+
 function actions(overrides: Partial<DeliveryActions> = {}): DeliveryActions {
   return {
     async develop(ctx) {

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, test, type TestContext } from 'node:test';
 import { checkTestTamperingGate, checkWriteScopeGate, mergeHeadGate } from '../dist/engine/gates.js';
-import { git, headSha, readBlob } from '../dist/integrations/git.js';
+import { git, headSha, pushCandidateBranch, readBlob } from '../dist/integrations/git.js';
 import { assertIsolatedWorktree, withWorktree } from '../dist/integrations/worktree.js';
 
 const demo = resolve('examples/demo-receipt-app');
@@ -31,6 +31,55 @@ async function fixture(t: TestContext) {
   const base = await commit(repo, 'Paid capacity and replay fixtures');
   return { root, repo, base };
 }
+
+test('candidate push retries only transient failures, including during the task-branch fallback', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'candidate-push-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = process.env.PATH;
+  process.env.PATH = root + ':' + path;
+  t.after(() => { process.env.PATH = path; });
+  const attempts = join(root, 'attempts');
+  await writeFile(join(root, 'git'), [
+    '#!/usr/bin/env node',
+    "const fs = process.getBuiltinModule('node:fs');",
+    "const attempts = fs.readFileSync('attempts', 'utf8');",
+    "const errors = JSON.parse(fs.readFileSync('errors', 'utf8'));",
+    "fs.appendFileSync('attempts', process.argv.at(-1) + '\\n');",
+    "const error = errors[attempts.trim() ? attempts.trim().split('\\n').length : 0];",
+    "if (!error) process.exit(0);",
+    "if (error === 'non-fast-forward') console.log('!\\ta:refs/heads/task/receipt\\t[rejected] (non-fast-forward)');",
+    "else console.error(error);",
+    "process.exit(1);",
+  ].join('\n'), { mode: 0o755 });
+  const setup = async (errors: string[]) => {
+    await writeFile(join(root, 'errors'), JSON.stringify(errors));
+    await writeFile(attempts, '');
+  };
+  const options = { candidateSha: 'a'.repeat(40), branch: 'task/receipt', retryDelaysMs: [0, 0] };
+  const ref = options.candidateSha + ':refs/heads/' + options.branch;
+  const pushed = async () => (await readFile(attempts, 'utf8')).trim().split('\n').filter(Boolean);
+  await setup(['HTTP 503 from server', 'unexpected disconnect while reading sideband packet']);
+  await pushCandidateBranch(root, options);
+  assert.deepEqual(await pushed(), [ref, ref, ref]);
+  await setup(['non-fast-forward', 'remote end hung up']);
+  await pushCandidateBranch(root, options);
+  assert.deepEqual(await pushed(), [ref, '+' + ref, '+' + ref]);
+  for (const error of ['RPC failed; HTTP 401', 'RPC failed; HTTP 403', 'remote: protected branch', 'repository not found']) {
+    await setup([error]);
+    await assert.rejects(pushCandidateBranch(root, options), /Git push failed/);
+    assert.deepEqual(await pushed(), [ref]);
+  }
+  await setup(['HTTP 502', 'HTTP 503', 'HTTP 504']);
+  await assert.rejects(pushCandidateBranch(root, options), /HTTP 504/);
+  assert.deepEqual(await pushed(), [ref, ref, ref]);
+  await setup([]);
+  await assert.rejects(pushCandidateBranch(root, { ...options, extraProtected: [options.branch] }), /protected branch/);
+  assert.deepEqual(await pushed(), []);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(pushCandidateBranch(root, { ...options, signal: controller.signal }), { name: 'AbortError' });
+  assert.deepEqual(await pushed(), []);
+});
 
 describe('receipt Git worktree and candidate gates', { concurrency: 3 }, () => {
   test('receipt worktree excludes the main draft and removes only its isolated checkout', async t => {

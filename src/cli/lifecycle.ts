@@ -18,12 +18,15 @@ import { finalizeOrcaRun } from '../integrations/orca.js';
 import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, requireQaProbe, resolveApprovedTask, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
 export async function lifecycle(command: string, argv: string[]): Promise<number> {
+  if (command !== 'resume' && argv.some(arg => arg === '--redline-reviewed' || arg.startsWith('--redline-reviewed='))) {
+    throw new Error('--redline-reviewed is only supported by resume');
+  }
   if (command === 'approve' && !argv.includes('--merge')) return runWorkflowCommand('design', [...argv, '--approve']);
   const { values } = parseArgs({ args: argv, options: {
     project: { type: 'string' }, run: { type: 'string' }, once: { type: 'boolean' }, 'plan-key': { type: 'string' },
     request: { type: 'string' }, notes: { type: 'string' }, recipe: { type: 'string' },
     commit: { type: 'string' }, to: { type: 'string' }, merge: { type: 'boolean' }, close: { type: 'boolean' },
-    global: { type: 'string' }, override: { type: 'string' }, 'probe-qa': { type: 'boolean' },
+    global: { type: 'string' }, override: { type: 'string' }, 'probe-qa': { type: 'boolean' }, 'redline-reviewed': { type: 'boolean' },
   } });
   const repo = await realpath(resolve(values.project ?? '.')), store = new FileStateStore(repo);
   const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override };
@@ -325,7 +328,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       recipe.baseSha = input.baseSha;
     }
     const next = await runDelivery({ ...input, runId, resumeStage: resumeStage as DeliveryInput['resumeStage'],
-      configHash: config_hash, recipe }, actions);
+      configHash: config_hash, recipe, redlineReviewed: values['redline-reviewed'] === true }, actions);
     if (next.stage === 'Cancelled') await clearTaskOverrides(repo, recipe.planKey);
     await publishDelivery(repo, config, recipe.planKey, next);
     await settleOrca(runId, next);

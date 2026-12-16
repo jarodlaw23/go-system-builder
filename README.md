@@ -31,7 +31,7 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本轮候选为 `fw-v0.4.15-rc.1`，尚未对外发布。
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本轮候选为 `fw-v0.4.16-rc.1`。
 
 ```bash
 which agent-workflow
@@ -108,7 +108,7 @@ checks:
 #   project_id: group/project
 #   token_env: WORKFLOW_GITLAB_TOKEN
 #   allow_insecure_http: true   # 仅允许内网 RFC1918 私网 HTTP，禁止公网明文 HTTP
-#   base_branch: main           # 可选：功能短分支基线与目标分支（如 feature/test6）
+#   base_branch: main           # 可选：功能短分支的基线
 #   target_branch: main         # 可选：MR 目标分支；未写 mrIid 时自动推分支并建 MR
 #   post_merge_stage: stage:verify-staging  # 可选：MR 合入后停在待验列，实测后凭批次记录关单
 #   stack_on_ready_merge: false         # 可选：默认开启堆叠 MR（上游 ready-merge 自动叠单并防越序）；设为 false 可强制合并关单后才解锁下游
@@ -185,6 +185,14 @@ qa: { runtime: review, model: review-model, effort: medium }
 完整边界对照表和 6 步迁出核对清单见 [老项目迁移指南](docs/guides/migration-from-legacy.md)。
 
 ---
+
+## 建单预检与分级授权
+
+- **建单前检索测试**。改动既有业务逻辑、编号、文件名、文案、响应头或旧测试前，先用 `rg` 或 `git grep` 全仓检索受影响的测试，将文件列入 `write_paths`，并在 `test_diff_justification` 中引用已批准设计的完整 SHA。
+- **先校验二进制附件**。下载 PDF、DOCX 或图片后，用 shell 核对文件大小和文件头，例如用 `wc -c` 和 `od -An -tx1 -N8` 核对字节数及魔数（`%PDF-`、`PK`、PNG、JPEG）。完成校验后才调用读图或读文件工具，避免无效附件使会话报错。
+- **黄灯可原地续跑**。仅因漏填 `test_diff_justification` 或漏列 1～2 个同契约测试文件而暂停时，总控先逐文件只读检查差异，确认符合已批准设计，无删除或替换测试、无新增 `skip`、`only` 或 `t.Skip`，无弱化断言，也不涉及金额、权限、租户、并发或迁移的高风险断言。仅补齐说明或增补遗漏路径，注明“总控按已批准设计复核，交独立 QA 二次校验”，再执行 `agent-workflow resume --run ID --redline-reviewed` 重新过完整静态门禁，最终合并汇报用一句话说明。
+- **红灯停下请示**。删除或替换测试，新增跳测或聚焦，疑似弱化断言或无法确认影响，变更业务口径或出现 `design_defect`，高风险核心断言偏离，合并 MR、改受保护分支、删分支、发布、使用未授权的付费模型，或返修预算耗尽，均须人工决定。
+- **请示只写三点**。① 用一句业务语言说明发生了什么。② 说明为何需要拍板及影响的业务或风险。③ 给出 A/B 两个选项并推荐其中一个。报错栈和文件清单留在诊断记录里。
 
 ## 5. 日常怎么用（T3 Code / Orca 对话 + 常用命令）
 

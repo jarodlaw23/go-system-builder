@@ -9,7 +9,7 @@
 | `docs/guides/`（说明书与教程） | 新接入同事、项目维护人、日常使用者 | [5 分钟上手教程](guides/getting-started.md) · [Orca Bot 日常使用说明书](guides/orca-bot-playbook.md) · [老项目迁移手册](guides/migration-from-legacy.md) · [进阶与底层参考手册](guides/advanced-reference.md) |
 | `docs/architecture/`（现行架构） | 框架维护人、架构审查 | [通用多 Agent 框架架构蓝图](architecture/framework-blueprint.md) |
 | `docs/decisions/`（架构决策 ADR） | 框架维护人、设计追溯 | [ADR-001 核心决策](decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](decisions/ADR-002-ux-and-runtime-evolutions.md) |
-| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.15` 版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
+| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.16` 版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
 
 ---
 
@@ -17,6 +17,7 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
+| `fw-v0.4.16-rc.1` | QA 身份差异明细和轻微 SHA 抄写纠正，复审后原地续跑，推送退避重试，返修原因和检查遥测 | 原地续跑沿用原运行与候选并重跑完整静态门禁。总控执行红黄灯授权 | [设计与验收](plans/fw-v0.4.16.md) · 本地候选 |
 | `fw-v0.4.15-rc.1` | 大型仓库优先提示本单改动的同包测试，支持为新包补首个测试，分别报告阶段信封的敏感数据与体积超限 | 路径提示优先压缩以保留失败证据，静态门禁仍按 Git 差异逐文件校验 | [决策与复验](plans/fw-v0.4.15.md) · 本地候选 |
 | `fw-v0.4.14-rc.1`，起点 `2434bd7`，发布 `054dadd` | `config_dir` 多后端隔离（Claude 多后端与原生 Codex/ZCode 共存）、`agy` 只读无头修复、内置默认精简配置、`remote-checks/` 独立落盘、同方案多切片连续堆叠规约与文档分类归整 | 沿用既有分层与状态机；新增可选 `RuntimeSpec.config_dir`、内置角色默认值及 `.agent-runtime/remote-checks/`（读取兼容旧路径） | [决策与复验](plans/fw-v0.4.14.md) · [5 分钟上手](guides/getting-started.md) · [Bot 说明书](guides/orca-bot-playbook.md) · [进阶配置](guides/advanced-reference.md) · 已发布候选标签 |
 | `fw-v0.4.13-rc.1`，起点 `4cbe6a4`，验收 `fce1161` | 托管角色覆盖与 `role` 统一切换、授权 `reverify`、远端前 `--probe-qa`、告警误判修复、轻量 Effort/Token 遥测与精简 MR 摘要 | 沿用既有配置加载与指纹校验，新增项目私有 `.agent-runtime/overrides/`，不新增第二套配置层或状态 | [决策与复验](plans/fw-v0.4.13.md) · [安装与切换](../README.md) · [进阶配置](guides/advanced-reference.md) · 已发布候选标签 |
@@ -28,6 +29,14 @@
 | fw-v0.4.7 候选，起点 `c93c03d`，代码 `9a6fb45`，引用修订 `7662832` | 多项目目标选择、远端必检、GitLab 交接 | 执行目标可绑定环境，沿用现有分层 | [设计与验证](plans/fw-v0.4.7.md) · [团队接入](guides/advanced-reference.md#team-qa) · [示例业务仓 与 215 实跑](plans/fw-v0.4.7.md#sample-app-215) · [引用与验证顺序](plans/fw-v0.4.7.md#fw-047-links) · 独立 QA 通过，未发布 |
 | fw-v0.4.6 候选，起点 `bd5377c`，代码 `0834374`，文档整合 `539330d` | 交接、验收和恢复、角色模型与强度 | 调整既有边界与返回值，沿用两层执行结构 | [方案、复验与本地快照](plans/fw-v0.4.6.md) · 独立 QA 通过，未发布 · [示例业务仓 本地接入与补测](plans/fw-v0.4.6.md#sample-app-接入复核) |
 | `314551d..bd5377c` | 项目专属 Bot、原型接力、堆叠 MR、按验收条件预载检查、多轮补测和超时配置 | 扩展调度与任务依赖，默认允许堆叠 | [使用入口](../README.md)、[架构演进](architecture/framework-blueprint.md) |
+
+## 总控建单预检与分级授权
+
+- **建单前检索测试**。改动既有业务逻辑、编号、文件名、文案、响应头或旧测试前，先用 `rg` 或 `git grep` 全仓检索受影响的测试，将文件列入 `write_paths`，并在 `test_diff_justification` 中引用已批准设计的完整 SHA。
+- **先校验二进制附件**。下载 PDF、DOCX 或图片后，用 shell 核对文件大小和文件头，例如用 `wc -c` 和 `od -An -tx1 -N8` 核对字节数及魔数（`%PDF-`、`PK`、PNG、JPEG）。完成校验后才调用读图或读文件工具，避免无效附件使会话报错。
+- **黄灯可原地续跑**。仅因漏填 `test_diff_justification` 或漏列 1～2 个同契约测试文件而暂停时，总控先逐文件只读检查差异，确认符合已批准设计，无删除或替换测试、无新增 `skip`、`only` 或 `t.Skip`，无弱化断言，也不涉及金额、权限、租户、并发或迁移的高风险断言。仅补齐说明或增补遗漏路径，注明“总控按已批准设计复核，交独立 QA 二次校验”，再执行 `agent-workflow resume --run ID --redline-reviewed` 重新过完整静态门禁，最终合并汇报用一句话说明。
+- **红灯停下请示**。删除或替换测试，新增跳测或聚焦，疑似弱化断言或无法确认影响，变更业务口径或出现 `design_defect`，高风险核心断言偏离，合并 MR、改受保护分支、删分支、发布、使用未授权的付费模型，或返修预算耗尽，均须人工决定。
+- **请示只写三点**。① 用一句业务语言说明发生了什么。② 说明为何需要拍板及影响的业务或风险。③ 给出 A/B 两个选项并推荐其中一个。报错栈和文件清单留在诊断记录里。
 
 ## 版本沿革
 

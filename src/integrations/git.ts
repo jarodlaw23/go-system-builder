@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { environmentSecrets, processEnvironment, redactText } from '../adapters/process-tree.js';
 
@@ -37,8 +38,12 @@ async function execGit(
       windowsHide: true, timeout: options?.timeoutMs ?? 30_000, maxBuffer: 16 * 1024 * 1024, signal: options?.signal,
     }));
   } catch (error) {
-    const failure = error as { stderr?: Buffer; code?: number | string; signal?: string };
-    const summary = redactText(failure.stderr?.toString('utf8').trim() ?? '', environmentSecrets()).slice(0, 4096);
+    const failure = error as { stdout?: Buffer; stderr?: Buffer; code?: number | string; signal?: string };
+    // Porcelain puts the non-fast-forward status on stdout.
+    const rejected = args[0] === 'push' &&
+      /^!\t[^\r\n\t]+\t\[rejected\] \((non-fast-forward|fetch first)\)$/m.exec(failure.stdout?.toString('utf8') ?? '');
+    const details = [failure.stderr?.toString('utf8').trim(), rejected && rejected[1]].filter(Boolean).join('\n');
+    const summary = redactText(details, environmentSecrets()).slice(0, 4096);
     throw new Error(`Git ${args[0] ?? 'operation'} failed (${failure.code ?? failure.signal ?? 'unknown'})${summary ? ': ' + summary : ''}`);
   }
   try {
@@ -88,6 +93,7 @@ export async function currentBranch(repo: string, options?: { signal?: AbortSign
 
 export async function pushCandidateBranch(repo: string, options: {
   remote?: string; candidateSha: string; branch: string; extraProtected?: Iterable<string>; signal?: AbortSignal;
+  retryDelaysMs?: readonly number[];
 }): Promise<void> {
   const remote = options.remote ?? 'origin';
   if (!validRemote(remote)) throw new Error(`Invalid Git remote name: ${remote}`);
@@ -97,11 +103,30 @@ export async function pushCandidateBranch(repo: string, options: {
     throw new Error(`Refusing to push candidate onto protected branch: ${options.branch}`);
   }
   const refspec = `${options.candidateSha}:refs/heads/${options.branch}`;
+  const { signal, retryDelaysMs = [3000, 10000] } = options;
+  const denied = /\b(?:401|403)\b|auth(?:entication|orization) failed|permission denied|access denied|protected branch|remote rejected|pre-receive hook declined/i;
+  const nonFastForward = /non-fast-forward|fetch first/i;
+  const transient = /HTTP (?:error )?5\d\d\b|returned error: 5\d\d\b|RPC failed|unexpected disconnect|sideband packet|remote end hung up|connection reset|timed out|temporary failure|could not resolve/i;
+  const push = async (target: string) => {
+    signal?.throwIfAborted();
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await gitNetwork(repo, ['push', '--porcelain', '--', remote, target], { signal });
+        return;
+      } catch (error) {
+        const wait = retryDelaysMs[attempt];
+        if (signal?.aborted || wait === undefined || !(error instanceof Error) ||
+            denied.test(error.message) || nonFastForward.test(error.message) || !transient.test(error.message)) throw error;
+        await delay(wait, undefined, { signal });
+        signal?.throwIfAborted();
+      }
+    }
+  };
   try {
-    await gitNetwork(repo, ['push', '--porcelain', '--', remote, refspec], { signal: options.signal });
+    await push(refspec);
   } catch (error) {
-    if (!(error instanceof Error) || !/non-fast-forward|fetch first|\[rejected\]/i.test(error.message)) throw error;
-    await gitNetwork(repo, ['push', '--porcelain', '--', remote, `+${refspec}`], { signal: options.signal });
+    if (signal?.aborted || !(error instanceof Error) || denied.test(error.message) || !nonFastForward.test(error.message)) throw error;
+    await push(`+${refspec}`);
   }
 }
 

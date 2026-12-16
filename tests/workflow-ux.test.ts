@@ -32,7 +32,8 @@ async function fixture(t: TestContext, reply = 'fenced') {
   const recipePath = join(workflow, 'delivery.json');
   const yamlPath = join(workflow, 'delivery-recipe.yaml');
   const supplementFailure = reply === 'test_defect';
-  const failsCheck = ['product_defect', 'test_defect', 'design_defect', 'failed-pass'].includes(reply);
+  const repair = reply.endsWith('-fix');
+  const failsCheck = repair || ['product_defect', 'test_defect', 'design_defect', 'failed-pass'].includes(reply);
   const checkFile = supplementFailure ? 'tests/receipt-check.txt' : 'receipt.txt';
   await mkdir(workflow, { recursive: true });
   await git(repo, ['init', '-q', '--initial-branch=main']);
@@ -62,23 +63,31 @@ async function fixture(t: TestContext, reply = 'fenced') {
     planKey: upstream, baseSha, developProfile: 'dev', testProfile: 'qa',
     selfCheckCommand: 'self', supplementCommands: supplementFailure ? ['receipt'] : [],
     fixedCheckCommands: supplementFailure ? [] : ['receipt'],
-    ...(['product_defect', 'test_defect'].includes(reply) ? { fixProfile: 'dev' } : {}),
+    ...(repair || ['product_defect', 'test_defect'].includes(reply) ? { fixProfile: 'dev' } : {}),
   } satisfies DeliveryRecipe;
   await writeFile(recipePath, JSON.stringify(recipe));
 
   const capture = join(root, 'qa-prompt.json');
   const runtime = join(root, 'agent.mjs');
   await writeFile(runtime, 'const reply = ' + JSON.stringify(reply) + '\nconst capture = ' + JSON.stringify(capture) + '\n' + [
-    "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';",
+    "import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';",
     "const prompt = JSON.parse(readFileSync(0, 'utf8'));",
     "const emit = value => console.log(JSON.stringify({type: 'result', is_error: false, result: value}));",
     "if (prompt.stage === 'develop' || prompt.stage === 'fix') {",
     "  if (prompt.stage === 'fix') writeFileSync(capture + '.fix', JSON.stringify(prompt));",
+    "  if (prompt.stage === 'fix' && reply.endsWith('-fix')) {",
+    "    const reason = 'Requires another authorized file.\\n/private/example/draft';",
+    "    const result = reply === 'blocked-fix' ? {completed: false, blocked_reason: reason + ' ' + 'x'.repeat(400)}",
+    "      : {completed: true, handoff: reply === 'legacy-fix' ? reason : {summary: reason}};",
+    "    writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], JSON.stringify(result));",
+    "    process.exit(0);",
+    "  }",
     "  const path = prompt.stage === 'fix' && reply === 'test_defect' ? 'tests/receipt-check.txt' : 'receipt.txt';",
     "  appendFileSync(path, prompt.stage === 'develop' ? 'recorded\\n' : 'approved\\n');",
     "  writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], '{\"completed\":true}');",
     "} else {",
     "  if (prompt.stage !== 'test') throw Error('Unexpected fixture stage');",
+    "  const firstQa = !existsSync(capture);",
     "  writeFileSync(capture, JSON.stringify(prompt));",
     "  const proof = prompt.directives.evidence.find(entry => Object.hasOwn(entry, 'exit_code'));",
     "  if (!proof) { emit(JSON.stringify({supplement_commands: ['receipt']})); process.exit(0); }",
@@ -88,14 +97,23 @@ async function fixture(t: TestContext, reply = 'fenced') {
     "    build_id: prompt.directives.build_id, status: 'passed', summary: 'Receipt verified.', acceptance: [{",
     "      acceptance_id: 'AC-1', executed: true, status: 'passed', producer, evidence_ref, runner_host, actual_runtime, actual_model,",
     "    }] };",
-    "  if (exit_code === 1 && reply.endsWith('_defect')) {",
-    "    result.status = result.acceptance[0].status = 'failed'; result.failure_kind = reply;",
+    "  if (exit_code === 1 && (reply.endsWith('_defect') || reply.endsWith('-fix'))) {",
+    "    result.status = result.acceptance[0].status = 'failed'; result.failure_kind = reply.endsWith('-fix') ? 'product_defect' : reply;",
     "    result.summary = 'Independent receipt check failed.';",
     "  }",
     "  if (reply === 'optional') result.acceptance.push({ ...result.acceptance[0],",
     "    acceptance_id: 'AC-2', executed: false, status: 'not_run', evidence_ref: null });",
     "  if (reply === 'extra-key') result.unexpected = true;",
     "  if (reply === 'wrong-build') result.build_id = 'unrelated-build';",
+    "  if (reply === 'wrong-request' || (reply === 'retry-qa' && firstQa)) result.request_id = 'other-request';",
+    "  const sha = prompt.candidate_sha;",
+    "  if (reply.startsWith('typo-')) {",
+    "    const count = Number(reply.at(-1));",
+    "    result.tested_commit = [...sha.slice(0, count)].map(c => c === '0' ? '1' : '0').join('') + sha.slice(count);",
+    "  }",
+    "  if (reply === 'prefix') result.tested_commit = sha.slice(0, 7);",
+    "  if (reply === 'short-prefix') result.tested_commit = sha.slice(0, 6);",
+    `  if (reply === 'base-commit') result.tested_commit = ${JSON.stringify(baseSha)};`,
     "  if (reply === 'wrong-producer') result.acceptance[0].producer = 'qa_supplement';",
     "  const delimiter = String.fromCharCode(96).repeat(3);",
     "  const fence = delimiter + 'json\\r\\n' + JSON.stringify(result) + '\\r\\n' + delimiter;",
@@ -205,6 +223,10 @@ for (const [mode, expected] of [
   ['plain', /exactly one JSON code fence/],
   ['extra-key', /additional properties/],
   ['wrong-build', /identity drift/],
+  ['wrong-request', /QA report identity drift: request_id .*got other-request/],
+  ['typo-3', /QA report identity drift: tested_commit/],
+  ['short-prefix', /QA report identity drift: tested_commit/],
+  ['base-commit', /QA report identity drift: tested_commit/],
   ['wrong-producer', /mismatched producer/],
 ] as const) {
   test('QA fails closed for ' + mode + ' output', async t => {
@@ -217,6 +239,54 @@ for (const [mode, expected] of [
     assert.equal(state.paused_from_stage, 'Testing');
     assert.match(state.reason!, expected);
     assert.equal(await f.store.readArtifact(state.runId, 'result.json'), undefined);
+  });
+}
+
+for (const mode of ['typo-1', 'typo-2', 'prefix']) {
+  test(`synchronous QA records commit normalization for ${mode}`, async t => {
+    const f = await fixture(t, mode);
+    await f.approve();
+    const delivery = await f.run('run', 'delivery');
+    assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
+    const state = JSON.parse(delivery.stdout) as DeliveryState;
+    assert.equal(state.stage, 'AwaitingMerge');
+    const result = JSON.parse((await f.store.readArtifact(state.runId, 'result.json'))!);
+    assert.equal(result.tested_commit, state.candidateSha);
+    const transcript = (await f.store.readArtifact(state.runId, 'transcript.jsonl'))!.trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(transcript.filter(entry => entry.type === 'workflow' &&
+      entry.text.startsWith('QA tested_commit normalized:') && entry.text.endsWith(state.candidateSha)).length, 1);
+  });
+}
+
+test('retrying the same QA request keeps one telemetry entry for the fixed receipt', async t => {
+  const f = await fixture(t, 'retry-qa');
+  await f.approve();
+  const delivery = await f.run('run', 'delivery');
+  assert.equal(delivery.code, 1, delivery.stderr || delivery.stdout);
+  const paused = JSON.parse(delivery.stdout) as DeliveryState;
+  const resumed = await f.run('resume', '--run', paused.runId);
+  assert.equal(resumed.code, 0, resumed.stderr || resumed.stdout);
+  const state = JSON.parse(resumed.stdout) as DeliveryState;
+  assert.equal(state.stage, 'AwaitingMerge');
+  assert.equal(state.requestId, paused.requestId);
+  const telemetry = JSON.parse((await f.store.readArtifact(state.runId, 'telemetry.json'))!);
+  assert.equal(telemetry.checks.filter(check => check.commandId === 'receipt' && check.evidenceRef?.startsWith('fixed-')).length, 1);
+});
+
+for (const mode of ['blocked-fix', 'noop-fix', 'legacy-fix']) {
+  test(`a ${mode} reply reports a sanitized reason and preserves the development handoff`, async t => {
+    const f = await fixture(t, mode);
+    await f.approve();
+    const delivery = await f.run('run', 'delivery');
+    assert.equal(delivery.code, 1, delivery.stderr || delivery.stdout);
+    const state = JSON.parse(delivery.stdout) as DeliveryState;
+    assert.equal(state.paused_from_stage, 'FixingProduct');
+    const prefix = mode === 'blocked-fix' ? 'Fix blocked: ' : 'Fix must produce a new candidate SHA: ';
+    assert.ok(state.reason?.startsWith(prefix + 'Requires another authorized file. [本机路径]'), state.reason);
+    assert.doesNotMatch(state.reason!, /[\r\n]|\/private\//);
+    assert.ok(state.reason!.slice(prefix.length).length <= 300);
+    const handoff = JSON.parse((await f.store.readArtifact(state.runId, `edit-handoff-${state.candidateSha}.json`))!);
+    assert.deepEqual(handoff, { stage: 'develop', candidateSha: state.candidateSha, previousSha: f.baseSha, handoff: {} });
   });
 }
 

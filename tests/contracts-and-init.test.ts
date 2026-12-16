@@ -644,6 +644,20 @@ test('setup --dev --qa --auto-fix works zero-edit with init --minimal and 1-line
   assert.match(bad.stderr, /RUNTIME:MODEL/);
 });
 
+test('the Bot authorization guidance includes the preflight, review and escalation rules in each entry point', async () => {
+  for (const path of [
+    'templates/orca/bot-soul.md', '.agents/skills/project-orchestrator/SKILL.md',
+    'docs/guides/orca-bot-playbook.md', 'README.md', 'docs/README.md',
+  ]) {
+    const doc = await readFile(new URL('../' + path, import.meta.url), 'utf8');
+    assert.match(doc, /git grep.*write_paths.*test_diff_justification.*SHA/, path);
+    assert.match(doc, /wc -c.*魔数.*%PDF-.*PK.*PNG.*JPEG/, path);
+    assert.match(doc, /黄灯.*总控按已批准设计复核，交独立 QA 二次校验.*resume --run ID --redline-reviewed/, path);
+    assert.match(doc, /红灯.*design_defect.*受保护分支.*人工决定/, path);
+    assert.match(doc, /①.*②.*③.*A\/B.*推荐/, path);
+  }
+});
+
 test('setup --orca-bot safely creates, appends, updates idempotently, combines with config, and rejects unsafe targets', async t => {
   const home = await fixture(t);
   const template = await readFile(new URL('../templates/orca/bot-soul.md', import.meta.url), 'utf8');
