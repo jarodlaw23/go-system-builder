@@ -35,6 +35,8 @@
 
 [fw-v0.4.16](../plans/fw-v0.4.16.md) 消除长耗时实跑中的 4 类确定性摩擦：① QA 身份漂移逐字段报错，同步只读 QA 在 `request_id`/`build_id` 匹配时自动规范化 `tested_commit` 1～2 位抄写偏差或 `>=7` 位合法前缀并写入 transcript；② 新增 `resume --redline-reviewed`，支持 `PausedRedline` 在仅更新 `test_diff_justification` 或严格扩充 `write_paths` 时原地续跑并重跑完整静态门禁；③ `pushCandidateBranch` 对瞬时网络/5xx 退避重试，0 改动返修透传脱敏 `handoff.summary` 且不覆盖既有交接文件，重复缓存检查遥测按四元组去重；④ 在 Bot 模板与说明书沉淀建单前 grep、二进制魔数校验、红/黄灯分级授权与三点人话请示模板。
 
+[fw-v0.4.17](../plans/fw-v0.4.17.md) 将自动生成的 MR 描述与 `templates/gitlab/handoff-mr.md` 中的静态 `- [ ]` 复选框替换为普通 `## 合前说明` 列表，消除已合并 MR 长期显示虚假未完成任务计数的问题，同时完整保留 `approve --merge` 的 SHA 自动核验与 `remove_source_branch` 动态策略。
+
 ## v3.0 及 ADR-002 历史基线
 
 > **当前架构演进增补（相对下方 v3.0 终审基线，详见 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)）**：
