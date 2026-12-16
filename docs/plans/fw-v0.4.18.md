@@ -65,3 +65,9 @@
 - **AC1（必选 · `fixed-e2e`）**：`approve --merge --execute --run ID` 在通过全部既有合前门禁（及必要的堆叠 retarget）后，携带 `{ sha: passedQaSha, should_remove_source_branch }` 调用 GitLab `PUT merge_requests/:iid/merge` 原子合并并一步推进至 `Done`（按 `remove_source_branch` 删除或保留源分支）；不传 `--execute` 保持 `ready_to_merge` 原行为；`gitlab.auto_merge: false` 时拒绝 `--execute`；合并遇到 `409` 且 HEAD 漂移时回退 `StaticGating`（`stale`，exit `1`），其他 HTTP 错误拒绝并不标 `Done`；非 `approve --merge` 传 `--execute` 报错。
 - **AC2（必选 · `fixed-e2e`）**：`contracts/agent-config.schema.json` 支持可选布尔 `gitlab.auto_merge`；`templates/orca/bot-soul.md`、`.agents/skills/project-orchestrator/SKILL.md`、`docs/guides/orca-bot-playbook.md`、`README.md`、`docs/README.md` 均完整保留既有 5 条授权契约断言，并新增 `绿灯`、`approve --merge --execute` 与 `一命令一 AC` 规范（零业务项目名、零内网 IP、零本机路径硬编码）。
 - **AC3（必选 · `self-check` & `fixed-e2e`）**：版本号升至 `0.4.18-rc.1`，`npm run build` 与全量 `npm test` 通过且无删测、无新增跳测、无弱化既有断言。
+
+## 实施与验收记录
+
+- **交付与独立验收**：基于基线 `709852d`（设计锁 `871e746`），由锁定调度器（`fw-v0.4.17-rc.1`，运行 `38a2cd1d-8ac0-4459-a155-1012da5ae7d8`）在隔离工作树完成开发（`gpt-6.2-sol`，候选 `2b473d5`）与严格只读独立 QA（`claude` / `glm-5.4`，仅暴露 `Read/Glob/Grep`），首轮零返修通过（`AwaitingMerge` → `Done` / `qa: "passed"`）。
+- **回归验证**：锁定 `self-check`（`npm run build`）与 `fixed-e2e`（`npm run build && npm test`）均退出 `0`（244 项中 243 项通过、0 失败、1 项默认跳过的 opt-in 真实 CLI 冒烟）。
+- **边界说明**：未传 `--execute` 时 `approve --merge` 保持原有只读核验不变；真实 GitLab 在堆叠子 MR retarget 后的合并可计算状态存在秒级异步窗口，若瞬时返回 `405`/`409`（非 HEAD 漂移），命令将失败关闭保留 `AwaitingMerge`，重试一次即可。

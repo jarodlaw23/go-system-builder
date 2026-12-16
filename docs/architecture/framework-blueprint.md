@@ -37,6 +37,8 @@
 
 [fw-v0.4.17](../plans/fw-v0.4.17.md) 将自动生成的 MR 描述与 `templates/gitlab/handoff-mr.md` 中的静态 `- [ ]` 复选框替换为普通 `## 合前说明` 列表，消除已合并 MR 长期显示虚假未完成任务计数的问题，同时完整保留 `approve --merge` 的 SHA 自动核验与 `remove_source_branch` 动态策略。
 
+[fw-v0.4.18](../plans/fw-v0.4.18.md) 为 `approve --merge` 新增可选 `--execute` 原子合并开关（在完成全部合前门禁与堆叠 retarget 后，携带 `sha: passedQaSha` 与 `should_remove_source_branch` 调用 GitLab 合并接口一步收尾 `Done`，遇 `409` HEAD 漂移自动退回 `StaticGating`，并支持 `gitlab.auto_merge: false` 项目级禁用），同时在通用 Bot 模板、总控 Skill 与说明书落地“绿灯按推荐自动推进 / 黄灯合规原地续跑 / 红灯三点人话请示”三灯规约与“一命令一 AC”建单防漏检规则。
+
 ## v3.0 及 ADR-002 历史基线
 
 > **当前架构演进增补（相对下方 v3.0 终审基线，详见 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)）**：
