@@ -9,5 +9,9 @@ description: 显式调用以澄清需求、确定设计分线并形成可独立�
 2. 用 [Design Router](../../references/design-router-and-tracks.md) 选择 **System / Module / Feature / Architecture / Quick Change / Bug Fix**。已明确且低风险的缺陷可转 [修复](../project-fix/SKILL.md)，局部快改写清 AC 后可转 [开发](../project-dev/SKILL.md)。金额、库存、权限、租户、并发或迁移触发设计升级。按范围多选 A（对象、角色与字段）、B（事件与状态）、C（路径与交互）；架构 Profile 在 `simple`、`lightweight-ddd`、`advanced` 中选择。
 3. 对照 [领域建模](../../references/domain-modeling.md)、[状态与事件](../../references/state-machine-and-events.md)、[数据库变更](../../references/database-change.md)、[安全审查](../../references/security-review.md) 按风险核对设计。需要原型时读取 [原型接缝](../../references/ui-prototype-seam.md)，标清模拟范围及真实接口、写入作用域、刷新重读和历史数据映射；交互原型可交由独立 UI 模型会话仅在原型草稿目录高频迭代（不碰正式源码与测试），定稿后须先将差异回填至唯一设计基线再锁 SHA。设计默认只产方案与必要原型。
 4. 将结论写到同一 Issue 或 [实施计划](../../../templates/implementation-plan.md)。Design-to-Test 将权限、状态转换与不变量转成编号稳定、可观察的 AC，逐条给出入口、条件、动作、结果与需要的测试层级。涉及公共接口、权限、迁移或历史数据时，写清兼容与恢复要求。
-5. 核对方案引用、必填项、跨模块冲突和迁移恢复。人工 `approve` 后锁定设计文档完整 Git SHA。经授权，按稳定 `plan_key` 幂等同步可执行任务，并校验 `depends_on` 无环。批准前草稿如已登记，只能处于 `stage:backlog`；批准基线变化时先重新确认。见 [GitLab 与远程 CI](../../references/gitlab-and-remote-ci.md)。
-6. 交付设计路径和版本、已确认与待确认事项、AC、风险、依赖与下一步。宿主若尚未提供审批或发布能力，记录待执行项及其前置条件。
+5. 设计期方案审查。适用于 `feature`、`arch`、`module`、`system`，以及 `risks` 非空或涉及数据库表结构变更的方案。其余 `bug_fix` 与 `quick_change` 默认跳过。需求对齐并写完 `docs/plans/<topic>.md` 草稿后、交主人最终拍板前，在全新上下文中做最多 1 轮物理只读方案审查。审查仅在设计期进行，不进入交付 QA、不触发远端 CI、不建交付工单。
+   - 常规功能优先用宿主自带的物理只读子 Agent。架构、大模块或数据库变更优先用 Bot 自定义区或主人当次指定的跨模型物理只读通道，例如原生只读工具或操作系统级只读沙盒。只读沙盒须保留查文件能力。没有工具白名单的 `orca agent launch` 禁用于此审查。审完用 `git status` 核对零意外改动。
+   - 将每条意见标为 `P0`、`P1` 或 `P2`。纯内部实现指用户从界面操作、导出文件、持久化数据和业务结果中感知不到的改动，例如命名、拆分函数、补齐内部测试路径或 AC 技术校验。总控直接吸收合理的 `P0` / `P1` 技术补漏，忽略 `P2` 风格建议。
+   - 界面或前端可见的字段、标签、按钮、列、提示、交互步骤和导出 Word/PDF 展示内容，以及业务规则、权限、错误语义、表结构、历史数据和对外接口契约的变更，均须请主人拍板。连同 `P0` / `P1` 实质分歧放入 `Needs you` 方案确认卡片，按 ① 变化 ② 影响 ③ A/B 选项及推荐呈报。
+6. 核对方案引用、必填项、跨模块冲突和迁移恢复。人工 `approve` 后锁定设计文档完整 Git SHA。经授权，按稳定 `plan_key` 幂等同步可执行任务，并校验 `depends_on` 无环。批准前草稿如已登记，只能处于 `stage:backlog`；批准基线变化时先重新确认。见 [GitLab 与远程 CI](../../references/gitlab-and-remote-ci.md)。
+7. 交付设计路径和版本、已确认与待确认事项、AC、风险、依赖与下一步。宿主若尚未提供审批或发布能力，记录待执行项及其前置条件。

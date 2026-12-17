@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import type { DeliveryState } from '../dist/engine/runner-delivery.js';
+import { shouldReuseOrcaDevSession } from '../dist/cli/workflows.js';
+import { runDelivery, type DeliveryState } from '../dist/engine/runner-delivery.js';
 import { FileStateStore } from '../dist/engine/store.js';
 import { OrcaBridge } from '../dist/integrations/orca.js';
 
@@ -450,7 +451,7 @@ if (args[0] === 'worktree' && args[1] === 'show') {
   console.log(JSON.stringify({ ok: true, result: { orcaSessionId: 'sess-wait-1', state: 'done' } }));
 } else if (args[0] === 'agent' && args[1] === 'send') {
   writeFileSync(${JSON.stringify(join(taskWt, 'src', 'app.txt'))}, 'updated-after-wait-loop\\n');
-  s.entries.push({ kind: 'message', role: 'assistant', text: ${JSON.stringify('完成。\n\n```json\n{"completed":true}\n```')} });
+  s.entries.push({ kind: 'message', role: 'assistant', text: 'turn ' + (s.entries.length + 1) + ': ' + ${JSON.stringify('完成。\n\n```json\n{"completed":true}\n```')} });
   save();
   console.log(JSON.stringify({ ok: true, result: { requestId: 'req-wait-1' } }));
 } else if (args[0] === 'agent' && args[1] === 'wait') {
@@ -488,11 +489,11 @@ if (args[0] === 'worktree' && args[1] === 'show') {
     cached: { taskWorktreePath: taskWt, taskBranch: 'workflow/wait' },
   });
   const transcripts: string[] = [];
-  const runStage = (timeoutMs: number) => bridge.tryRunStageInOrcaChat({
-    stage: 'develop', runtimeKind: 'codex', model: 'gpt-6.2-sol', candidateSha: sha,
+  const runStage = (timeoutMs: number, stage: 'develop' | 'fix' = 'develop', persistSession = true) => bridge.tryRunStageInOrcaChat({
+    stage, runtimeKind: 'codex', model: 'gpt-6.2-sol', candidateSha: sha,
     approval: { designRef: 'design.md', specRevision: sha },
-    targetCwd: target, allowedPaths: ['src/app.txt'], promptPayload: '{"stage":"develop"}',
-    timeoutMs, persistSession: true,
+    targetCwd: target, allowedPaths: ['src/app.txt'], promptPayload: JSON.stringify({ stage }),
+    timeoutMs, persistSession,
     task: {
       id: 'local:1', plan_key: 'ORCA-WAIT-01', title: 'Wait chunk loop', depth: 'feature',
       risks: [], depends_on: [], write_paths: ['src/app.txt'],
@@ -500,7 +501,17 @@ if (args[0] === 'worktree' && args[1] === 'show') {
     },
     onTranscript: e => { if (e.text) transcripts.push(e.text); },
   });
-  return { target, taskWt, statePath, runDir, transcripts, runStage };
+  return { target, taskWt, statePath, runDir, transcripts, runStage, bridge, sha };
+}
+
+async function assertDevSessionCleared(f: Awaited<ReturnType<typeof setupWaitLoopFixture>>) {
+  const persisted = JSON.parse(await readFile(join(f.runDir, 'orca-bridge.json'), 'utf8'));
+  const { cached } = f.bridge as unknown as { cached: Record<string, unknown> };
+  for (const state of [persisted, cached]) {
+    assert.equal(state.devSessionId, undefined);
+    assert.equal(state.devSettings, undefined);
+    assert.equal(state.taskWorktreePath, f.taskWt);
+  }
 }
 
 test('Orca chat loops agent wait across 600s chunks when exit code is 2 without rollback or fallback', async t => {
@@ -539,6 +550,129 @@ test('Orca chat reports timedOut after exhausting total timeout budget without h
   assert.equal(await readFile(join(f.taskWt, 'src', 'app.txt'), 'utf8'), 'v1\n');
   assert.ok(f.transcripts.some(text => text.includes('pausing without headless fallback')));
   assert.ok(!f.transcripts.some(text => text.includes('fallback to headless sandbox')));
+  await assertDevSessionCleared(f);
+});
+
+test('Orca discards a reused development session when a fix times out', async t => {
+  const f = await setupWaitLoopFixture(t, `
+    if (s.entries.length === 2) process.exit(2);
+    console.log(JSON.stringify({ ok: true, result: { state: 'done', outcome: 'success' } }));
+  `);
+  const dev = await f.runStage(10_000);
+  assert.equal(dev?.sessionId, 'orca:sess-wait-1');
+  const timedOut = await f.runStage(1_000, 'fix');
+  assert.deepEqual(timedOut, { timedOut: true, sessionId: dev?.sessionId });
+  await assertDevSessionCleared(f);
+  assert.equal((await f.runStage(10_000, 'fix'))?.sessionId, 'orca:sess-wait-2');
+});
+
+for (const stage of ['develop', 'fix'] as const) {
+  test(`Orca clears ${stage} session state before falling back to headless`, async t => {
+    const f = await setupWaitLoopFixture(t, `
+      if (s.entries.length === 1) process.exit(1);
+      console.log(JSON.stringify({ ok: true, result: { state: 'done', outcome: 'success' } }));
+    `);
+    assert.equal(await f.runStage(10_000, stage), undefined);
+    assert.ok(f.transcripts.some(text => text.includes('fallback to headless sandbox')));
+    await assertDevSessionCleared(f);
+    assert.equal((await f.runStage(10_000, 'fix'))?.sessionId, 'orca:sess-wait-2');
+  });
+}
+
+test('Orca clears dev and QA session references when a run pauses', async t => {
+  const f = await setupWaitLoopFixture(t, `
+    console.log(JSON.stringify({ ok: true, result: { state: 'done', outcome: 'success' } }));
+  `);
+  const statePath = join(f.runDir, 'orca-bridge.json');
+  const initial = JSON.parse(await readFile(statePath, 'utf8'));
+  await writeFile(statePath, JSON.stringify({ ...initial, qaSessionId: 'qa-session', qaSessionCandidateSha: f.sha }));
+  assert.equal((await f.runStage(10_000))?.sessionId, 'orca:sess-wait-1');
+  assert.equal(JSON.parse(await readFile(statePath, 'utf8')).qaSessionId, 'qa-session');
+
+  await f.bridge.onRunSettled({ stage: 'Paused', candidateSha: f.sha });
+
+  await assertDevSessionCleared(f);
+  const persisted = JSON.parse(await readFile(statePath, 'utf8'));
+  assert.equal(persisted.qaSessionId, undefined);
+  assert.equal(persisted.qaSessionCandidateSha, undefined);
+  assert.equal((await f.runStage(10_000, 'fix'))?.sessionId, 'orca:sess-wait-2');
+});
+
+test('Orca reuses the dev session for self-check and the first QA fix only', async t => {
+  const f = await setupWaitLoopFixture(t, `
+    console.log(JSON.stringify({ ok: true, result: { state: 'done', outcome: 'success' } }));
+  `);
+  assert.equal((await f.runStage(10_000))?.sessionId, 'orca:sess-wait-1');
+  for (const [failure, attempt, expectedReuse, expectedSession] of [
+    ['self_check', 0, true, 'orca:sess-wait-1'],
+    ['product_defect', 1, true, 'orca:sess-wait-1'],
+    ['test_defect', 2, false, 'orca:sess-wait-2'],
+    ['product_defect', 3, false, 'orca:sess-wait-3'],
+  ] as const) {
+    const persistSession = shouldReuseOrcaDevSession(true, 'fix', failure, attempt);
+    assert.equal(persistSession, expectedReuse);
+    assert.equal((await f.runStage(10_000, 'fix', persistSession))?.sessionId, expectedSession);
+  }
+  assert.equal(shouldReuseOrcaDevSession(false, 'fix', 'self_check', 0), false);
+  assert.equal(shouldReuseOrcaDevSession(undefined, 'fix', 'product_defect', 1), false);
+  assert.equal(shouldReuseOrcaDevSession(true, 'test'), false);
+  assert.equal(shouldReuseOrcaDevSession(true, 'develop'), true);
+});
+
+test('delivery passes self-check and QA repair attempt numbers to the fix action', async t => {
+  const { repo } = await orcaFixture(t, { registered: false });
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  const baseSha = git(repo, 'rev-parse', 'HEAD');
+  const repairAttempts: [string, number | undefined][] = [];
+  const developer = { actual_runtime: 'fixture', actual_model: 'developer', actual_host: 'fixture-host' };
+  const qa = { ...developer, actual_model: 'independent-qa' };
+  const change = async (cwd: string, path: string, content: string) => {
+    await writeFile(join(cwd, path), content + '\n');
+    git(cwd, 'add', path);
+    git(cwd, ...gitAuthor, 'commit', '-qm', 'Fixture candidate');
+    return developer;
+  };
+  const state = await runDelivery({
+    repo, baseSha, approval: { designRef: 'design.md', specRevision: baseSha },
+    task: {
+      plan_key: 'REPAIR-ATTEMPTS', depth: 'feature', risks: [], depends_on: [], write_paths: ['src/app.txt', 'tests/fixture.txt'],
+      acceptance: [{ id: 'AC-1', description: 'Count QA repairs independently of self-check', required: true }],
+    },
+    selfCheckCommand: 'self', supplementCommands: [], expectedBuildId: 'fixture-build',
+  }, {
+    develop: ctx => change(ctx.cwd, 'src/app.txt', 'developed'),
+    async fix(ctx, kind) {
+      repairAttempts.push([kind, ctx.qaRepairAttempt]);
+      if (kind === 'test_defect') {
+        await mkdir(join(ctx.cwd, 'tests'));
+        return change(ctx.cwd, 'tests/fixture.txt', 'repaired test fixture');
+      }
+      return change(ctx.cwd, 'src/app.txt', 'repaired ' + repairAttempts.length);
+    },
+    async check(ctx, commandId, clientRequestId) {
+      return {
+        candidateSha: ctx.candidateSha, clientRequestId,
+        exitCode: commandId === 'self' && repairAttempts.length === 0 ? 1 : 0,
+        timedOut: false, aborted: false, stdout: '', stderr: '',
+      };
+    },
+    async inspectEnvironment(ctx) {
+      return { candidateSha: git(ctx.cwd, 'rev-parse', 'HEAD'), buildId: 'fixture-build' };
+    },
+    async test(ctx) {
+      return {
+        ...qa, tested_commit: ctx.candidateSha, request_id: ctx.requestId, build_id: ctx.buildId, acceptance: [],
+        ...(repairAttempts.length < 3
+          ? { status: 'failed', failure_kind: repairAttempts.length === 1 ? 'product_defect' : 'test_defect' }
+          : { status: 'blocked', failure_kind: 'environment' }),
+      };
+    },
+    async mergeHead(candidateSha) { return candidateSha; },
+  });
+
+  assert.equal(state.stage, 'Paused');
+  assert.equal(state.qa, 'blocked', state.reason);
+  assert.deepEqual(repairAttempts, [['self_check', 0], ['product_defect', 1], ['test_defect', 2]]);
 });
 
 test('Orca receives the requested Codex effort and stops on an explicit model rejection', async t => {

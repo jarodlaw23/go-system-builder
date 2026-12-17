@@ -659,7 +659,26 @@ test('the Bot authorization guidance includes the preflight, review and escalati
     assert.match(doc, /approve --merge --execute --run ID/, path);
     assert.match(doc, /一命令一 AC.*acceptance.*command/, path);
     assert.doesNotMatch(doc, /sample-business|(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+|\/(?:Users|home)\//, path);
+    assertPlanReviewGuidance(doc, path);
   }
+});
+
+function assertPlanReviewGuidance(doc: string, path: string) {
+  assert.match(doc, /拍板前.*全新上下文.*最多 1 轮物理只读方案审查/, path);
+  assert.match(doc, /不进入交付 QA.*不触发远端 CI.*不建交付工单/, path);
+  assert.match(doc, /跨模型物理只读通道.*只读沙盒须保留查文件能力.*git status/, path);
+  assert.match(doc, /纯内部实现/, path);
+  assert.match(doc, /界面或前端可见.*须请主人拍板.*Needs you/, path);
+}
+
+test('design and development skills retain the review and write boundaries', async () => {
+  const designPath = '.agents/skills/project-design/SKILL.md';
+  const devPath = '.agents/skills/project-dev/SKILL.md';
+  const [design, dev] = await Promise.all([designPath, devPath].map(path =>
+    readFile(new URL('../' + path, import.meta.url), 'utf8')));
+  assertPlanReviewGuidance(design, designPath);
+  assert.match(design, /`feature`.*`arch`.*`module`.*`system`.*`risks`.*表结构.*`bug_fix`.*`quick_change`.*默认跳过/);
+  assert.match(dev, /只读子 Agent 并行查证.*正式写入由主 Agent 单线收口/);
 });
 
 test('gitlab.auto_merge is optional and accepts only booleans', () => {

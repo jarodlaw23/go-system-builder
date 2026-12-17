@@ -238,6 +238,9 @@ export class OrcaBridge {
       await git(wt, ['clean', '-fd']);
     }
     const rollbackWt = async () => { if (isGitWt) await this.syncWorktreeHead(input.candidateSha); };
+    const clearSession = input.stage === 'test'
+      ? { qaSessionId: undefined, qaSessionCandidateSha: undefined }
+      : { devSessionId: undefined, devSettings: undefined };
 
     try {
       const settings = JSON.stringify([input.runtimeKind, input.model, input.effort, input.allowedTools]);
@@ -329,7 +332,7 @@ export class OrcaBridge {
         await rollbackWt();
         await this.writeState({
           lastFallbackReason: 'Orca agent turn timed out',
-          ...(input.stage === 'test' ? { qaSessionId: undefined, qaSessionCandidateSha: undefined } : {}),
+          ...clearSession,
         });
         input.onTranscript?.({ type: 'workflow', text: '[orca-chat] stage timeout reached; pausing without headless fallback' });
         return { timedOut: true, sessionId: `orca:${sessionId}` };
@@ -384,7 +387,7 @@ export class OrcaBridge {
       await rollbackWt();
       await this.writeState({
         lastFallbackReason: reason,
-        ...(input.stage === 'test' ? { qaSessionId: undefined, qaSessionCandidateSha: undefined } : {}),
+        ...clearSession,
       });
       if (error instanceof OrcaRuntimeError) return { runtimeFailure: error.failure, quotaExceeded: error.failure === 'quota' };
       input.onTranscript?.({ type: 'workflow', text: `[orca-chat] fallback to headless sandbox (${reason})` });
@@ -396,7 +399,17 @@ export class OrcaBridge {
     stage: string; qa?: string; devLabel?: string; qaLabel?: string;
     candidateSha: string; issueRef?: string; mrRef?: string; changedFiles?: readonly string[];
   }): Promise<void> {
-    if (!(await this.ensureAvailable())) return;
+    const available = await this.ensureAvailable();
+    if (info.stage === 'Paused') {
+      if (!available) this.cached = await this.readState();
+      if (this.cached.devSessionId !== undefined || this.cached.devSettings !== undefined ||
+          this.cached.qaSessionId !== undefined || this.cached.qaSessionCandidateSha !== undefined) {
+        await this.writeState({
+          devSessionId: undefined, devSettings: undefined, qaSessionId: undefined, qaSessionCandidateSha: undefined,
+        });
+      }
+    }
+    if (!available) return;
     const { repo, planKey } = this.options;
     const status = info.stage === 'AwaitingMerge' ? 'in-review' : info.stage === 'Done' ? 'completed' : 'in-progress';
     const prefix = tagPrefix(planKey, info.issueRef, info.mrRef);
@@ -405,7 +418,6 @@ export class OrcaBridge {
       : `${prefix} 停在 ${info.stage}${info.qa ? ` (${info.qa})` : ''}`;
 
     await this.syncWorktreeHead(info.candidateSha);
-    if (info.stage === 'Paused') await this.writeState({ qaSessionId: undefined, qaSessionCandidateSha: undefined });
     for (const target of this.affectedWorktrees()) await this.setWorktree(target, status, summary, ['--unread'], info.issueRef, info.mrRef);
     if (info.stage !== 'AwaitingMerge' || !this.cached.taskWorktreePath) return;
     for (const file of (info.changedFiles ?? []).slice(0, 8)) {

@@ -23,6 +23,7 @@ export type DeliveryContext = {
   approval: DesignApproval; signal?: AbortSignal;
   runId: string; stage: DeliveryStage; lease: Lease;
   failureKind?: FixKind | 'self_check'; retryFromRequestId?: string;
+  qaRepairAttempt?: number;
   humanInterventions?: string[]; worktreeWipSummary?: string;
   recordSession?(runtime: string, sessionId: string): Promise<void>;
 };
@@ -526,7 +527,10 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         kind, write_paths: task.write_paths, forbidden_paths: task.forbidden_paths, allowed_files: input.allowedFiles,
       }, { baseSha: base }) : (input.allowedFiles ?? task.write_paths);
       if (!paths.length) throw new Error(`No authorized paths for ${failure} repair`);
-      developer = await actions.fix({ ...await editContext(), failureKind: failure }, failure, paths);
+      developer = await actions.fix({
+        ...await editContext(), failureKind: failure,
+        qaRepairAttempt: failure === 'self_check' ? 0 : state.productFixes + state.testFixes,
+      }, failure, paths);
       pendingSha = await headSha(cwd);
       if (pendingSha === gateBase) throw new Error('Fix must produce a new candidate SHA');
     };

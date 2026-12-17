@@ -504,6 +504,14 @@ function validateGitLabRef(recipe: DeliveryRecipe) {
       !Number.isSafeInteger(recipe.mrIid) || recipe.mrIid < 1) throw new Error('A GitLab MR IID is required');
 }
 
+export function shouldReuseOrcaDevSession(
+  persistSession: boolean | undefined, stage: 'develop' | 'fix' | 'test',
+  failureKind?: DeliveryContext['failureKind'], qaRepairAttempt?: number,
+): boolean {
+  return Boolean(persistSession) && stage !== 'test' &&
+    (stage !== 'fix' || failureKind === 'self_check' || (qaRepairAttempt ?? 0) <= 1);
+}
+
 export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: DeliveryRecipe, starting = false) {
   const backend = taskBackend(repo, config);
   const devProfile = Object.hasOwn(config.profiles, recipe.developProfile) ? config.profiles[recipe.developProfile] : undefined;
@@ -638,7 +646,8 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         stage, runtimeKind: runtime.kind as 'codex' | 'claude' | 'agy', model: profile.model,
         effort: profile.effort, allowedTools: toolProfile.allowed_tools,
         task: ctx.task, approval: ctx.approval, candidateSha: ctx.candidateSha,
-        persistSession: profile.persist_session, promptPayload: prompt, allowedPaths: previewPaths, targetCwd: ctx.cwd,
+        persistSession: shouldReuseOrcaDevSession(profile.persist_session, stage, ctx.failureKind, ctx.qaRepairAttempt),
+        promptPayload: prompt, allowedPaths: previewPaths, targetCwd: ctx.cwd,
         timeoutMs: stageTimeoutMs, signal: ctx.signal,
         onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
       }) : undefined;
