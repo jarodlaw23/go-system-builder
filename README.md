@@ -31,7 +31,7 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本地候选为 `fw-v0.4.19-rc.1`。Orca 开发与返修会话在超时、异常降级或运行暂停时清理复用记录。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本轮候选为 `fw-v0.4.19-rc.1`。Orca 开发与返修会话在超时、异常降级或运行暂停时清理复用记录。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
 
 ```bash
 which agent-workflow

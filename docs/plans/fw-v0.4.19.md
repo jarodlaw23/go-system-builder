@@ -63,3 +63,9 @@
 - **AC1（必选 · `fixed-e2e`）**：`OrcaBridge` 在 `develop`/`fix` 超时、异常降级或 `onRunSettled` 进入 `Paused` 时清空 `devSessionId` 与 `devSettings`；`runner-delivery` 向 `actions.fix` 传入正确的 `qaRepairAttempt`（`self_check` 为 `0`，第 1 轮 QA 返修为 `1`，第 2 轮 QA 返修为 `2`）；`shouldReuseOrcaDevSession` 仅在 `persistSession` 为真且为 `self_check` 或 `qaRepairAttempt <= 1` 时允许 `fix` 复用，`qaRepairAttempt >= 2`、未开启 `persistSession` 或 `stage === 'test'` 时拒绝复用。
 - **AC2（必选 · `fixed-e2e`）**：5 个总控入口文档保留全部 8 条既有授权正则，并新增设计期 `方案审查`（`最多 1 轮`、物理只读、非 QA 阶段、跨模型只读沙盒保留查文件能力）与 `纯内部实现` / 界面前端 `可见` 变更边界；`project-design/SKILL.md` 与 `project-dev/SKILL.md` 同步更新（含只读子 Agent 并行探索与主 Agent 单线收口）；零业务项目名、零内网 IP、零本机路径硬编码。
 - **AC3（必选 · `self-check`）**：版本号升至 `0.4.19-rc.1`，`npm run build` 退出 `0` 且无删测、无新增跳测、无弱化既有断言。
+
+## 实施与验收记录
+
+- **交付与独立验收**：基于基线 `d54243b`（设计锁 `a67bc86`），由锁定调度器（`fw-v0.4.18-rc.1`，运行 `186ebf9b-0fc3-4b7e-9f76-f10711e066f9`）在隔离工作树完成开发（`gpt-6.2-sol`，候选 `4221dee`）与严格只读独立 QA（`claude` / `glm-5.4`，仅暴露 `Read/Glob/Grep`），首轮零返修通过（`AwaitingMerge` → `Done` / `qa: "passed"`）。
+- **回归验证**：锁定 `self-check`（`npm run build`）与 `fixed-e2e`（`npm run build && npm test`）均退出 `0`（251 项中 250 项通过、0 失败、1 项默认跳过的 opt-in 真实 CLI 冒烟）。
+- **边界说明**：不新增状态机阶段或必填配置；开发会话复用上限仅在业务项目显式开启 `persist_session: true` 且处于 Orca Chat 模式时生效。
