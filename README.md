@@ -68,6 +68,8 @@ agent-workflow init /path/to/your-project --minimal
 agent-workflow doctor --project /path/to/your-project
 ```
 
+`doctor --project` 在 Git 主检出根目录只读核验 Git 工作树清单。无法核验主检出、Git 工作树能力不足，或当前启用角色的客户端帮助或版本检查失败时退出 1。普通目录仍可查看配置，输出会注明交付条件未验证。默认体检只检查本机工具和配置，登录、模型访问和实际交付以另外的探测和验收为准。
+
 - **会写入**：[AGENTS.md](AGENTS.md)（自动总控路由）、`CLAUDE.md`、[docs/README.md](templates/docs-readme.md)（文档路由与仓库卫生红线导航，不预建空业务目录）、`.agents/skills/` 与 `.claude/skills/`（含 `project-orchestrator` 等 8 套双宿主 Skill）、9 份短参考、[实施计划模板](templates/implementation-plan.md)、`.gitignore` 追加 `/.agent-runtime/`，以及缺失时自动按 Go / Node 生成 `.workflow/project.yaml`。
 - **不会覆盖**：你已有的 `AGENTS.md`、`CLAUDE.md`、`docs/README.md`、`.workflow/project.yaml` 与 `.workflow/agents.yaml`（后续 `sync` 亦不触碰业务配置与 `docs/README.md`）。
 - **后续框架升级同步**：在框架目录更新源码并 `npm run build` 后，到业务仓运行下面一条命令即可无损升级同步区（不碰你的业务配置）：
@@ -155,7 +157,7 @@ fix: { runtime: codex,  model: gpt-6.2-sol, effort: low }
 - `agent-workflow doctor --project .` 显示各角色的请求值和来源。省略 `--effort` 会继承原值。用 `role set --effort default` 清除继承并交给客户端决定。明确指定时 Codex 使用 `model_reasoning_effort`，Claude、agy 和 Orca Chat 使用 `--effort`。
 - Codex 的 `gpt-6.2-sol` 可指定 `low / medium / high / xhigh / max / ultra`。本次验证的客户端将 `max` 标为最高推理深度，`ultra` 还允许自动委派。使用前核对当前客户端的 [model/list](https://developers.openai.com/codex/app-server/) 或 Orca 的 `agent models --agent codex --json`。项目默认值不会被升级改写。
 - 新 QA 通道可按需运行 `agent-workflow doctor --project . --plan-key KEY --probe-qa`。仅支持固定参数的 Codex、Claude 和 agy。这会发起真实的只读模型调用，可能消耗额度。有 Read 权限时读取临时合成文件，否则只验证内联合成内容的 JSON 回复。普通 doctor 不做这次推理。探测通过仅说明该样本可用，别名背后的实际模型、强度和可用额度仍取决于客户端及服务。
-- 可以对 Bot 说“这单只换开发”“仅把返修调低”“QA 用客户端默认强度”“显示当前分工”或“恢复这单默认”。Bot 用 `role set/show/clear` 管理临时配置。长期调整先用 `role default` 预览，经确认后加 `--apply`。取消或合并确认后自动清除任务级覆盖。
+- 可以对 Bot 说“这单只换开发”“仅把返修调低”“QA 用客户端默认强度”“显示当前分工”或“恢复这单默认”。Bot 用 `role set/show/clear` 管理临时配置。长期调整先用 `role default` 只读预览，经确认后加 `--apply`，按应用时的最新配置重新计算并写入。取消或合并确认后自动清除任务级覆盖。
 
 ### 接入自定义客户端
 

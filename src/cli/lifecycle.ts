@@ -7,13 +7,13 @@ import { clearTaskOverrides } from '../config/overrides.js';
 import { loadConfig, readData } from '../config/loader.js';
 import { consumeTestRequest, dispatchOnce, type Consume, type TestNote, type TestRequest } from '../engine/dispatcher.js';
 import { handoffGate, mergeHeadGate } from '../engine/gates.js';
-import { assertDispatcherHost, errorCode, requestLeaseCancellation, requestLeasePause, withLease } from '../engine/lease.js';
+import { assertDispatcherHost, errorCode, isSafeId, requestLeaseCancellation, requestLeasePause, withLease } from '../engine/lease.js';
 import { type DeliveryInput, type DeliveryState, runDelivery, runSnapshot, sessionSummary } from '../engine/runner-delivery.js';
 import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
 import { FileStateStore } from '../engine/store.js';
 import { assertCleanCandidate, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
 import { GitLabHttpError, GitLabTaskBackend } from '../integrations/gitlab.js';
-import { assertIsolatedWorktree, recoverOwnedWorktree } from '../integrations/worktree.js';
+import { assertIsolatedWorktree, assertWorktreeCapability, recoverOwnedWorktree } from '../integrations/worktree.js';
 import { finalizeOrcaRun } from '../integrations/orca.js';
 import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, requireQaProbe, resolveApprovedTask, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
@@ -49,6 +49,8 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     }
     const requested = planKey ? undefined
       : await readWorkflowInput(repo, values.recipe, '--recipe', 'delivery') as DeliveryRecipe;
+    if (!planKey && !requested?.developer) throw new Error('TestRequest consumption requires the developer identity in its handoff recipe');
+    await assertWorktreeCapability(repo);
     const { config, config_hash, overrideSnapshot } = await loadConfig({ ...opts, planKey: planKey ?? requested?.planKey });
     const backend = taskBackend(repo, config);
     let recipe: DeliveryRecipe;
@@ -61,7 +63,6 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       };
     } else {
       recipe = requested!;
-      if (!recipe.developer) throw new Error('TestRequest consumption requires the developer identity in its handoff recipe');
     }
     if (command === 'dispatch' && backend instanceof GitLabTaskBackend && (await backend.get(recipe.planKey))?.stage === 'stage:done') {
       console.log('[]');
@@ -103,6 +104,16 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
 
   const runId = values.run;
   if (!runId) throw new Error('A --run ID is required');
+  if (command === 'reverify' || command === 'resume' || command === 'submit') {
+    if (!isSafeId(runId)) throw new Error('Invalid run ID');
+    if (command === 'submit') {
+      if (!values.commit) throw new Error('Submit requires a new --commit SHA');
+      if (!isSha(values.commit)) throw new Error('Submit requires a full candidate SHA');
+    } else if (command === 'resume' && values.commit) {
+      throw new Error('Use submit to supply a new commit');
+    }
+    await assertWorktreeCapability(repo);
+  }
   const read = async () => {
     const state = await store.readState<DeliveryState>(runId);
     if (!state?.stage) throw new Error('Delivery run not found');
@@ -348,8 +359,6 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     if (command === 'submit' && (saved.recipe.reverify || config.gitlab && saved.recipe.verificationOnly)) {
       throw new Error('Verification-only run. Start a new QA request for a different candidate.');
     }
-    if (command === 'submit' && !values.commit) throw new Error('Submit requires a new --commit SHA');
-    if (command !== 'submit' && values.commit) throw new Error('Use submit to supply a new commit');
     if (state.stage === 'PausedDesign' && resumeStage === 'ReadyForDev') {
       const manifest = await store.readArtifact(runId, 'delivery-input.json');
       if (saved.recipe.verificationOnly || (manifest && JSON.parse(manifest).task?.task_mode === 'test_only')) {

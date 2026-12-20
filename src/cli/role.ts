@@ -6,7 +6,7 @@ import { optionError } from '../adapters/options.js';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
 import { loadConfig, type ConfigOptions } from '../config/loader.js';
 import { clearTaskOverrides, roles, updateTaskOverrides, writeAtomic, type Role, type RolePatch } from '../config/overrides.js';
-import { withLease } from '../engine/lease.js';
+import { errorCode, withLease, type Lease } from '../engine/lease.js';
 import type { Profile } from '../types/index.js';
 
 type Loaded = Awaited<ReturnType<typeof loadConfig>>;
@@ -116,11 +116,22 @@ function applyRoleYamlEdits(source: string, original: YamlDocument, rendered: st
 
 async function projectDefault(root: string, opts: ConfigOptions, role: Role, patch: RolePatch, apply: boolean) {
   const dir = join(root, '.workflow'), path = join(dir, 'project.yaml');
-  return withLease(root, 'role-project-default', async lease => {
-    if (!(await lstat(dir)).isDirectory()) throw new Error('Expected a project configuration directory');
-    const stat = await lstat(path);
-    if (!stat.isFile() || stat.nlink !== 1) throw new Error('Expected a regular project configuration file');
-    const original = await readFile(path, 'utf8');
+  const inspect = async () => {
+    try {
+      const directory = await lstat(dir);
+      if (!directory.isDirectory()) throw new Error('Expected a project configuration directory');
+      const file = await lstat(path);
+      if (!file.isFile() || file.nlink !== 1) throw new Error('Expected a regular project configuration file');
+      return { directory, file };
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') throw new Error('Missing project configuration .workflow/project.yaml');
+      throw error;
+    }
+  };
+  const prepare = async (lease?: Lease) => {
+    const { directory, file } = await inspect();
+    const contents = await readFile(path);
+    const original = contents.toString('utf8');
     const source = original.replace(/\r\n/g, '\n');
     const parse = (text: string) => YAML.parseDocument(text, { merge: false, maxAliasCount: 0, keepCstNodes: true });
     const doc = parse(source);
@@ -150,12 +161,18 @@ async function projectDefault(root: string, opts: ConfigOptions, role: Role, pat
     }
     if (updated.errors.length) throw new Error('Invalid updated project YAML');
     const loaded = validateRoles(await loadConfig({ ...opts, projectConfig: updated.toJSON() }));
-    if (apply) await lease.fenced(async () => {
-      if (await readFile(path, 'utf8') !== original) throw new Error('Project configuration changed during preview');
-      await writeAtomic(path, original.includes('\r\n') ? candidate.replace(/\n/g, '\r\n') : candidate, stat.mode & 0o777);
+    if (lease) await lease.fenced(async () => {
+      const current = await inspect();
+      if (current.directory.dev !== directory.dev || current.directory.ino !== directory.ino ||
+          current.file.dev !== file.dev || current.file.ino !== file.ino || current.file.mode !== file.mode ||
+          !(await readFile(path)).equals(contents)) {
+        throw new Error('Project configuration changed during apply');
+      }
+      await writeAtomic(path, original.includes('\r\n') ? candidate.replace(/\n/g, '\r\n') : candidate, file.mode & 0o777);
     });
     return { applied: apply, roles: describe(loaded) };
-  });
+  };
+  return apply ? withLease(root, 'role-project-default', prepare) : prepare();
 }
 
 export async function roleCli([command, ...args]: string[]): Promise<number> {

@@ -18,6 +18,7 @@ import { MockExecutionAdapter } from '../executors/mock.js';
 import { GitLabCIExecutor } from '../executors/gitlab-ci.js';
 import { SSHExecutor } from '../executors/ssh.js';
 import { GitLabClient, type GitLabConfig } from '../integrations/gitlab.js';
+import { assertWorktreeCapability, hasGitMarker } from '../integrations/worktree.js';
 import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js';
 import { initProject, setupGlobal, syncOrcaBotSoul } from './init.js';
 import { formatLegacyDoctorWarning, inspectLegacy, migrateCli } from './migrate.js';
@@ -102,7 +103,7 @@ async function probeRemoteTargets(config: AgentConfig, cwd: string): Promise<{ o
   return { ok: results.every(r => r.ok), lines: ['Remote check:', ...results.map(r => r.line)] };
 }
 
-function showRoles({ config, sources }: Awaited<ReturnType<typeof loadConfig>>): boolean {
+function showRoles({ config, sources }: Awaited<ReturnType<typeof loadConfig>>) {
   const secrets = environmentSecrets();
   const show = (value: string) => console.log(redactText(value, secrets));
   const gl = config.gitlab;
@@ -112,6 +113,7 @@ function showRoles({ config, sources }: Awaited<ReturnType<typeof loadConfig>>):
   if (gl) console.log('GitLab 调度 · --drain 顺序处理，--max-tasks 限制任务总数。');
   console.log('角色请求（模型别名对应的后端及实际推理强度未知）');
   let valid = true;
+  const selectedRuntimes = new Set<string>();
   for (const role of ['dev', 'qa', 'fix']) {
     const name = config.profiles[role] ? role : role === 'fix' ? 'dev' : config.default_profile;
     const profile = config.profiles[name];
@@ -121,6 +123,7 @@ function showRoles({ config, sources }: Awaited<ReturnType<typeof loadConfig>>):
     const source = { ...(role === 'fix' ? sources.get('dev') : {}), ...sources.get(name) };
     const via = !sources.has(name) || role !== name ? ` 继承 ${sources.has(name) ? name : 'dev'}` : '';
     const disabled = role === 'fix' && config.auto_fix === false;
+    if (!disabled) selectedRuntimes.add(runtime);
     const issue = optionError(spec, effort, tools, model) ?? (role === 'qa' && (profile.persist_session ||
       tools.some(tool => !['Read', 'Glob', 'Grep'].includes(tool))) ? 'QA requires a read-only tool profile and a fresh session' : '');
     if (issue && !disabled) valid = false;
@@ -145,20 +148,30 @@ function showRoles({ config, sources }: Awaited<ReturnType<typeof loadConfig>>):
     console.log('目标名与 local、ssh 或 gitlab-ci 简写重名时，用 profiles: { qa: { execution_target: 目标名 } } 指定原名。');
   }
   console.log('--check-remote 仅探测已登记的远端连接与入口，实际验收以候选版本的测试回执为准。');
-  return valid;
+  return { valid, selectedRuntimes };
 }
 
 async function doctor(argv: string[]): Promise<number> {
   const { values } = parseArgs({ args: argv, options: { ...configOptions, 'plan-key': { type: 'string' }, run: { type: 'string' }, 'check-remote': { type: 'boolean' }, 'probe-qa': { type: 'boolean' } } });
   console.log(`agent-workflow ${await frameworkVersion()}`);
   const cwd = resolve(values.project ?? '.');
+  const projectDiagnosis = values.project || values.global || values.override || values['plan-key'] || values.run ||
+    values['check-remote'] || values['probe-qa'];
+  const gitProject = Boolean(projectDiagnosis && await hasGitMarker(cwd));
+  if (gitProject) {
+    await assertWorktreeCapability(cwd);
+    console.log('Git 工作树只读检查通过，创建权限未验证。');
+  } else {
+    console.log('Git 项目交付条件未验证。');
+  }
   let rolesValid = true;
+  let selectedRuntimes = new Set<string>();
   let runtimes: Record<string, RuntimeSpec>, keepSkills: string[] | undefined, loadedConfig: AgentConfig | undefined;
-  if (values.project || values.global || values.override || values['plan-key'] || values.run || values['check-remote'] || values['probe-qa']) {
+  if (projectDiagnosis) {
     try {
       const loaded = await loadConfig({ projectRoot: cwd, globalPath: values.global, overridePath: values.override, planKey: values['plan-key'], runId: values.run });
       loadedConfig = loaded.config;
-      rolesValid = showRoles(loaded);
+      ({ valid: rolesValid, selectedRuntimes } = showRoles(loaded));
       runtimes = loadedConfig.runtimes;
       keepSkills = loadedConfig.keep_skills;
     } catch (error) {
@@ -170,11 +183,15 @@ async function doctor(argv: string[]): Promise<number> {
           !(error instanceof Error) || !error.message.startsWith('Invalid agent-config:')) {
         throw error;
       }
+      console.log('未配置项目角色，以下是样例的工具清单，真实交付能力未验证。');
       ({ runtimes } = await readData(exampleAgentsPath) as { runtimes: Record<string, RuntimeSpec> });
     }
   } else {
     // The shipped sample provides a probe list without consulting project credentials.
     ({ runtimes } = await readData(exampleAgentsPath) as { runtimes: Record<string, RuntimeSpec> });
+  }
+  if ([...selectedRuntimes].some(name => runtimes[name]?.kind === 'mock')) {
+    console.log('当前角色使用模拟通道，真实交付能力未验证。');
   }
   console.log(`Node ${process.version} (${process.platform}/${process.arch})`);
   if (values['probe-qa'] && loadedConfig) {
@@ -188,7 +205,9 @@ async function doctor(argv: string[]): Promise<number> {
     })));
     for (const { name, runtime, result } of checks) {
       const label = runtime.kind === 'mock' ? 'fixture' : result.available ? 'help/version OK' : 'unavailable';
-      console.log(redactText(`${name}: ${label} (${result.detail})`, environmentSecrets()));
+      const requiredFailed = gitProject && selectedRuntimes.has(name) && runtime.kind !== 'mock' && !result.available;
+      if (requiredFailed) rolesValid = false;
+      console.log(redactText(`${name}: ${label} (${result.detail})${requiredFailed ? ' · 当前启用角色需要此客户端' : ''}`, environmentSecrets()));
     }
     console.log('Help/version checks do not verify sign-in, model access, or File-Out.');
   }
@@ -196,12 +215,13 @@ async function doctor(argv: string[]): Promise<number> {
     const legacy = await inspectLegacy(cwd, { keepSkills });
     for (const line of formatLegacyDoctorWarning(legacy, values.project)) console.log(line);
   }
+  if (!rolesValid) return 1;
   if (values['check-remote'] && loadedConfig) {
     const remote = await probeRemoteTargets(loadedConfig, cwd);
     for (const line of remote.lines) console.log(redactText(line, environmentSecrets()));
     if (!remote.ok) return 1;
   }
-  return rolesValid ? 0 : 1;
+  return 0;
 }
 
 async function run(argv: string[]): Promise<number> {

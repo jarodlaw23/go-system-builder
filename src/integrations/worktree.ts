@@ -45,8 +45,43 @@ async function mainRoot(repo: string): Promise<string> {
   return root;
 }
 
+export async function hasGitMarker(repo: string): Promise<boolean> {
+  try {
+    await lstat(join(repo, '.git'));
+    return true;
+  } catch (error) {
+    if (code(error) === 'ENOENT') return false;
+    throw new Error('Cannot inspect the project .git marker. Check access to the main checkout.');
+  }
+}
+
+function listWorktrees(root: string): Promise<string> {
+  return git(root, ['worktree', 'list', '--porcelain', '-z']);
+}
+
+// Read-only so callers can check before taking leases or even reading a task backend.
+export async function assertWorktreeCapability(repo: string): Promise<void> {
+  let root: string;
+  try {
+    root = await mainRoot(repo);
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Git rev-parse failed (ENOENT)') {
+      throw new Error('Git worktree preflight failed: Git executable not found. Install Git and make it available on PATH.');
+    }
+    throw new Error('Git worktree preflight failed: cannot verify the main checkout root. Use the main Git checkout and check Git access.');
+  }
+  try {
+    const listing = await listWorktrees(root);
+    const first = listing.split('\0', 1)[0];
+    if (listing.endsWith('\0\0') && first?.startsWith('worktree ') && await realpath(first.slice(9)) === root) return;
+  } catch {
+    // Use a fixed diagnostic rather than printing repository metadata or subprocess output.
+  }
+  throw new Error('Git worktree preflight failed: cannot read the worktree registry with git worktree list --porcelain -z. Check repository access and use a Git version that supports this command.');
+}
+
 async function registeredWorktree(root: string, path: string): Promise<string[] | undefined> {
-  const entries = (await git(root, ['worktree', 'list', '--porcelain', '-z'])).split('\0\0');
+  const entries = (await listWorktrees(root)).split('\0\0');
   return entries.map(entry => entry.split('\0')).find(fields => fields[0] === `worktree ${path}`);
 }
 

@@ -207,7 +207,7 @@ agent-workflow doctor --project . --plan-key KEY --check-remote
 - 在 `execution_targets.<目标>` 下指定可选的 `environment_target`，引用 `environment_targets` 的真实隔离环境。绑定后可以只选目标，避免对同一角色再写矛盾的环境或 `build_id`。旧项目未设置绑定时仍按原配置解析，换位置前核对两者，必要时在同一覆盖文件的 `profiles.qa` 同时写 `execution_target` 和 `environment_target`。单改模型不更换测试位置。
 - 切回本地也需要核对环境。`init --minimal` 项目可以给已有 `project-local` 增加 `environment_target: isolated-project`，保留原有 `commands`。这样即使默认 QA 在远程，新任务也能用 `qa: { where: local }` 同时切回本地环境。项目若使用 `project-local` 等自定义名称，则给该目标绑定实际本地环境并按原名选择。
 - 覆盖优先级依次为显式 `--override FILE`、`--run ID` 的运行快照、`--plan-key KEY` 的任务覆盖、项目默认。调度机按项目和任务保存最小角色差异。显式文件若还覆盖了其他配置，恢复时仍需提供原文件以通过指纹核对。另一个工作站接力时走 GitLab 的已批准交接并核对 SHA。
-- `role set` 支持用 `--also-fix` 同时更改开发和返修。只修改开发时保留适用的原返修配置。清除待启动覆盖用 `role clear`，查看历史运行用 `role show --run ID`。维护人用 `role default` 预览项目默认值变更，在确认后用 `--apply` 落盘。
+- `role set` 支持用 `--also-fix` 同时更改开发和返修。只修改开发时保留适用的原返修配置。清除待启动覆盖用 `role clear`，查看历史运行用 `role show --run ID`。维护人用 `role default` 预览项目默认值变更，成功和失败都不会创建目录、文件或写租约。确认后用 `--apply` 持锁读取当时的配置，经校验后原子写入。应用过程中发现内容冲突会拒绝写入。分次执行时以应用时重新读取的配置为准。
 - 用户显式授权后，可运行 `doctor --probe-qa` 单独检查模型通道，也可给 `run delivery`、`dispatch --once` 和 `reverify` 加 `--probe-qa`。预检只访问合成输入，失败时本次交付派发零条远端流水线。复验通过新运行和新请求收证，保留原开发交接。原候选或 MR 头漂移、有未提交草稿或原运行仍活跃时拒绝复验。
 - `telemetry.json` 包含每次阶段调用的请求强度和客户端报告的模型及 token 用量，按字段汇总已知用量。缺失字段记为 `null`。MR 的受管 QA 评论关联当前候选、Issue 和经过校验的截图，列出合后环境实测及其他未覆盖的边界。
 - 每个项目保留一个自动调度入口。`dispatcher_host` 填调度机的实际主机名，`allowed_trigger_users` 只列获准身份。`run test` 读取本机系统用户名，处理 GitLab 测试请求时核对评论作者的 GitLab 用户名。两者都与 SSH 登录账号分开。共享本机账号不能区分具体操作人。同一调度目录按项目和 Issue 互斥领取。不同工作站或克隆各有本地锁，跨机请按待测交接接力，避免同时领同一单。切到 SSH 测试不会迁移模型客户端，也不会自动满足 `require_different_host` 的异机验收要求。
@@ -332,7 +332,9 @@ build_checks:
 
 #### 什么时候算接通
 
-1. `doctor` 核对选择与来源。`--check-remote` 会探测所有已登记目标，只能确认接口可读或 SSH 脚本可执行。连通成功不代表业务验证成功。
+1. 裸 `doctor` 列出工具。`doctor --project` 核对配置选择与来源，并在存在 `.git` 标记时从主检出执行只读的 `git worktree list --porcelain -z`。无法核验时退出 1。普通目录显示交付条件未验证。常规 Git 项目体检中，已选且启用的客户端帮助或版本检查失败时退出 1。备用通道或仅用于禁用返修的通道只提示。样例与模拟通道只用于诊断，工作树创建权限和真实交付需要另行验收。
+   - 同时指定 `--probe-qa` 和 `--check-remote` 时依次核验 Git、探测 QA、检查已登记的远端连接，前项失败即停止。`--probe-qa` 只运行 QA 探测，省略整套帮助或版本检查。两项探测均需显式指定，远端连通结果只说明接口可访问或 SSH 入口可执行。
+   - `run delivery`、`run test`、`dispatch --once` 和 `gitlab next --run` 在首次可能写入的任务访问前核验 Git。连续派单每轮复核，前几轮已完成的操作仍保留。`reverify`、`resume` 和 `submit` 在写租约和更改保留工作树前核验，检查失败时保留原运行和证据。查询仍可用，普通 `gitlab next`、合前确认与取消继续遵照各自的授权和副作用规则。
 2. 双方按约定实现[项目检查函数](../../templates/ci/remote-verify.sh)。SSH 默认 `fixed-e2e`，CI 默认 `ci-verify`。自动派发还会加入任务的必检命令。项目须在受信脚本登记每个实际 ID，并在 CI 作业放行同名 ID。脚本模板保留未配置时失败的行为。检查退出码、候选、请求、命令与实际构建标识。环境生命周期命令仍由调度机发起，需对接真实隔离资源，不能只回显本机版本。
 3. 用远端可取的候选分别做一次成功与受控失败的测试，确认旧提交、另一项目、缺少必检证据均无法误报通过。再跑一轮完整交付。浏览器回执区分模拟接口和真实集成，部署后按实际制品与业务路径另行验收。部署状态不会由测试机名推断。
 

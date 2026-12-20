@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util';
 import { loadConfig, loadTaskBackendConfig, loadTriggerActors } from '../config/loader.js';
 import { auditRemoteBranches } from '../integrations/git.js';
 import { GitLabTaskBackend } from '../integrations/gitlab.js';
+import { assertWorktreeCapability } from '../integrations/worktree.js';
 import { beginDelivery, deriveDeliveryRecipe } from './workflows.js';
 
 export async function gitlabCli(argv: string[]): Promise<number> {
@@ -44,6 +45,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
     if (values.drain && !values.run) throw new Error('gitlab next --drain requires --run');
     const backend = new GitLabTaskBackend(repo, gitlab, actors);
     if (!values.drain) {
+      if (values.run) await assertWorktreeCapability(repo);
       const next = await backend.nextBoardTask({ role });
       if (!next) { console.log('null'); return 0; }
       if (!values.run) { console.log(JSON.stringify(next, null, 2)); return 0; }
@@ -59,6 +61,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
     const seen = new Set<string>();
     let stoppedReason = 'queue_empty';
     for (let i = 0; i < maxTasks; i++) {
+      await assertWorktreeCapability(repo);
       const next = await backend.nextBoardTask({ role });
       if (!next) { stoppedReason = 'queue_empty'; break; }
       if (seen.has(next.task.plan_key)) { stoppedReason = 'repeated_task'; break; }

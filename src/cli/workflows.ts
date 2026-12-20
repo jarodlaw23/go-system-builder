@@ -27,6 +27,7 @@ import { LocalExecutor } from '../executors/local.js';
 import { currentBranch, git, gitDiffEntries, gitNetwork, headSha, isSha, pushCandidateBranch, resolveCommit } from '../integrations/git.js';
 import { OrcaBridge, parseJsonOutput } from '../integrations/orca.js';
 import { LocalTaskBackend, type DesignApproval, type TaskSpec } from '../integrations/task-backend.js';
+import { assertWorktreeCapability } from '../integrations/worktree.js';
 
 export interface DeliveryRecipe { planKey: string; gitlabIssue?: string | null; developProfile: string; testProfile: string; fixProfile?: string;
   baseSha?: string; baseBranch?: string; finalTargetBranch?: string; targetBranch?: string; workBranch?: string; candidateSha?: string; mrIid?: number;
@@ -1099,6 +1100,7 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
     }
   }
   if (!planKey) throw new Error('A delivery plan key is required');
+  await assertWorktreeCapability(repo);
   const { config, config_hash, overrideSnapshot } = await loadConfig({
     projectRoot: repo, globalPath: values.global, overridePath: values.override, planKey,
   });
