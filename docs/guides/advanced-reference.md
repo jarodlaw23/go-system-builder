@@ -17,7 +17,7 @@
 
 ## 2. 配置层级、完整六维结构与自定义运行时
 
-配置按 **`全局 (~/.config/agent-workflow/config.yaml) → 项目 (.workflow/agents.yaml → .workflow/project.yaml) → 任务或运行覆盖`** 合并：映射按键合并、数组整体替换；使用简写键（`dev`/`qa`/`fix`/`checks`）时先在内存展开再做完整六维 Schema 与引用校验，并计算不可变 `config_hash`。
+配置按 **`全局 (~/.config/agent-workflow/config.yaml) → 项目（仓内 .workflow/agents.yaml → .workflow/project.yaml，或仓外绑定） → 任务或运行覆盖`** 合并：映射按键合并、数组整体替换；使用简写键（`dev`/`qa`/`fix`/`checks`）时先在内存展开再做完整六维 Schema 与引用校验，并计算不可变 `config_hash`。
 
 - **参考样例**：[模型与宿主样例](../../config/agents.example.yaml)、[执行与环境样例](../../config/project.example.yaml)。
 - **六大维度**：`model`、`runtime`（`mock` / `codex` / `agy` / `zcode` / `claude` / `generic-cli`）、`agent_host`（`local` / `remote-approved`）、`tool_profile`（如 `qa-readonly` 禁写）、`execution_target`（`local` / `ssh` / `gitlab-ci` / `mock`）、`environment_target`（`isolated_test` 等，`verify_identity` 必须输出 `{candidate_sha, build_id}`）。
@@ -46,6 +46,16 @@ runtimes:
 - 精简项目可省略已引用的内置定义。框架补齐本机 `developer`、`dev-write`、`qa-readonly`、`no-tools` 和本地 `isolated-project`，保留显式定义。远端目标仍须登记配套隔离环境。[项目示例](../../config/project.example.yaml)
 
 ---
+
+<a id="external-project"></a>
+
+### 本机私有仓外绑定
+
+- `project bind --project DIR [--from FILE] [--global FILE]` 默认预览。确认 Git 主检出和源 YAML 后加 `--apply`。登记保存在全局配置文件同级的 `projects/`，目录权限为 `0700`，文件为 `0600`。仓内项目 YAML 与仓外层互斥。源 YAML 可引用 `token_env`，凭据值由运行环境提供。
+- `project list [--global FILE]` 核对已登记目录、身份失配或仓内冲突。登记检查主检出路径、Git 公共目录、根提交集合和脱敏远端。远端调整后用 `project bind --project DIR --force --apply` 刷新身份和保留 YAML 原文，提供 `--from FILE` 才替换 YAML。旧目录删除、移动或出现仓内配置后，仍可对原目录执行 `project unbind --project DIR --apply`。
+- `project show --project DIR [--orca-bot NAME] [--json]` 查看安装版本、34 项受管资产的框架回退、仓内一致或差异遮蔽，以及业务入口和 Bot 托管块状态。`doctor --project DIR` 同时核对配置和规则来源。
+- `role default` 预览仍为只读。加 `--apply` 时仓外项目只更新私有 YAML。任务级 `role set` 仍写任务覆盖，`migrate --cleanup-legacy --project DIR [--global FILE] --dry-run` 读取项目的 `keep_skills`。有效配置改变后，已保存的运行仍按原 `config_hash` 核对。
+- 要求原工作区绝对零写入时，从已提交基线建立独立克隆，再在克隆中绑定并进入正式交付。
 
 ## 3. 单次推理、独立测试与真实模型冒烟
 

@@ -9,7 +9,7 @@
 | `docs/guides/`（说明书与教程） | 新接入同事、项目维护人、日常使用者 | [5 分钟上手教程](guides/getting-started.md) · [Orca Bot 日常使用说明书](guides/orca-bot-playbook.md) · [老项目迁移手册](guides/migration-from-legacy.md) · [进阶与底层参考手册](guides/advanced-reference.md) |
 | `docs/architecture/`（现行架构） | 框架维护人、架构审查 | [通用多 Agent 框架架构蓝图](architecture/framework-blueprint.md) |
 | `docs/decisions/`（架构决策 ADR） | 框架维护人、设计追溯 | [ADR-001 核心决策](decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](decisions/ADR-002-ux-and-runtime-evolutions.md) |
-| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.19` 版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
+| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.21` 版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
 
 ---
 
@@ -17,6 +17,7 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
+| `fw-v0.4.20-rc.1` 本地候选 | 私有仓外项目配置与接入来源核验 | `project bind` 预览 Git 主检出绑定，`project show` 与 `doctor --project` 核对配置、规则和 Skill 来源 | [设计与验收](plans/fw-v0.4.21.md) · [操作参考](guides/advanced-reference.md#external-project) |
 | `fw-v0.4.19-rc.1`，起点 `d54243b`，发布 `4221dee` | Orca 开发会话异常清理与 QA 返修复用上限，设计期单轮只读审查与可见变更确认 | 沿用既有交付阶段和项目配置。开发期允许子 Agent 并行只读查证，由主 Agent 收口写入 | [设计与验收](plans/fw-v0.4.19.md) · 已发布候选标签 |
 | `fw-v0.4.18-rc.1`，起点 `709852d`，发布 `2b473d5` | 通过 QA 的开发 MR 可主动合并，新增三灯分级授权与一命令一 AC | 复用合前门禁，以已验 SHA 锁定 GitLab 合并请求，项目可关闭主动合并 | [设计与验收](plans/fw-v0.4.18.md) · 已发布候选标签 |
 | `fw-v0.4.17-rc.1`，起点 `4216fa3`，发布 `6f7317f` | 自动生成的 MR 描述和交接模板改用「合前说明」普通列表，消除虚假的未完成任务计数 | 沿用现有合并前 SHA 校验和源分支配置 | [设计与验收](plans/fw-v0.4.17.md) · 已发布候选标签 |

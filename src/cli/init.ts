@@ -1,10 +1,11 @@
 import { constants, type Stats } from 'node:fs';
-import { access, lstat, link, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, lstat, link, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { hostname, userInfo } from 'node:os';
 import { basename, delimiter, dirname, join, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { defaultGlobalConfig, ensureBuiltinRuntime, localEnvironment, type AgentConfig } from '../config/loader.js';
+import { verifyExternalBinding } from '../config/registry.js';
 import { validateContract } from '../contracts/validator.js';
 import { errorCode } from '../engine/lease.js';
 
@@ -81,6 +82,45 @@ async function syncPaths(): Promise<string[]> {
     if (entry.isFile() && /^[a-z0-9-]+\.md$/.test(entry.name)) paths.push(`.agents/references/${entry.name}`);
   }
   return paths.sort();
+}
+
+export async function frameworkVersion(): Promise<string> {
+  const pkg = JSON.parse(await readFile(join(frameworkRoot, 'package.json'), 'utf8'));
+  return `fw-v${pkg.version}`;
+}
+
+async function projectFile(root: string, path: string) {
+  let target = root;
+  const parts = path.split('/');
+  for (const [index, part] of parts.entries()) {
+    target = join(target, part);
+    const info = await inspect(target);
+    if (!info || index === parts.length - 1 || !info.isDirectory()) {
+      return { target, info, obstructed: !!info && index < parts.length - 1 };
+    }
+  }
+  throw new Error('Expected a managed project path');
+}
+
+export async function inspectProjectSources(projectDir: string) {
+  const root = await realpath(projectDir);
+  const counts = { 'framework-only': 0, 'in-repo-synced': 0, 'in-repo-drifted': 0 };
+  const items = [];
+  for (const path of await syncPaths()) {
+    const { target, info, obstructed } = await projectFile(root, path);
+    const status = !info ? 'framework-only' : !obstructed && info.isFile() &&
+      (await readRegular(target))?.equals(await sourceFile(path)) ? 'in-repo-synced' : 'in-repo-drifted';
+    counts[status]++;
+    items.push({ path, status });
+  }
+  const businessEntries = [];
+  for (const path of ['AGENTS.md', 'CLAUDE.md', 'docs/README.md']) {
+    const { info, obstructed } = await projectFile(root, path);
+    const status = !info ? 'missing' : obstructed || !info.isFile() ? 'in-repo-drifted' : 'preserved';
+    businessEntries.push({ path, status } as const);
+  }
+  return { frameworkVersion: await frameworkVersion(), frameworkPath: frameworkRoot,
+    managedAssets: { counts, items }, businessEntries };
 }
 
 function ignoreAddition(content: Buffer): Buffer | undefined {
@@ -166,6 +206,9 @@ async function install(root: string, operation: Operation): Promise<void> {
 
 export async function initProject(projectDir: string, options: InitOptions): Promise<InitAction[]> {
   const root = await resolveRoot(resolve(projectDir));
+  if (options.mode === 'init' && await verifyExternalBinding(root)) {
+    throw new Error('Project already uses an external binding. Use sync for managed assets or unbind before init.');
+  }
   const changes = await operations(root, options);
   if (!options.dryRun) {
     await mkdir(root, { recursive: true });
@@ -289,6 +332,36 @@ export async function setupGlobal(pathOption?: string, force = false, options: S
 const botMarkerStart = '<!-- agent-workflow:orca-bot:start -->';
 const botMarkerEnd = '<!-- agent-workflow:orca-bot:end -->';
 
+async function botSoulTarget(botName: string, homeDir: string) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(botName)) throw new Error('Invalid Orca bot name');
+  return resolveManagedTarget(join(homeDir, '.orca', 'bots', botName, 'SOUL.md'), homeDir);
+}
+
+async function botSoulBlock() {
+  const block = (await sourceFile('templates/orca/bot-soul.md')).toString('utf8').trim();
+  if (!block.startsWith(botMarkerStart) || !block.endsWith(botMarkerEnd)) throw new Error('Invalid framework Orca bot template markers');
+  return block;
+}
+
+function botBlockRange(current: string) {
+  const start = current.indexOf(botMarkerStart), end = current.indexOf(botMarkerEnd);
+  const markers = current.match(/<!--\s*agent-workflow:orca-bot:/gu) ?? [];
+  if (!markers.length) return undefined;
+  if (markers.length !== 2 || start === -1 || end < start ||
+      current.indexOf(botMarkerStart, start + 1) !== -1 || current.indexOf(botMarkerEnd, end + 1) !== -1) return null;
+  return { start, end: end + botMarkerEnd.length };
+}
+
+export async function inspectOrcaBotSoul(botName: string) {
+  const { path, target } = await botSoulTarget(botName, defaultGlobalConfig().home);
+  const content = await readRegular(target);
+  const current = content?.toString('utf8');
+  const range = current === undefined ? undefined : botBlockRange(current);
+  const status = current === undefined ? 'missing' : range === null ? 'malformed' : range === undefined ? 'unmanaged' :
+    current.slice(range.start, range.end) === await botSoulBlock() ? 'current' : 'outdated';
+  return { name: botName, path, status };
+}
+
 function orcaBotHeader(botName: string, rawProject?: string): string {
   if (rawProject === undefined) {
     return [
@@ -314,27 +387,24 @@ function orcaBotHeader(botName: string, rawProject?: string): string {
 export async function syncOrcaBotSoul(
   botName: string, options: { homeOverride?: string; project?: string } = {},
 ): Promise<{ path: string; action: 'create' | 'update' | 'append' | 'unchanged' }> {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(botName)) throw new Error(`Invalid Orca bot name: ${botName}`);
-  const header = orcaBotHeader(botName, options.project);
   const homeDir = options.homeOverride ?? defaultGlobalConfig().home;
-  const { path, root, managed, target } = await resolveManagedTarget(join(homeDir, '.orca', 'bots', botName, 'SOUL.md'), homeDir);
+  const { path, root, managed, target } = await botSoulTarget(botName, homeDir);
+  const header = orcaBotHeader(botName, options.project);
   const exists = await inspect(target);
   if (exists && !exists.isFile()) throw new Error(`Expected an ordinary file: ${path}`);
-  const block = (await sourceFile('templates/orca/bot-soul.md')).toString('utf8').trim();
-  if (!block.startsWith(botMarkerStart) || !block.endsWith(botMarkerEnd)) throw new Error('Invalid framework Orca bot template markers');
+  const block = await botSoulBlock();
   let action: 'create' | 'update' | 'append' | 'unchanged', next: string;
   if (!exists) {
     action = 'create';
     next = `${header}\n\n${block}\n`;
   } else {
     const current = (await readRegular(target))!.toString('utf8');
-    const start = current.indexOf(botMarkerStart), end = current.indexOf(botMarkerEnd);
-    if ((start === -1) !== (end === -1) || (start !== -1 && end < start) ||
-        (start !== -1 && (current.indexOf(botMarkerStart, start + 1) !== -1 || current.indexOf(botMarkerEnd, end + 1) !== -1))) {
+    const range = botBlockRange(current);
+    if (range === null) {
       throw new Error(`Malformed agent-workflow Orca bot markers in ${path}`);
     }
-    if (start !== -1) {
-      next = current.slice(0, start) + block + current.slice(end + botMarkerEnd.length);
+    if (range) {
+      next = current.slice(0, range.start) + block + current.slice(range.end);
       action = next === current ? 'unchanged' : 'update';
     } else {
       const prefix = current.replace(/[\r\n]+$/, '');

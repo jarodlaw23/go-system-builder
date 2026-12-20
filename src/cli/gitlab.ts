@@ -33,13 +33,13 @@ export async function gitlabCli(argv: string[]): Promise<number> {
   const actors = gitlab ? await loadTriggerActors(opts) : undefined;
 
   if (subcommand === 'bootstrap') {
-    if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml');
+    if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml (or external project binding)');
     const result = await new GitLabTaskBackend(repo, gitlab, actors).bootstrapBoard({ boardName: values.board });
     console.log(JSON.stringify(result, null, 2));
     return 0;
   }
   if (subcommand === 'next') {
-    if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml');
+    if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml (or external project binding)');
     const role = (values.role ?? 'all') as 'all' | 'dev' | 'qa';
     if (!['all', 'dev', 'qa'].includes(role)) throw new Error('gitlab next --role must be all, dev, or qa');
     if (values.drain && !values.run) throw new Error('gitlab next --drain requires --run');
@@ -80,7 +80,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
     return 0;
   }
   if (subcommand === 'close') {
-    if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml');
+    if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml (or external project binding)');
     const planKey = values['plan-key'];
     if (!planKey) throw new Error('gitlab close requires --plan-key KEY');
     await new GitLabTaskBackend(repo, gitlab, actors).closeMerged(planKey, values.evidence);

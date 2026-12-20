@@ -31,7 +31,7 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本轮候选为 `fw-v0.4.19-rc.1`。Orca 开发与返修会话在超时、异常降级或运行暂停时清理复用记录。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本地候选为 `fw-v0.4.20-rc.1`。Orca 开发与返修会话在超时、异常降级或运行暂停时清理复用记录。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
 
 ```bash
 which agent-workflow
@@ -76,6 +76,19 @@ agent-workflow doctor --project /path/to/your-project
   ```bash
   agent-workflow sync /path/to/your-project
   ```
+
+### 仓外绑定（仅写本机私有配置）
+
+已有全局设置且希望业务仓保持原样时，可在 Git 主检出显式指定项目目录。仓内已有项目配置时继续使用仓内接入。
+
+```bash
+agent-workflow project bind --project . --from /path/to/project.yaml
+agent-workflow project bind --project . --from /path/to/project.yaml --apply
+agent-workflow project show --project .
+agent-workflow doctor --project .
+```
+
+第一条命令仅预览，第二条写入全局设置目录旁的私有 `projects/`。省略 `--from` 可用全局默认值。`project list` 检查绑定状态，`project unbind --project . --apply` 清除登记。正式交付仍写运行状态和 Git 引用。原工作区要求全程零写入时，请在独立克隆中绑定并交付。[仓外接入与恢复](docs/guides/advanced-reference.md#external-project)
 
 ---
 
@@ -153,7 +166,7 @@ qa:  { runtime: claude, model: sonnet,      effort: medium }
 fix: { runtime: codex,  model: gpt-6.2-sol, effort: low }
 ```
 
-- 全局配置、`.workflow/agents.yaml`、`.workflow/project.yaml` 和任务覆盖逐层按字段覆盖。同一文件内简写优先于同名 `profiles`。单改模型保留工具限制、主机和测试目标。没有配置 `fix` 时沿用 `dev`，`setup --dev` 已写入独立 `fix`。设置 `auto_fix: false` 可关闭自动返修。
+- 全局配置、项目层和任务或运行覆盖逐层按字段覆盖。项目层来自仓内 `.workflow/agents.yaml` 和 `.workflow/project.yaml`，或者一份互斥的仓外项目配置。同一文件内简写优先于同名 `profiles`。单改模型保留工具限制、主机和测试目标。没有配置 `fix` 时沿用 `dev`，`setup --dev` 已写入独立 `fix`。设置 `auto_fix: false` 可关闭自动返修。
 - `agent-workflow doctor --project .` 显示各角色的请求值和来源。省略 `--effort` 会继承原值。用 `role set --effort default` 清除继承并交给客户端决定。明确指定时 Codex 使用 `model_reasoning_effort`，Claude、agy 和 Orca Chat 使用 `--effort`。
 - Codex 的 `gpt-6.2-sol` 可指定 `low / medium / high / xhigh / max / ultra`。本次验证的客户端将 `max` 标为最高推理深度，`ultra` 还允许自动委派。使用前核对当前客户端的 [model/list](https://developers.openai.com/codex/app-server/) 或 Orca 的 `agent models --agent codex --json`。项目默认值不会被升级改写。
 - 新 QA 通道可按需运行 `agent-workflow doctor --project . --plan-key KEY --probe-qa`。仅支持固定参数的 Codex、Claude 和 agy。这会发起真实的只读模型调用，可能消耗额度。有 Read 权限时读取临时合成文件，否则只验证内联合成内容的 JSON 回复。普通 doctor 不做这次推理。探测通过仅说明该样本可用，别名背后的实际模型、强度和可用额度仍取决于客户端及服务。

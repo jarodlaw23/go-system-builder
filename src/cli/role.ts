@@ -5,6 +5,7 @@ import YAML from 'yaml';
 import { optionError } from '../adapters/options.js';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
 import { loadConfig, type ConfigOptions } from '../config/loader.js';
+import { requireCredentialFree, updateExternalProject, verifyExternalBinding } from '../config/registry.js';
 import { clearTaskOverrides, roles, updateTaskOverrides, writeAtomic, type Role, type RolePatch } from '../config/overrides.js';
 import { errorCode, withLease, type Lease } from '../engine/lease.js';
 import type { Profile } from '../types/index.js';
@@ -114,7 +115,49 @@ function applyRoleYamlEdits(source: string, original: YamlDocument, rendered: st
   return candidate;
 }
 
+function editProjectRole(original: string, role: Role, patch: RolePatch) {
+  const source = original.replace(/\r\n/g, '\n');
+  const parse = (text: string) => YAML.parseDocument(text, { merge: false, maxAliasCount: 0, keepCstNodes: true });
+  const doc = parse(source);
+  if (doc.errors.length) throw new Error('Invalid project YAML');
+  const useProfiles = !doc.has(role) && doc.has('profiles');
+  const changes: string[][] = [];
+  for (const [key, value] of Object.entries(patch)) {
+    const profileKey = key === 'where' ? 'execution_target' : key;
+    const inProfile = useProfiles || (!doc.hasIn([role, key]) && doc.hasIn(['profiles', role, profileKey]));
+    const target = inProfile ? profileKey : key;
+    const path = [...(inProfile ? ['profiles', role] : [role]), target];
+    const normalized = inProfile && key === 'where' && typeof value === 'string' && Object.hasOwn(aliases, value)
+      ? aliases[value] : value;
+    const next = key === 'effort' && value === null ? 'default' : normalized;
+    changes.push(path);
+    const scalar = doc.getIn(path, true);
+    if (scalar && typeof scalar.value === 'string') scalar.value = next;
+    else doc.setIn(path, next);
+  }
+  const rendered = doc.toString();
+  const desired = parse(rendered);
+  let candidate = applyRoleYamlEdits(source, parse(source), rendered, desired, changes);
+  let updated = parse(candidate);
+  if (updated.errors.length || !isDeepStrictEqual(updated.toJSON(), desired.toJSON())) {
+    candidate = rendered;
+    updated = desired;
+  }
+  if (updated.errors.length) throw new Error('Invalid updated project YAML');
+  return { body: original.includes('\r\n') ? candidate.replace(/\n/g, '\r\n') : candidate, projectConfig: updated.toJSON() };
+}
+
 async function projectDefault(root: string, opts: ConfigOptions, role: Role, patch: RolePatch, apply: boolean) {
+  const external = await verifyExternalBinding(root, opts.globalPath);
+  if (external) {
+    const { body, projectConfig } = editProjectRole(external.entry.yaml, role, patch);
+    const loaded = validateRoles(await loadConfig({
+      ...opts, projectConfig, projectLayerName: 'external-project', ignoreExternalBinding: true,
+    }));
+    requireCredentialFree(body);
+    if (apply) await updateExternalProject(external.entry, body);
+    return { applied: apply, roles: describe(loaded) };
+  }
   const dir = join(root, '.workflow'), path = join(dir, 'project.yaml');
   const inspect = async () => {
     try {
@@ -131,36 +174,8 @@ async function projectDefault(root: string, opts: ConfigOptions, role: Role, pat
   const prepare = async (lease?: Lease) => {
     const { directory, file } = await inspect();
     const contents = await readFile(path);
-    const original = contents.toString('utf8');
-    const source = original.replace(/\r\n/g, '\n');
-    const parse = (text: string) => YAML.parseDocument(text, { merge: false, maxAliasCount: 0, keepCstNodes: true });
-    const doc = parse(source);
-    if (doc.errors.length) throw new Error('Invalid project YAML');
-    const useProfiles = !doc.has(role) && doc.has('profiles');
-    const changes: string[][] = [];
-    for (const [key, value] of Object.entries(patch)) {
-      const profileKey = key === 'where' ? 'execution_target' : key;
-      const inProfile = useProfiles || (!doc.hasIn([role, key]) && doc.hasIn(['profiles', role, profileKey]));
-      const target = inProfile ? profileKey : key;
-      const path = [...(inProfile ? ['profiles', role] : [role]), target];
-      const normalized = inProfile && key === 'where' && typeof value === 'string' && Object.hasOwn(aliases, value)
-        ? aliases[value] : value;
-      const next = key === 'effort' && value === null ? 'default' : normalized;
-      changes.push(path);
-      const scalar = doc.getIn(path, true);
-      if (scalar && typeof scalar.value === 'string') scalar.value = next;
-      else doc.setIn(path, next);
-    }
-    const rendered = doc.toString();
-    const desired = parse(rendered);
-    let candidate = applyRoleYamlEdits(source, parse(source), rendered, desired, changes);
-    let updated = parse(candidate);
-    if (updated.errors.length || !isDeepStrictEqual(updated.toJSON(), desired.toJSON())) {
-      candidate = rendered;
-      updated = desired;
-    }
-    if (updated.errors.length) throw new Error('Invalid updated project YAML');
-    const loaded = validateRoles(await loadConfig({ ...opts, projectConfig: updated.toJSON() }));
+    const { body, projectConfig } = editProjectRole(contents.toString('utf8'), role, patch);
+    const loaded = validateRoles(await loadConfig({ ...opts, projectConfig, ignoreExternalBinding: true }));
     if (lease) await lease.fenced(async () => {
       const current = await inspect();
       if (current.directory.dev !== directory.dev || current.directory.ino !== directory.ino ||
@@ -168,7 +183,7 @@ async function projectDefault(root: string, opts: ConfigOptions, role: Role, pat
           !(await readFile(path)).equals(contents)) {
         throw new Error('Project configuration changed during apply');
       }
-      await writeAtomic(path, original.includes('\r\n') ? candidate.replace(/\n/g, '\r\n') : candidate, file.mode & 0o777);
+      await writeAtomic(path, body, file.mode & 0o777);
     });
     return { applied: apply, roles: describe(loaded) };
   };
@@ -210,15 +225,17 @@ export async function roleCli([command, ...args]: string[]): Promise<number> {
       (command === 'show' || command === 'clear') && hasPatch) throw new Error('Role options do not match the subcommand');
   if (command === 'show') {
     const loaded = await loadConfig({ ...opts, overridePath: values.override, planKey, runId: values.run });
-    return print({ temporaryOverride: loaded.overrideKind !== 'default', overrideSource: loaded.overrideKind, roles: describe(loaded) });
+    return print({ temporaryOverride: loaded.overrideKind !== 'default', overrideSource: loaded.overrideKind, projectConfigSource: loaded.projectSource, roles: describe(loaded) });
   }
   if (command === 'clear' && planKey) {
+    await verifyExternalBinding(root, opts.globalPath);
     const remaining = await clearTaskOverrides(root, planKey, selected);
     return print({ cleared: selected ?? 'all', temporaryOverride: Object.keys(remaining).length > 0 });
   }
   if (!selected || !hasPatch) throw new Error('A role and at least one changed field are required');
   if (command === 'default' && planKey === undefined) return print(await projectDefault(root, opts, selected, patch, Boolean(values.apply)));
   if (command !== 'set' || !planKey) throw new Error('Use role set or clear with --plan-key, or role default without it');
+  await verifyExternalBinding(root, opts.globalPath);
   let loaded: Loaded | undefined;
   await updateTaskOverrides(root, planKey, async previous => {
     const prior = await loadConfig({ ...opts, override: previous });

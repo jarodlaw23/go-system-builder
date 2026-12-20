@@ -41,6 +41,8 @@
 
 [fw-v0.4.19](../plans/fw-v0.4.19.md) 补齐 `OrcaBridge` 开发会话复用的生命周期护栏（超时、异常降级无头或 `Paused` 时清空 `devSessionId` / `devSettings`，并通过 `qaRepairAttempt` 与 `shouldReuseOrcaDevSession` 限制仅 `self_check` 与首轮 QA 返修复用、第 2 轮 QA 返修强制开新会话），在通用入口与 `project-design` 落地设计期 1 轮物理只读方案审查（非 QA 阶段、跨模型只读沙盒保留查文件能力、`orca agent launch` 不冒充物理只读）与“纯内部实现 vs 外部/界面可见变更”分级确认边界，并在 `project-dev` 增加只读子 Agent 并行探索、主 Agent 单线写入的软约束。
 
+[fw-v0.4.21](../plans/fw-v0.4.21.md) 将仓外绑定接入配置加载器的项目层。本地候选 `fw-v0.4.20-rc.1` 按 Git 主检出路径、公共 Git 目录、根提交集合和脱敏远端验证身份。绑定与仓内项目配置互斥。首次登记在私有目录内原子发布，更新由 PID 租约保护。运行沿用有效配置指纹，`project show` 和 `doctor --project` 核对安装版本、配置来源和受管资产差异。
+
 ## v3.0 及 ADR-002 历史基线
 
 > **当前架构演进增补（相对下方 v3.0 终审基线，详见 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)）**：

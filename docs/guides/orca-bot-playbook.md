@@ -18,6 +18,8 @@
 3. **一需求一独立会话**：
    - 每个独立业务功能或专项修复建议在 Bot 下新开一个 Chat 会话；`Home` 会话留作跨任务总控看板（查询进度、汇总批次环境验收）。
 
+已登记仓外项目的 Bot 按自定义区指定的主检出运行 `agent-workflow project show --project DIR --orca-bot NAME`。报告列出安装版本、配置来源、受管规则和 Skill 遮蔽项。Bot 托管块与当前安装包匹配时显示 `current`，旧版显示 `outdated`。损坏标记退出 1，先检查自定义区和标记，再授权刷新。给业务仓接入私有配置时，`project bind` 先预览，确认后才加 `--apply`。[仓外绑定操作参考](advanced-reference.md#external-project)
+
 ---
 
 ## 二、标准日常闭环（从一句话提需求到合并关单）

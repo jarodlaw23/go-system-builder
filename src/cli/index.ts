@@ -8,7 +8,8 @@ import { probeQa } from './probe-qa.js';
 import { createAgentAdapter, probeRuntime } from '../adapters/index.js';
 import { optionError, runtimeAdvice } from '../adapters/options.js';
 import { environmentSecrets, redactText, runProcess } from '../adapters/process-tree.js';
-import { assertAgentHost, defaultGlobalConfig, exampleAgentsPath, loadConfig, quotaAdvice, readData, type AgentConfig } from '../config/loader.js';
+import { assertAgentHost, defaultGlobalConfig, exampleAgentsPath, inRepoProjectSource, loadConfig, quotaAdvice, readData, type AgentConfig } from '../config/loader.js';
+import { verifyExternalBinding, type ProjectSource } from '../config/registry.js';
 import { type ContractName, validateContract } from '../contracts/validator.js';
 import { buildPrompt } from '../engine/prompt-builder.js';
 import { FileStateStore, transcriptSink } from '../engine/store.js';
@@ -20,15 +21,17 @@ import { SSHExecutor } from '../executors/ssh.js';
 import { GitLabClient, type GitLabConfig } from '../integrations/gitlab.js';
 import { assertWorktreeCapability, hasGitMarker } from '../integrations/worktree.js';
 import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js';
-import { initProject, setupGlobal, syncOrcaBotSoul } from './init.js';
+import { frameworkVersion, initProject, inspectProjectSources, setupGlobal, syncOrcaBotSoul } from './init.js';
 import { formatLegacyDoctorWarning, inspectLegacy, migrateCli } from './migrate.js';
 import { remoteCheck, runWorkflowCommand } from './workflows.js';
 import { gitlabCli } from './gitlab.js';
 import { roleCli } from './role.js';
+import { formatProjectSources, projectCli } from './project.js';
 import { assertMergeExecuteOption, lifecycle } from './lifecycle.js';
 import { ops } from './ops.js';
 
 const usage = `agent-workflow --version
+agent-workflow project show|list|bind|unbind [--project DIR] [--global FILE]
 agent-workflow role show|set|clear|default [--project DIR]
 agent-workflow reverify --run ID [--project DIR] [--probe-qa]
 agent-workflow doctor [--project DIR] [--plan-key KEY | --run ID] [--global FILE] [--override FILE] [--check-remote] [--probe-qa]
@@ -36,7 +39,7 @@ agent-workflow validate CONTRACT FILE
 agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix] [--orca-bot NAME [--project DIR]]
 agent-workflow init DIR [--dry-run] [--minimal]
 agent-workflow sync DIR [--dry-run]
-agent-workflow migrate --cleanup-legacy [--project DIR] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]
+agent-workflow migrate --cleanup-legacy [--project DIR] [--global FILE] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]
 agent-workflow gitlab bootstrap|next|branches|close [--project DIR] [--run [--drain]]
 agent-workflow approve [--request FILE] [--brief] [--issue IID (--preview | --issue-digest HEX)]
 agent-workflow approve --merge [--execute] --run ID [--close]
@@ -56,11 +59,6 @@ const configOptions = {
   global: { type: 'string' },
   override: { type: 'string' },
 } as const;
-
-async function frameworkVersion(): Promise<string> {
-  const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'));
-  return `fw-v${pkg.version}`;
-}
 
 function selectExecutor(target: ExecutionTarget): ExecutionAdapter {
   switch (target.kind) {
@@ -159,7 +157,12 @@ async function doctor(argv: string[]): Promise<number> {
     values['check-remote'] || values['probe-qa'];
   const gitProject = Boolean(projectDiagnosis && await hasGitMarker(cwd));
   if (gitProject) {
-    await assertWorktreeCapability(cwd);
+    try { await assertWorktreeCapability(cwd); }
+    catch (error) {
+      // Diagnose a stale binding before falling back to the generic worktree failure.
+      await verifyExternalBinding(cwd, values.global);
+      throw error;
+    }
     console.log('Git 工作树只读检查通过，创建权限未验证。');
   } else {
     console.log('Git 项目交付条件未验证。');
@@ -167,20 +170,23 @@ async function doctor(argv: string[]): Promise<number> {
   let rolesValid = true;
   let selectedRuntimes = new Set<string>();
   let runtimes: Record<string, RuntimeSpec>, keepSkills: string[] | undefined, loadedConfig: AgentConfig | undefined;
+  let projectSource: ProjectSource | undefined;
   if (projectDiagnosis) {
     try {
       const loaded = await loadConfig({ projectRoot: cwd, globalPath: values.global, overridePath: values.override, planKey: values['plan-key'], runId: values.run });
       loadedConfig = loaded.config;
+      projectSource = loaded.projectSource;
       ({ valid: rolesValid, selectedRuntimes } = showRoles(loaded));
       runtimes = loadedConfig.runtimes;
       keepSkills = loadedConfig.keep_skills;
     } catch (error) {
+      if (!(error instanceof Error) || !error.message.startsWith('Invalid agent-config:') ||
+          await verifyExternalBinding(cwd, values.global)) throw error;
       const hasGlobal = await lstat(defaultGlobalConfig().path).then(() => true, () => false);
       const hasAgents = await lstat(join(cwd, '.workflow/agents.yaml')).then(() => true, () => false);
       const project = await readData(join(cwd, '.workflow/project.yaml'), true);
       const hasRoles = project && ['profiles', 'dev', 'qa', 'fix'].some(key => Object.hasOwn(Object(project), key));
-      if (values['probe-qa'] || values['check-remote'] || values['plan-key'] || values.run || values.global || values.override || hasGlobal || hasAgents || hasRoles ||
-          !(error instanceof Error) || !error.message.startsWith('Invalid agent-config:')) {
+      if (values['probe-qa'] || values['check-remote'] || values['plan-key'] || values.run || values.global || values.override || hasGlobal || hasAgents || hasRoles) {
         throw error;
       }
       console.log('未配置项目角色，以下是样例的工具清单，真实交付能力未验证。');
@@ -189,6 +195,11 @@ async function doctor(argv: string[]): Promise<number> {
   } else {
     // The shipped sample provides a probe list without consulting project credentials.
     ({ runtimes } = await readData(exampleAgentsPath) as { runtimes: Record<string, RuntimeSpec> });
+  }
+  if (values.project) {
+    for (const line of formatProjectSources(projectSource ?? await inRepoProjectSource(cwd), await inspectProjectSources(cwd))) {
+      console.log(redactText(line, environmentSecrets()));
+    }
   }
   if ([...selectedRuntimes].some(name => runtimes[name]?.kind === 'mock')) {
     console.log('当前角色使用模拟通道，真实交付能力未验证。');
@@ -212,7 +223,7 @@ async function doctor(argv: string[]): Promise<number> {
     console.log('Help/version checks do not verify sign-in, model access, or File-Out.');
   }
   if (values.project) {
-    const legacy = await inspectLegacy(cwd, { keepSkills });
+    const legacy = await inspectLegacy(cwd, { keepSkills, globalPath: values.global });
     for (const line of formatLegacyDoctorWarning(legacy, values.project)) console.log(line);
   }
   if (!rolesValid) return 1;
@@ -367,6 +378,7 @@ async function main([command, ...argv]: string[]): Promise<number> {
     return lifecycle(command, argv);
   }
   if (command === 'run' && argv[0] === 'test') return lifecycle('test', argv.slice(1));
+  if (command === 'project') return projectCli(argv);
   if (command === 'doctor') return doctor(argv);
   if (command === 'migrate') return migrateCli(argv);
   if (command === 'run' && (argv[0] === 'design' || argv[0] === 'delivery')) {

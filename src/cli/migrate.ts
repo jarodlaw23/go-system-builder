@@ -4,6 +4,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { runProcess } from '../adapters/process-tree.js';
 import { readData } from '../config/loader.js';
+import { verifyExternalBinding } from '../config/registry.js';
 import { errorCode as errCode } from '../engine/lease.js';
 import { git } from '../integrations/git.js';
 
@@ -114,7 +115,7 @@ async function readManifest(root: string): Promise<Record<string, string> | unde
   } catch { return undefined; }
 }
 
-async function readKeepSkills(root: string, cliKeep: string[] = []): Promise<Set<string>> {
+async function readKeepSkills(root: string, cliKeep: string[] = [], globalPath?: string): Promise<Set<string>> {
   const keep = new Set<string>(['ui-prototyping']);
   for (const name of cliKeep) {
     if (!safeSkillName.test(name)) throw new Error(`Invalid skill name in --keep-skill: ${name}`);
@@ -123,7 +124,8 @@ async function readKeepSkills(root: string, cliKeep: string[] = []): Promise<Set
   for (const entry of await readdir(join(root, '.agents/skills'), { withFileTypes: true }).catch(() => [])) {
     if (entry.isDirectory() && safeSkillName.test(entry.name)) keep.add(entry.name);
   }
-  const projectCfg = await readData(join(root, '.workflow/project.yaml'), true).catch(() => undefined) as
+  const external = await verifyExternalBinding(root, globalPath);
+  const projectCfg = (external?.projectConfig ?? await readData(join(root, '.workflow/project.yaml'), true).catch(() => undefined)) as
     { keep_skills?: unknown } | undefined;
   if (Array.isArray(projectCfg?.keep_skills)) {
     for (const item of projectCfg.keep_skills) if (typeof item === 'string' && safeSkillName.test(item)) keep.add(item);
@@ -191,7 +193,7 @@ async function inspectDocsHygiene(root: string, isGitRepo: boolean): Promise<str
   return issues;
 }
 
-export async function inspectLegacy(projectDir: string, options: { keepSkills?: string[] } = {}): Promise<LegacyReport> {
+export async function inspectLegacy(projectDir: string, options: { keepSkills?: string[]; globalPath?: string } = {}): Promise<LegacyReport> {
   const root = await realpath(resolve(projectDir));
   if (!(await statNoFollow(root))?.isDirectory()) throw new Error(`Expected a project directory: ${projectDir}`);
   const protectedItems: ProtectedItem[] = [], safeRemovals: RemovalItem[] = [], rescueCandidates: RescueItem[] = [];
@@ -208,7 +210,7 @@ export async function inspectLegacy(projectDir: string, options: { keepSkills?: 
   const skillEntries = await readdir(join(claudeDir, 'skills'), { withFileTypes: true }).catch(() => []);
   const candidates = [...claudeEntries.map(e => `.claude/${e.name}`), ...skillEntries.map(e => `.claude/skills/${e.name}`)];
   const [gitState, keepSkills, manifest] = await Promise.all([
-    detectGitState(root, candidates), readKeepSkills(root, options.keepSkills), readManifest(root),
+    detectGitState(root, candidates), readKeepSkills(root, options.keepSkills, options.globalPath), readManifest(root),
   ]);
   const manifestSkills = new Set(Object.keys(manifest ?? {}).filter(k => k.startsWith('.claude/skills/')).map(k => k.split('/')[2]!));
   const hasTrackedUnder = (prefix: string) => [...gitState.tracked].some(p => p === prefix || p.startsWith(prefix + '/'));
@@ -319,9 +321,9 @@ async function cleanLegacyPackageScripts(root: string, scriptNames: string[]): P
 }
 
 export async function migrateLegacy(
-  projectDir: string, options: { apply?: boolean; purgeEvidence?: boolean; keepSkills?: string[] } = {},
+  projectDir: string, options: { apply?: boolean; purgeEvidence?: boolean; keepSkills?: string[]; globalPath?: string } = {},
 ): Promise<{ report: LegacyReport; applied?: MigrateApplyResult }> {
-  const report = await inspectLegacy(projectDir, { keepSkills: options.keepSkills });
+  const report = await inspectLegacy(projectDir, options);
   if (!options.apply) return { report };
   const root = report.projectDir, removedPaths: string[] = [], purgedEvidence: string[] = [];
   for (const item of report.safeRemovals) {
@@ -412,17 +414,17 @@ export function formatMigrateReport(report: LegacyReport, applied?: MigrateApply
 
 export async function migrateCli(argv: string[]): Promise<number> {
   if (argv.includes('--help') || argv.includes('-h')) {
-    console.log('agent-workflow migrate --cleanup-legacy [--project DIR] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]');
+    console.log('agent-workflow migrate --cleanup-legacy [--project DIR] [--global FILE] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]');
     return 0;
   }
   const { values } = parseArgs({ args: argv, options: {
-    'cleanup-legacy': { type: 'boolean' }, project: { type: 'string' }, 'dry-run': { type: 'boolean' },
+    'cleanup-legacy': { type: 'boolean' }, project: { type: 'string' }, global: { type: 'string' }, 'dry-run': { type: 'boolean' },
     apply: { type: 'boolean' }, 'purge-evidence': { type: 'boolean' }, 'keep-skill': { type: 'string', multiple: true },
   } });
   if (!values['cleanup-legacy']) throw new Error('migrate requires --cleanup-legacy (use --dry-run to preview or --apply to clean)');
   if (values['dry-run'] && values.apply) throw new Error('--dry-run and --apply are mutually exclusive');
   const { report, applied } = await migrateLegacy(values.project ?? '.', {
-    apply: values.apply === true, purgeEvidence: values['purge-evidence'] === true, keepSkills: values['keep-skill'],
+    apply: values.apply === true, purgeEvidence: values['purge-evidence'] === true, keepSkills: values['keep-skill'], globalPath: values.global,
   });
   console.log(formatMigrateReport(report, applied, values.project));
   return 0;

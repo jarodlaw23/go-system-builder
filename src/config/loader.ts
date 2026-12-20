@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import { homedir, hostname, userInfo } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import YAML from 'yaml';
 import { readRunOverrides, readTaskOverrides, snapshotOverrides } from './overrides.js';
+import { verifyExternalBinding, type ProjectSource } from './registry.js';
 import { configDirectoryError, optionError, resolveConfigDirectory } from '../adapters/options.js';
 import { environmentSecrets, protectProcessEnvironment, redactText } from '../adapters/process-tree.js';
 import { validateContract, validateGitLabConfig, validateGitLabTarget } from '../contracts/validator.js';
@@ -26,6 +27,7 @@ export interface AgentConfig {
 export interface ConfigOptions {
   projectRoot: string; globalPath?: string; overridePath?: string; planKey?: string; runId?: string;
   override?: RecordValue; projectConfig?: RecordValue;
+  projectLayerName?: 'project.yaml' | 'external-project'; ignoreExternalBinding?: boolean;
 }
 
 const isRecord = (value: unknown): value is RecordValue =>
@@ -46,11 +48,20 @@ export async function readData(path: string, optional = false): Promise<unknown>
   catch (error) { if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT') return {}; throw error; }
   let data: unknown;
   if (path.endsWith('.json')) data = JSON.parse(text);
-  else {
-    const document = YAML.parseDocument(text, { merge: false, maxAliasCount: 0 });
-    if (document.errors.length > 0) throw new Error(`Invalid YAML in ${path}: ${document.errors[0]?.message}`);
-    data = document.toJSON();
-  }
+  else data = parseYaml(text, path);
+  checkKeys(data);
+  return data;
+}
+
+function parseYaml(text: string, path: string): unknown {
+  const document = YAML.parseDocument(text, { merge: false, maxAliasCount: 0 });
+  if (document.errors.length > 0) throw new Error(`Invalid YAML in ${path}: ${document.errors[0]?.message}`);
+  return document.toJSON();
+}
+
+export function parseConfigMapping(text: string, path: string): RecordValue {
+  const data = parseYaml(text, path);
+  if (!isRecord(data)) throw new Error(`Expected a configuration object: ${path}`);
   checkKeys(data);
   return data;
 }
@@ -95,16 +106,40 @@ async function selectOverride(options: ConfigOptions) {
   return data === undefined ? { data: {}, kind: 'default' } : { data, kind: 'task' };
 }
 
+async function selectProject(options: ConfigOptions) {
+  const external = options.ignoreExternalBinding ? undefined : await verifyExternalBinding(options.projectRoot, options.globalPath);
+  if (external) return { ...external, name: 'external-project' as const };
+  const name = options.projectLayerName ?? 'project.yaml';
+  return { projectConfig: options.projectConfig, projectSource: undefined, name };
+}
+
+export async function inRepoProjectSource(projectRoot: string): Promise<ProjectSource> {
+  for (const file of ['project.yaml', 'agents.yaml']) {
+    const path = resolve(projectRoot, '.workflow', file);
+    const exists = await lstat(path).then(() => true, error => {
+      if (error.code !== 'ENOENT') throw error;
+      return false;
+    });
+    if (exists) return { kind: 'in-repo', path };
+  }
+  return { kind: 'none' };
+}
+
 async function readEffectiveConfig(options: ConfigOptions, sources?: ProfileSources,
-  selected?: Awaited<ReturnType<typeof selectOverride>>): Promise<RecordValue> {
+  selected?: Awaited<ReturnType<typeof selectOverride>>, selectedProject?: Awaited<ReturnType<typeof selectProject>>): Promise<RecordValue> {
   const global = options.globalPath ?? defaultGlobalConfig().path;
+  const layer = selectedProject ?? await selectProject(options);
+  const external = layer.name === 'external-project';
+  const projectPath = resolve(options.projectRoot, '.workflow/project.yaml');
   const [globalConfig, agents, project, task] = await Promise.all([
     readMapping(global, options.globalPath === undefined),
-    readMapping(resolve(options.projectRoot, '.workflow/agents.yaml'), true),
-    options.projectConfig === undefined ? readMapping(resolve(options.projectRoot, '.workflow/project.yaml'), true) : structuredClone(options.projectConfig),
+    external ? {} : readMapping(resolve(options.projectRoot, '.workflow/agents.yaml'), true),
+    layer.projectConfig !== undefined ? structuredClone(layer.projectConfig) : external ? {} : readMapping(projectPath, true),
     selected ?? selectOverride(options),
   ]);
-  const layers: Record<string, RecordValue> = { global: globalConfig, 'agents.yaml': agents, 'project.yaml': project, override: task.data };
+  const layers: Record<string, RecordValue> = {
+    global: globalConfig, ...(external ? {} : { 'agents.yaml': agents }), [layer.name]: project, override: task.data,
+  };
   let raw: RecordValue = {};
   for (const [name, layer] of Object.entries(layers)) {
     if (sources) {
@@ -362,14 +397,15 @@ function fillProfileDefaults(config: RecordValue): void {
 export async function loadConfig(options: ConfigOptions) {
   const sources: ProfileSources = new Map();
   if (options.projectConfig !== undefined) checkKeys(options.projectConfig);
+  const selectedProject = await selectProject(options);
   const selected = await selectOverride(options);
-  const raw = await readEffectiveConfig(options, sources, selected);
+  const raw = await readEffectiveConfig(options, sources, selected, selectedProject);
   let inheritedFixEnvironment: string | undefined;
   const fix = sources.get('fix'), dev = sources.get('dev');
   if (fix?.inheritsDev && fix.execution_target === 'override' && dev?.execution_target === 'override') {
     // Pinning the original fix target must preserve its unbound environment when dev moves.
     const baselineSources: ProfileSources = new Map();
-    const baseline = expandShorthand(await readEffectiveConfig(options, baselineSources, { data: {}, kind: 'default' }), baselineSources);
+    const baseline = expandShorthand(await readEffectiveConfig(options, baselineSources, { data: {}, kind: 'default' }, selectedProject), baselineSources);
     fillProfileDefaults(baseline);
     const profiles = baseline.profiles as AgentConfig['profiles'] | undefined;
     const environment = (profiles?.fix ?? profiles?.dev)?.environment_target;
@@ -386,7 +422,7 @@ export async function loadConfig(options: ConfigOptions) {
     for (const [role, profile] of Object.entries(effective.profiles)) {
       const source = sources.get(role)?.effort ?? (role === 'fix' ? sources.get('dev')?.effort : undefined);
       if (isRecord(profile) && ((profile.effort === null && source === 'override') ||
-          (profile.effort === 'default' && source === 'project.yaml'))) delete profile.effort;
+          (profile.effort === 'default' && (source === 'project.yaml' || source === 'external-project')))) delete profile.effort;
     }
   }
   fillProfileDefaults(effective);
@@ -408,7 +444,9 @@ export async function loadConfig(options: ConfigOptions) {
   const fixOrigin = sources.get('fix');
   const fixInheritsDev = !config.profiles.fix || Boolean(fixOrigin?.inheritsDev) ||
     !fixOrigin?.runtime || !fixOrigin?.model;
-  return { config, config_hash: hash, sources, fixInheritsDev, overrideKind: selected.kind,
+  const projectSource: ProjectSource = selectedProject.projectSource ??
+    (selectedProject.name === 'external-project' ? { kind: 'external' } : await inRepoProjectSource(options.projectRoot));
+  return { config, config_hash: hash, sources, fixInheritsDev, projectSource, overrideKind: selected.kind,
     overrideSnapshot: () => selected.kind === 'default' ? undefined : snapshotOverrides(selected.data) };
 }
 
