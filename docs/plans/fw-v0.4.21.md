@@ -57,9 +57,9 @@
 
 ## 3. 写入、兼容与恢复边界
 
-- **允许修改（`write_paths`）**：`src/config/registry.ts`、`src/config/loader.ts`、`src/cli/project.ts`、`src/cli/index.ts`、`src/cli/init.ts`、`src/cli/role.ts`、`src/cli/gitlab.ts`、`src/cli/migrate.ts`、`templates/orca/bot-soul.md`、`.agents/skills/project-orchestrator/SKILL.md`、`docs/guides/orca-bot-playbook.md`、`docs/guides/advanced-reference.md`、`docs/architecture/framework-blueprint.md`、`README.md`、`docs/README.md`、`package.json`、`package-lock.json`、`tests/external-project-binding.test.ts`。
-- **严禁修改（`forbidden_paths`）**：`.agent-runtime/`、`.workflow/`、`contracts/`、`config/`、`src/engine/`、`src/adapters/`、`src/executors/`、`src/integrations/`、`docs/plans/`（锁 SHA 后禁改）。既有 32 个测试文件不入 `write_paths`（建单 JSON 勿写 `tests/` 目录前缀，既有测试由精确 `write_paths` 与 `checkTestTamperingGate` 双重硬保护）。
-- **文档硬约束**：`bot-soul.md`、`project-orchestrator/SKILL.md`、`orca-bot-playbook.md`、`README.md`、`docs/README.md` 必须保留 `tests/contracts-and-init.test.ts` 全部既有正则断言，严禁含真实本机路径（`/Users/`、`/home/`）、私网 IP 或业务项目名。
+- **允许修改（`write_paths`）**：`src/config/registry.ts`、`src/config/loader.ts`、`src/cli/project.ts`、`src/cli/index.ts`、`src/cli/init.ts`、`src/cli/role.ts`、`src/cli/gitlab.ts`、`src/cli/migrate.ts`、`templates/orca/bot-soul.md`、`docs/guides/orca-bot-playbook.md`、`docs/guides/advanced-reference.md`、`docs/architecture/framework-blueprint.md`、`README.md`、`docs/README.md`、`package.json`、`package-lock.json`、`tests/external-project-binding.test.ts`。
+- **严禁修改（`forbidden_paths`）**：`.agents/`、`.claude/`、`.agent-runtime/`、`.workflow/`、`contracts/`、`config/`、`src/engine/`、`src/adapters/`、`src/executors/`、`src/integrations/`、`docs/plans/`（锁 SHA 后禁改；注：Codex `workspace-write` 操作系统沙盒将 `.agents/` 挂载为物理只读，首次试跑 `22391d5e` 因无法写 `.agents/` 主动返回 `completed: false` 并已取消，现按 `FW-0420` 同口径将 `.agents/` 与 `.claude/` 列入禁改路径，接入说明统一写入上述 6 份可写文档与 `bot-soul.md`）。既有 32 个测试文件不入 `write_paths`（建单 JSON 勿写 `tests/` 目录前缀，既有测试由精确 `write_paths` 与 `checkTestTamperingGate` 双重硬保护）。
+- **文档硬约束**：`bot-soul.md`、`orca-bot-playbook.md`、`README.md`、`docs/README.md`（及保持只读不变的 `project-orchestrator/SKILL.md`）必须保留 `tests/contracts-and-init.test.ts` 全部既有正则断言，严禁含真实本机路径（`/Users/`、`/home/`）、私网 IP 或业务项目名。
 - **审查记录**：已完成 1 轮独立 `research` 子 Agent 物理只读审查，3 项 P0 与 5 项 P1 全部闭环纳入本稿。
 
 ## 4. 验收条件（一命令一必检 AC + 独立行为审计 AC）
