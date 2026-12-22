@@ -231,3 +231,49 @@ test('bug-fix development packs preserve both complete skills and their handoff 
     assert.deepEqual(paths.filter(path => uiPaths.includes(path)), expectedUiPaths, title);
   }
 });
+
+test('Chinese drawing requests for a roster or workbench carry all UI references without saying page', async t => {
+  const repo = await fixture(t);
+  const requests = [
+    { ...task, title: '根据架构图画一下 platform 的组织名册' },
+    { ...task, title: '帮我画员工名册' },
+    { ...task, title: '画一下名册，支持搜索' },
+    { ...task, title: '画一个审批工作台', description: '展示待办' },
+    { ...task, title: '准备评审', description: '绘制员工名册。', risks: ['状态同步'] },
+    { ...task, title: '准备评审', risks: ['帮我画员工名册', '状态同步'] },
+  ];
+  const { routes } = await runDesign(repo, { tasks: requests });
+  assert.equal(routes.length, requests.length);
+  for (const [i, route] of routes.entries()) {
+    const title = requests[i].title;
+    assert.equal(route.destination, 'design', title);
+    assert.deepEqual(route.tracks, ['A', 'C'], title);
+    assert.deepEqual(route.references.filter(path => uiPaths.includes(path)), uiPaths, title);
+  }
+
+  const options = await stageFixture(t);
+  const pack = await assembleStageContext({ ...options, stage: 'develop', task: { ...requests[0], depth: 'bug_fix' } });
+  const paths = pack.matched_references?.map(ref => ref.path) ?? [];
+  assert.deepEqual(paths.filter(path => uiPaths.includes(path)), uiPaths);
+  assert.equal(routeTest({ requiredAcceptanceIds: [], risks: ['画一个审批工作台'] }).evidenceLevel, 3);
+});
+
+test('drawing architecture, data flows or API sequences stays outside UI routing', () => {
+  for (const title of [
+    '画一下组织名册的数据流图', '绘制组织名册接口时序图', '画一下系统架构图',
+    '导出员工名册', '设计原型模式', '优化内存布局', '调整动画工作台',
+  ]) {
+    const route = routeDesign({ ...task, title, description: '讨论范围', risks: ['无'] });
+    assert.deepEqual(route.tracks, ['A'], title);
+    assert(!route.references.some(path => uiPaths.includes(path)), title);
+    assert.equal(routeTest({ requiredAcceptanceIds: [], risks: [title] }).evidenceLevel, 2, title);
+  }
+  const roster = { ...task, title: '帮我画员工名册' };
+  assert.equal(routeDesign({ ...roster, depth: 'quick_change' }).destination, 'develop');
+  assert.equal(routeDesign({ ...roster, depth: 'bug_fix' }).destination, 'fix');
+  const risks = ['租户权限', '金额'];
+  const elevated = routeDesign({ ...roster, depth: 'quick_change', risks });
+  assert.deepEqual(elevated.tracks, ['A', 'B', 'C']);
+  assert.equal(elevated.architecture, 'advanced');
+  assert.equal(routeTest({ requiredAcceptanceIds: [], risks: [roster.title, ...risks] }).evidenceLevel, 4);
+});

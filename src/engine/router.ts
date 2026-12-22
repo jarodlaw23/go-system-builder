@@ -12,18 +12,25 @@ const workflow = /\bworkflow\b/iu;
 const uiTerms = /界面|页面|交互|表单|按钮|原型图|线框图|(?<![a-z0-9])(?:gui|ui|ux)(?![a-z0-9])|\b(?:form|browser|mock[ -]?ups?|wireframes?|user[- ]interfaces?|(?:login|sign[- ]in|home|landing)[- ]pages?)\b/iu;
 const prototypeRequests = /(?:(?:画|绘制|制作|做|设计)[^\n，。；！？,.;!?]{0,24}|交互|静态|可点击|网页|产品)原型(?![^\S\n]*(?:链|对象|模式))|\b(?:interactive|clickable|screen|page|dashboard)[- ]prototypes?\b/iu;
 const visualRequests = /视觉(?:布局|风格|设计|复验)|前端样式|(?:网页|首页|导航|列表|表格|看板|菜单|工作台|控件|名册)(?:布局|样式|美化)|美化[^\n，。；！？,.;!?]{0,16}(?:网页|首页|导航|列表|表格|看板|菜单|工作台|控件|名册)|\b(?:page|visual|screen|dashboard)[- ](?:layouts?|styles?|designs?|polish)\b/iu;
-const mentionsUi = (text: string) => uiTerms.test(text) || prototypeRequests.test(text) || visualRequests.test(text);
+// Require the drawing request to end with the UI object so diagram suffixes stay outside UI routing.
+const uiDrawingRequests = /(?:(?<!动)画|绘制)[^\r\n，。；！？,.;!?]{0,24}(?:名册|工作台)(?:吧|可以吗)?[^\S\r\n]*(?=$|[\r\n，。；！？,.;!?])/u;
+function mentionsUi(fields: readonly (string | undefined)[]) {
+  const text = fields.join(' ');
+  return uiTerms.test(text) || prototypeRequests.test(text) || visualRequests.test(text) ||
+    fields.some(field => field !== undefined && uiDrawingRequests.test(field));
+}
 const referenceRoot = '.agents/references/';
 export const uiReferencePaths = [
   'ui-prototype-seam.md', 'ui-design-quality.md', 'ui-component-reuse.md',
 ].map(name => referenceRoot + name);
 
 type DesignInput = { depth: DesignDepth; risks: readonly string[]; title?: string; description?: string };
-const taskText = (task: DesignInput) => [task.title, task.description, ...task.risks].join(' ');
-export const hasUiIntent = (task: DesignInput) => mentionsUi(taskText(task));
+const taskFields = (task: DesignInput) => [task.title, task.description, ...task.risks];
+export const hasUiIntent = (task: DesignInput) => mentionsUi(taskFields(task));
 
 export function routeDesign(task: DesignInput) {
-  const text = taskText(task);
+  const fields = taskFields(task);
+  const text = fields.join(' ');
   const transactional = finance.test(text);
   const restricted = access.test(text);
   const critical = transactional || restricted;
@@ -36,7 +43,7 @@ export function routeDesign(task: DesignInput) {
     ? 'lightweight-ddd' : 'simple';
   const tracks: Track[] = [];
   const references: string[] = [];
-  const needsUi = mentionsUi(text);
+  const needsUi = mentionsUi(fields);
   if (destination === 'design') {
     references.push('design-router-and-tracks.md');
     if (critical || system) {
@@ -58,8 +65,9 @@ export function routeTest(input: {
   risks?: readonly string[];
   supplementCommandIds?: readonly string[];
 }) {
-  const text = (input.risks ?? []).join(' ');
-  const riskLevel = finance.test(text) || access.test(text) ? 'high' : mentionsUi(text) || workflow.test(text) ? 'medium' : 'low';
+  const risks = input.risks ?? [];
+  const text = risks.join(' ');
+  const riskLevel = finance.test(text) || access.test(text) ? 'high' : mentionsUi(risks) || workflow.test(text) ? 'medium' : 'low';
   const evidenceLevel: EvidenceLevel = riskLevel === 'high' ? 4 : riskLevel === 'medium' ? 3 : 2;
   return {
     riskLevel, evidenceLevel, requiredAcceptanceIds: [...new Set(input.requiredAcceptanceIds)],
