@@ -9,7 +9,7 @@
 如仅希望在 IDE 中手动使用纯文本方法，不安装全局引擎：
 
 1. 将根目录 [AGENTS.md](../../AGENTS.md) 的通用约定并入项目规则，在 `CLAUDE.md` 中写入 `@AGENTS.md` 导入，保留项目自己的权限、架构、运行与发布要求。
-2. 按相同相对路径复制 8 套 [.agents Skill](../../.agents/skills/)、9 份[短参考](../../.agents/references/)、[.claude 薄入口](../../.claude/skills/)及[实施计划模板](../../templates/implementation-plan.md)。
+2. 按相同相对路径复制 8 套 [.agents Skill](../../.agents/skills/)、11 份[短参考](../../.agents/references/)、[.claude 薄入口](../../.claude/skills/)及[实施计划模板](../../templates/implementation-plan.md)。
 3. 在新会话显式调用 `$project-orchestrator` / `$project-design` 等入口；独立 QA 须在新会话中获得已批准规格、完整候选 SHA 与脱敏证据。
 4. 参考 [GitLab 模板](../../templates/gitlab/)与[远端验证脚本模板](../../templates/ci/remote-verify.sh)规范交接与固定检查。受保护命令受[策略数据](../../config/protected-commands.json)约束。
 
@@ -53,7 +53,7 @@ runtimes:
 
 - `project bind --project DIR [--from FILE] [--global FILE]` 默认预览。确认 Git 主检出和源 YAML 后加 `--apply`。登记保存在全局配置文件同级的 `projects/`，目录权限为 `0700`，文件为 `0600`。仓内项目 YAML 与仓外层互斥。源 YAML 可引用 `token_env`，凭据值由运行环境提供。
 - `project list [--global FILE]` 核对已登记目录、身份失配或仓内冲突。登记检查主检出路径、Git 公共目录、根提交集合和脱敏远端。远端调整后用 `project bind --project DIR --force --apply` 刷新身份和保留 YAML 原文，提供 `--from FILE` 才替换 YAML。旧目录删除、移动或出现仓内配置后，仍可对原目录执行 `project unbind --project DIR --apply`。
-- `project show --project DIR [--orca-bot NAME] [--json]` 查看安装版本、34 项受管资产的框架回退、仓内一致或差异遮蔽，以及业务入口和 Bot 托管块状态。`doctor --project DIR` 同时核对配置和规则来源。
+- `project show --project DIR [--orca-bot NAME] [--json]` 查看安装版本、36 项受管资产的框架回退、仓内一致或差异遮蔽，以及业务入口和 Bot 托管块状态。`doctor --project DIR` 同时核对配置和规则来源。
 - `role default` 预览仍为只读。加 `--apply` 时仓外项目只更新私有 YAML。任务级 `role set` 仍写任务覆盖，`migrate --cleanup-legacy --project DIR [--global FILE] --dry-run` 读取项目的 `keep_skills`。有效配置改变后，已保存的运行仍按原 `config_hash` 核对。
 - 要求原工作区绝对零写入时，从已提交基线建立独立克隆，再在克隆中绑定并进入正式交付。
 
@@ -88,6 +88,7 @@ agent-workflow approve --merge --run RUN_ID [--project DIR]
 ```
 
 - 省略 `--request` 时默认读取 `.workflow/design.json` 与 `.workflow/delivery.json`（或 `.workflow/delivery-recipe.yaml`）。
+- 设计路由从任务标题、描述与风险识别 UI，`run design` 提供完整命中参考。运行期参考先读项目副本，缺失或路径含软链时回退框架。UI 与风险正文共享 6,000 字节预算，单篇最多 2,500 字节。紧预算优先保留设计和失败证据。同步前先用 `project show` 检查旧副本和差异，纯非 UI 任务沿现有检查流程。[原型接缝](../../.agents/references/ui-prototype-seam.md) · [视觉复验](../../.agents/references/ui-design-quality.md) · [组件复用](../../.agents/references/ui-component-reuse.md)
 - 若改动只影响网页，可用 `agent-workflow run delivery --request FILE`，在配方里填写 `planKey` 并把 `selfCheckCommand` 设为项目已授权的前端检查，如 `web-unit`。不要同时传 `--plan-key`，否则会使用自动推导的配方。`fixedCheckCommands` 仍需列全项目必跑检查与必选 AC 的命令，选测命令列入 `supplementCommands`。
 - 重复批准相同 `plan_key` 会幂等更新原任务并校验 `depends_on` 无环。
 - 本地模式可省略 `mergeRef`，交付与 `approve --merge` 核对同一运行引用 `refs/agent-workflow/runs/<runId>`；显式指定分支时须以 `refs/heads/` 开头。GitLab 模式省略 `mrIid` 时自动推送规范短分支（`feature/<iid>-<slug>` / `bugfix/<iid>-<slug>`）并创建或更新 `Refs #<iid>` MR，亦可显式传入已有 `mrIid`。

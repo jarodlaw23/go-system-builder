@@ -273,7 +273,7 @@ test('private files reject unsafe modes, links, partial records and credentials,
 test('unbound config does not invoke Git and project sources and Bot state are reported read-only', async t => {
   const f = await fixture(t);
   const empty = f.show();
-  assert.deepEqual(empty.managedAssets.counts, { 'framework-only': 34, 'in-repo-synced': 0, 'in-repo-drifted': 0 });
+  assert.deepEqual(empty.managedAssets.counts, { 'framework-only': 36, 'in-repo-synced': 0, 'in-repo-drifted': 0 });
   assert.equal(empty.frameworkVersion, version);
   const bin = join(f.base, 'no-git');
   await mkdir(bin);
@@ -284,7 +284,7 @@ test('unbound config does not invoke Git and project sources and Bot state are r
 
   f.run(['init', f.repo, '--minimal']);
   assert.equal(f.show().projectConfigSource.kind, 'in-repo');
-  assert.equal(f.show().managedAssets.counts['in-repo-synced'], 34);
+  assert.equal(f.show().managedAssets.counts['in-repo-synced'], 36);
   await writeFile(join(f.repo, '.agents/skills/project-orchestrator/SKILL.md'), '# Custom skill\n');
   await writeFile(join(f.repo, 'AGENTS.md'), '# Business instructions\n');
   await rm(join(f.repo, 'CLAUDE.md'));
@@ -299,7 +299,7 @@ test('unbound config does not invoke Git and project sources and Bot state are r
   const beforeRepo = await snapshot(f.repo), beforeHome = await snapshot(f.home);
   const report = inspectBot();
   assert.equal(report.orcaBot.status, 'current');
-  assert.equal(report.managedAssets.counts['in-repo-synced'], 33);
+  assert.equal(report.managedAssets.counts['in-repo-synced'], 35);
   assert.equal(report.managedAssets.counts['in-repo-drifted'], 1);
   assert.deepEqual(report.businessEntries.slice(0, 2), [
     { path: 'AGENTS.md', status: 'preserved' }, { path: 'CLAUDE.md', status: 'in-repo-drifted' },

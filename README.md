@@ -70,7 +70,7 @@ agent-workflow doctor --project /path/to/your-project
 
 `doctor --project` 在 Git 主检出根目录只读核验 Git 工作树清单。无法核验主检出、Git 工作树能力不足，或当前启用角色的客户端帮助或版本检查失败时退出 1。普通目录仍可查看配置，输出会注明交付条件未验证。默认体检只检查本机工具和配置，登录、模型访问和实际交付以另外的探测和验收为准。
 
-- **会写入**：[AGENTS.md](AGENTS.md)（自动总控路由）、`CLAUDE.md`、[docs/README.md](templates/docs-readme.md)（文档路由与仓库卫生红线导航，不预建空业务目录）、`.agents/skills/` 与 `.claude/skills/`（含 `project-orchestrator` 等 8 套双宿主 Skill）、9 份短参考、[实施计划模板](templates/implementation-plan.md)、`.gitignore` 追加 `/.agent-runtime/`，以及缺失时自动按 Go / Node 生成 `.workflow/project.yaml`。
+- **会写入**：[AGENTS.md](AGENTS.md)（自动总控路由）、`CLAUDE.md`、[docs/README.md](templates/docs-readme.md)（文档路由与仓库卫生红线导航，不预建空业务目录）、`.agents/skills/` 与 `.claude/skills/`（含 `project-orchestrator` 等 8 套双宿主 Skill）、11 份短参考、[实施计划模板](templates/implementation-plan.md)、`.gitignore` 追加 `/.agent-runtime/`，以及缺失时自动按 Go / Node 生成 `.workflow/project.yaml`。
 - **不会覆盖**：你已有的 `AGENTS.md`、`CLAUDE.md`、`docs/README.md`、`.workflow/project.yaml` 与 `.workflow/agents.yaml`（后续 `sync` 亦不触碰业务配置与 `docs/README.md`）。
 - **后续框架升级同步**：在框架目录更新源码并 `npm run build` 后，到业务仓运行下面一条命令即可无损升级同步区（不碰你的业务配置）：
   ```bash
@@ -236,6 +236,7 @@ qa: { runtime: review, model: review-model, effort: medium }
   - **多项目隔离**：1～2 个关联仓可共用 1 个 Bot；多个独立主力业务推荐 **一项目一 Bot**——加 `--project <目录>` 首次创建时自动生成单项目专管顶部骨架（防串台与记忆污染，也方便在 Orca 直接整仓挂载该项目 Skill），后续统一用 `--orca-bot` 升级托管区块。
   - 独立需求建议各开一个 Bot 会话，Home Chat 汇总进度。只有经历返修或合后实测发现问题时，Bot 才在收尾询问是否沉淀为硬测试或一页经验。未回复就跳过。
   - **设计期原型混合接力**：先由擅长架构推理的模型在 Bot 定稿 `docs/plans/<topic>.md`；确认后由 Bot 按三级优先级（当次点名 > `SOUL.md` 顶部自定义偏好 > 按需向用户确认）执行 `orca agent launch --surface chat --focus` 拉起擅长 UI 的独立可见会话仅在原型草稿目录高频微调（零传话、不碰正式代码）；定稿后回 Bot 比对差异并回填唯一设计基线锁 SHA，再交由 `agent-workflow` 确定性引擎完成开发、防删测门禁、独立只读 QA 与 MR 交付。
+  - UI 任务在设计期获取完整参考，正式开发、返修和 QA 获得带路径的摘要。默认允许探索页面布局并复用成熟组件，项目可按现有技术栈和规范调整。重要页面按批准的验收检查真实桌面与窄屏渲染，分别记录模拟、真实实现和缺证项。[原型接缝](.agents/references/ui-prototype-seam.md) · [视觉复验](.agents/references/ui-design-quality.md) · [组件复用](.agents/references/ui-component-reuse.md)
   - 顶部自定义保留区示例（`~/.orca/bots/<bot名>/SOUL.md`，托管块升级绝不覆盖）：
     ```markdown
     ## 受管项目与设计期原型偏好（自定义保留区）

@@ -8,11 +8,22 @@ export type EvidenceLevel = 1 | 2 | 3 | 4;
 type Track = 'A' | 'B' | 'C';
 const finance = /金额|收款|库存|幂等|并发|迁移|\b(?:money|payment|receipt|ledger|inventory|idempotency|concurren\w*|migration)\b/iu;
 const access = /权限|租户|鉴权|越权|\b(?:permission|tenant|access[- ]control|auth\w*)\b/iu;
-const interaction = /界面|页面|交互|表单|\b(?:ui|form|browser|workflow)\b/iu;
+const workflow = /\bworkflow\b/iu;
+const uiTerms = /界面|页面|交互|表单|按钮|原型图|线框图|(?<![a-z0-9])(?:gui|ui|ux)(?![a-z0-9])|\b(?:form|browser|mock[ -]?ups?|wireframes?|user[- ]interfaces?|(?:login|sign[- ]in|home|landing)[- ]pages?)\b/iu;
+const prototypeRequests = /(?:(?:画|绘制|制作|做|设计)[^\n，。；！？,.;!?]{0,24}|交互|静态|可点击|网页|产品)原型(?![^\S\n]*(?:链|对象|模式))|\b(?:interactive|clickable|screen|page|dashboard)[- ]prototypes?\b/iu;
+const visualRequests = /视觉(?:布局|风格|设计|复验)|前端样式|(?:网页|首页|导航|列表|表格|看板|菜单|工作台|控件|名册)(?:布局|样式|美化)|美化[^\n，。；！？,.;!?]{0,16}(?:网页|首页|导航|列表|表格|看板|菜单|工作台|控件|名册)|\b(?:page|visual|screen|dashboard)[- ](?:layouts?|styles?|designs?|polish)\b/iu;
+const mentionsUi = (text: string) => uiTerms.test(text) || prototypeRequests.test(text) || visualRequests.test(text);
 const referenceRoot = '.agents/references/';
+export const uiReferencePaths = [
+  'ui-prototype-seam.md', 'ui-design-quality.md', 'ui-component-reuse.md',
+].map(name => referenceRoot + name);
 
-export function routeDesign(task: { depth: DesignDepth; risks: readonly string[]; title?: string; description?: string }) {
-  const text = [task.title, task.description, ...task.risks].join(' ');
+type DesignInput = { depth: DesignDepth; risks: readonly string[]; title?: string; description?: string };
+const taskText = (task: DesignInput) => [task.title, task.description, ...task.risks].join(' ');
+export const hasUiIntent = (task: DesignInput) => mentionsUi(taskText(task));
+
+export function routeDesign(task: DesignInput) {
+  const text = taskText(task);
   const transactional = finance.test(text);
   const restricted = access.test(text);
   const critical = transactional || restricted;
@@ -24,23 +35,22 @@ export function routeDesign(task: { depth: DesignDepth; risks: readonly string[]
   const architecture = system || (transactional && restricted) ? 'advanced' : critical || depth === 'module'
     ? 'lightweight-ddd' : 'simple';
   const tracks: Track[] = [];
-  const references = new Set<string>();
+  const references: string[] = [];
+  const needsUi = mentionsUi(text);
   if (destination === 'design') {
-    references.add('design-router-and-tracks.md');
+    references.push('design-router-and-tracks.md');
     if (critical || system) {
       tracks.push('A', 'B');
-      references.add('domain-modeling.md').add('database-change.md').add('security-review.md')
-        .add('state-machine-and-events.md');
+      references.push('domain-modeling.md', 'database-change.md', 'security-review.md', 'state-machine-and-events.md');
     } else {
       tracks.push('A');
-      if (architecture === 'lightweight-ddd') references.add('domain-modeling.md');
+      if (architecture === 'lightweight-ddd') references.push('domain-modeling.md');
     }
-    if (interaction.test(text)) {
-      tracks.push('C');
-      references.add('ui-prototype-seam.md');
-    }
+    if (needsUi || workflow.test(text)) tracks.push('C');
   }
-  return { depth, destination, architecture, tracks, references: [...references].map(name => referenceRoot + name) };
+  const paths = references.map(name => referenceRoot + name);
+  if (destination === 'design' && needsUi) paths.push(...uiReferencePaths);
+  return { depth, destination, architecture, tracks, references: paths };
 }
 
 export function routeTest(input: {
@@ -49,7 +59,7 @@ export function routeTest(input: {
   supplementCommandIds?: readonly string[];
 }) {
   const text = (input.risks ?? []).join(' ');
-  const riskLevel = finance.test(text) || access.test(text) ? 'high' : interaction.test(text) ? 'medium' : 'low';
+  const riskLevel = finance.test(text) || access.test(text) ? 'high' : mentionsUi(text) || workflow.test(text) ? 'medium' : 'low';
   const evidenceLevel: EvidenceLevel = riskLevel === 'high' ? 4 : riskLevel === 'medium' ? 3 : 2;
   return {
     riskLevel, evidenceLevel, requiredAcceptanceIds: [...new Set(input.requiredAcceptanceIds)],

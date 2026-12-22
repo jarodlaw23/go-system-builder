@@ -60,7 +60,7 @@
    - **设计层（Design Layer）**：将模糊构想收敛为经人工批准、带 Git SHA 锁定的设计基线；**审批通过后再按稳定 `plan_key` 幂等发布可执行 GitLab Issues**（草稿单若提前登记则置 `stage:backlog` 不可领单）。默认只产设计与原型，不改正式业务代码。
    - **执行层（Execution Layer）**：消费已批准的可执行 Issue，在隔离 `git worktree` 中完成编码、静态守门、确定性自测、独立新会话 QA、有界修复与人工审核合并。遇到规格冲突绝不瞎猜，按固定 4 行评论模板退回设计层。
 2. **横向能力域（四大逻辑 Harness + Compound 复利层）**：
-   - **Design Harness**（入口：`project-design`）：现状核对、四态发散、Design Router（6 档深度 + A/B/C 多选 + DDD 三档 Profile）、原型接缝、Design-to-Test、`plan_key` 幂等拆单。
+   - **Design Harness**（入口：`project-design`）：现状核对、四态发散、Design Router（6 档深度 + A/B/C 多选 + DDD 三档 Profile）、原型接缝、Design-to-Test、`plan_key` 幂等拆单。设计期可读命中参考全文。开发、返修和测试从现有预算中给 UI 和风险参考分配摘要份额，审批设计和失败证据在紧预算下优先保留。
    - **Workflow Harness**（核心：`Workflow Engine` + `Dispatcher`）：模式 C 唯一状态推进者；管审批锁 SHA、单 Dispatcher 租约互斥、预写意图远程对账、删测红线（`exit 2`）、最小写边界、持久化预算熔断与 MR 合前 SHA 复核。
    - **Coding Harness**（入口：`project-dev` / `project-fix`）：全栈切片实现、可测试性标识补位、原地最小修复、确定性开发自测。
    - **Testing Harness**（入口：`project-test` / `project-review`）：独立新会话验收、自描述黑盒测试维护、Test Router 风险分层、L1～L4 四级渐进证据加载、同 SHA 白名单补测、五态完整分流（含 `test_defect`）、防合谋断言保护。
@@ -498,7 +498,7 @@ go-system-builder/
 │   │   ├── project-test/SKILL.md                # 固定 SHA 只读独立验收、同 SHA 补测与 AC 级证据核对
 │   │   ├── project-review/SKILL.md              # 代码、设计、测试差异与交付证据审查
 │   │   └── project-compound/SKILL.md            # 返修/踩坑后硬约束防线或 ≤1 页复利经验沉淀
-│   └── references/                              # 9 份高密度按需短参考（命中才读）
+│   └── references/                              # 11 份高密度按需短参考（命中才读）
 │       ├── cross-layer-verification.md          # 跨层真实链路与反例核对
 │       ├── blackbox-test-governance.md          # 自描述黑盒目录、同名成对、禁工单号命名、防删测与防合谋
 │       ├── design-router-and-tracks.md          # 6档深度、A/B/C多选、高风险升级、plan_key拆单检查
@@ -507,6 +507,8 @@ go-system-builder/
 │       ├── database-change.md                   # 数据库变更与迁移回滚规范
 │       ├── security-review.md                   # 安全与权限边界审查规范
 │       ├── ui-prototype-seam.md                 # 原型草稿隔离、模拟数据标注与真实接口接缝回填规范
+│       ├── ui-design-quality.md                 # 信息布局、状态、可访问性与视觉复验
+│       ├── ui-component-reuse.md                # 按项目规范选择设计模式与组件
 │       └── gitlab-and-remote-ci.md              # GitLab 看板、原单接入、远程 CI 双 SHA、环境批次关单与分层加载
 │
 ├── .claude/skills/project-*/SKILL.md            # Claude Code 8 个薄入口指针（disable-model-invocation: true）

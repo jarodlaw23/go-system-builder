@@ -93,9 +93,11 @@ agent-workflow doctor --project /path/to/your-project
 ```
 
 ### 这一步自动帮你做了什么？
-- 写入双宿主总控入口 `AGENTS.md` / `CLAUDE.md`、8 套标准技能（`.agents/skills/` 与 `.claude/skills/`）、9 份按需参考、文档导航 `docs/README.md` 与实施计划模板；
+- 写入双宿主总控入口 `AGENTS.md` / `CLAUDE.md`、8 套标准技能（`.agents/skills/` 与 `.claude/skills/`）、11 份按需参考、文档导航 `docs/README.md` 与实施计划模板；
 - 在 `.gitignore` 自动追加 `/.agent-runtime/`（运行态证据与临时覆盖不污染 Git）；
 - 根据根目录的 `package.json` 或 `go.mod` 自动生成极简 `.workflow/project.yaml`（若已有同名业务配置则原样保留，绝不覆盖）。
+
+UI 任务可先对照项目规范制作草稿，再把真实接口、权限和状态映射写回批准的设计。交付重要页面时，在授权范围查看桌面和窄屏渲染并记录缺证项。已有项目可核对 `project show` 报告的 36 项受管资产和旧副本来源，再用 `sync` 更新框架资产。[原型接缝](../../.agents/references/ui-prototype-seam.md) · [视觉复验](../../.agents/references/ui-design-quality.md) · [组件复用](../../.agents/references/ui-component-reuse.md)
 
 ### `.workflow/project.yaml` 到底要填多少东西？
 

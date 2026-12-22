@@ -7,11 +7,14 @@ import type { TaskSpec } from '../integrations/task-backend.js';
 import type { WorkflowTask } from '../types/index.js';
 import type { DesignApproval } from './gates.js';
 import { deliveryClientId, type DeliveryState } from './runner-delivery.js';
-import { routeDesign } from './router.js';
+import { hasUiIntent, routeDesign, uiReferencePaths } from './router.js';
 import type { FileStateStore } from './store.js';
 
 const MAX_CONTEXT_BYTES = 64 * 1024;
 const MAX_STAGE_PACK_BYTES = 44 * 1024;
+const MAX_REFERENCE_BYTES = 6_000;
+const MAX_REFERENCE_EXCERPT_BYTES = 2_500;
+const UI_EXCERPT_BYTES = 1_000;
 const frameworkRoot = fileURLToPath(new URL('../../', import.meta.url));
 
 export interface PromptContext {
@@ -110,8 +113,42 @@ async function readLocalMarkdown(path: string): Promise<string | undefined> {
   } catch { return undefined; }
 }
 
+async function readMarkdownUnder(root: string, rel: string): Promise<string | undefined> {
+  const parts = rel.split('/');
+  let dir = root;
+  for (const part of parts.slice(0, -1)) {
+    dir = join(dir, part);
+    if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) return undefined;
+  }
+  return readLocalMarkdown(join(dir, parts.at(-1)!));
+}
+
 const readDoc = async (repo: string, rel: string) =>
-  (await readLocalMarkdown(join(repo, rel))) ?? (await readLocalMarkdown(join(frameworkRoot, rel)));
+  (await readMarkdownUnder(repo, rel)) ?? (await readMarkdownUnder(frameworkRoot, rel));
+
+async function loadStageReferences({ repo, task, stage }: StageContextOptions, secrets: readonly string[]) {
+  const general = routeDesign(task).references.filter(path => !uiReferencePaths.includes(path));
+  if (stage !== 'fix') general.push('.agents/references/blackbox-test-governance.md');
+  const ui = hasUiIntent(task) ? uiReferencePaths : [];
+  const paths = ui.length ? [...general, ...ui] : general.slice(0, 3);
+  // Reserve room for every UI topic and a share for each matched design and risk reference.
+  const generalLimit = ui.length && general.length
+    ? Math.floor((MAX_REFERENCE_BYTES - ui.length * UI_EXCERPT_BYTES) / general.length)
+    : MAX_REFERENCE_EXCERPT_BYTES;
+  const refs: { path: string; content: string }[] = [];
+  let budget = MAX_REFERENCE_BYTES;
+  for (const path of paths) {
+    if (budget <= 0) break;
+    const raw = await readDoc(repo, path);
+    if (!raw) continue;
+    const limit = ui.includes(path) ? UI_EXCERPT_BYTES : generalLimit;
+    const content = safePromptText(raw, secrets, Math.min(MAX_REFERENCE_EXCERPT_BYTES, limit, budget));
+    if (!content) continue;
+    refs.push({ path, content });
+    budget -= Buffer.byteLength(content);
+  }
+  return refs;
+}
 
 const genericPathTokens = new Set(['src', 'web', 'app', 'pkg', 'cmd', 'lib', 'api', 'server', 'client', 'tests', 'test', 'spec', 'docs', 'index', 'main', 'utils', 'common']);
 async function loadCompoundSolutions(repo: string, task: TaskSpec, secrets: readonly string[]): Promise<{ path: string; content: string }[]> {
@@ -259,14 +296,7 @@ export async function assembleStageContext(options: StageContextOptions): Promis
   const skillBody = (await Promise.all(skillNames.map(n => readDoc(options.repo, `.agents/skills/${n}/SKILL.md`)))).filter(Boolean).join('\n\n');
   if (skillBody) pack.skill_guide = safePromptText(skillBody, secrets, 5_000);
 
-  const refSet = new Set<string>(routeDesign(options.task).references);
-  if (options.stage !== 'fix') refSet.add('.agents/references/blackbox-test-governance.md');
-  const refs: { path: string; content: string }[] = [];
-  for (let budget = 6_000, i = 0, list = [...refSet].slice(0, 3); i < list.length && budget > 0; i++) {
-    const raw = await readDoc(options.repo, list[i]!);
-    const snippet = raw ? safePromptText(raw, secrets, Math.min(2_500, budget)) : '';
-    if (snippet) { refs.push({ path: list[i]!, content: snippet }); budget -= Buffer.byteLength(snippet); }
-  }
+  const refs = await loadStageReferences(options, secrets);
   if (refs.length) pack.matched_references = refs;
 
   const solutions = await loadCompoundSolutions(options.repo, options.task, secrets);
