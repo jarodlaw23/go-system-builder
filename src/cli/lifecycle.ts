@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
-import { userInfo } from 'node:os';
+import { hostname, userInfo } from 'node:os';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { clearTaskOverrides } from '../config/overrides.js';
@@ -14,7 +14,7 @@ import { FileStateStore } from '../engine/store.js';
 import { assertCleanCandidate, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
 import { GitLabHttpError, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertIsolatedWorktree, assertWorktreeCapability, recoverOwnedWorktree } from '../integrations/worktree.js';
-import { finalizeOrcaRun } from '../integrations/orca.js';
+import { clearOrcaDraft, finalizeOrcaRun } from '../integrations/orca.js';
 import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, requireQaProbe, resolveApprovedTask, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
 export function assertMergeExecuteOption(command: string | undefined, argv: string[]): void {
@@ -166,6 +166,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       if (state.worktreePreserved) await recoverOwnedWorktree(repo, runId, state.candidateSha);
       delete next.worktreePreserved;
       await lease.fenced(() => stop(next, 'Cancelled', lease.fencing_token));
+      await clearOrcaDraft(repo, store, runId);
       await clearTaskOverrides(repo, cancelledPlan);
     });
     await finalizeOrcaRun(repo, store, runId, cancelledPlan, 'todo');
@@ -365,7 +366,9 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         throw new Error('Verification-only design changed. Start a new QA run with a candidate bound to the revised approval.');
       }
     }
-    const recipe = { ...saved.recipe, candidateSha: values.commit, developer: state.developer ?? saved.recipe.developer };
+    const developer = state.developer ?? saved.recipe.developer ?? (command === 'submit'
+      ? { actual_runtime: 'manual', actual_model: 'external', actual_host: hostname() } : undefined);
+    const recipe = { ...saved.recipe, candidateSha: values.commit, developer };
     const { input, actions, settleOrca } = await deliveryRecipe(repo, config, recipe);
     if (state.stage === 'PausedDesign' && resumeStage === 'ReadyForDev') {
       if (state.specRevision === input.approval.specRevision) throw new Error('A revised approved design is required');

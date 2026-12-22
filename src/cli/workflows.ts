@@ -25,7 +25,7 @@ import { GitLabTaskBackend, defaultHostLabel, publicText, type GitLabRouting } f
 import { SSHExecutor } from '../executors/ssh.js';
 import { LocalExecutor } from '../executors/local.js';
 import { currentBranch, git, gitDiffEntries, gitNetwork, headSha, isSha, pushCandidateBranch, resolveCommit } from '../integrations/git.js';
-import { OrcaBridge, parseJsonOutput } from '../integrations/orca.js';
+import { clearOrcaDraft, OrcaBridge, parseJsonOutput, type OrcaDraft } from '../integrations/orca.js';
 import { LocalTaskBackend, type DesignApproval, type TaskSpec } from '../integrations/task-backend.js';
 import { assertWorktreeCapability } from '../integrations/worktree.js';
 
@@ -62,6 +62,100 @@ function resolveTimeoutMs(
 const readJsonArtifact = async <T>(store: FileStateStore, runId: string, name: string): Promise<T | null> => {
   try { return JSON.parse(await store.readArtifact(runId, name) ?? 'null') as T | null; } catch { return null; }
 };
+
+function hammingDistance(a: string, b: string): number {
+  let distance = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) distance++;
+  return distance;
+}
+
+function boundedEditDistance(a: string, b: string, max = 2): number {
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i];
+    let minimum = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = Math.min(current[j - 1]! + 1, previous[j]! + 1, previous[j - 1]! + Number(a[i - 1] !== b[j - 1]));
+      current.push(cost);
+      minimum = Math.min(minimum, cost);
+    }
+    if (minimum > max) return max + 1;
+    previous = current;
+  }
+  return Math.min(previous[b.length]!, max + 1);
+}
+
+type QaReportIdentity = {
+  requestId: string; candidateSha: string; baseSha: string; buildId: string;
+  receipts: readonly { evidence_ref: string; producer: string; exit_code: number; command_id?: string }[];
+  acceptance?: TaskSpec['acceptance'];
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object') return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+export function normalizeQaReportIdentity(body: unknown, expected: QaReportIdentity): { body: unknown; notes: string[] } {
+  const notes: string[] = [];
+  if (!isPlainObject(body) || typeof body.status !== 'string' || Array.isArray(body.supplement_commands) ||
+      body.build_id !== expected.buildId) return { body, notes };
+
+  const report = { ...body };
+  const tested = body.tested_commit;
+  const { baseSha, candidateSha, requestId } = expected;
+  if (typeof tested === 'string' && tested !== candidateSha && isSha(candidateSha) &&
+      (baseSha === candidateSha || (!baseSha.startsWith(tested) && boundedEditDistance(tested, baseSha) > 2)) &&
+      ((tested.length >= 7 && candidateSha.startsWith(tested)) ||
+        (tested.length === 40 && isSha(tested) && hammingDistance(tested, candidateSha) <= 2) ||
+        (tested.length !== 40 && /^[0-9a-f]{38,42}$/.test(tested) && boundedEditDistance(tested, candidateSha) <= 2))) {
+    report.tested_commit = candidateSha;
+  }
+  const actualRequest = body.request_id;
+  if (typeof actualRequest === 'string' && actualRequest !== requestId && requestId.length >= 16 && actualRequest.length >= 16 &&
+      report.tested_commit === candidateSha && boundedEditDistance(actualRequest, requestId) <= 2) {
+    report.request_id = requestId;
+    notes.push(`QA request_id normalized: ${actualRequest} -> ${requestId}`);
+  }
+  if (report.request_id !== requestId) return { body, notes };
+  if (tested !== report.tested_commit) notes.push(`QA tested_commit normalized: ${tested} -> ${candidateSha}`);
+
+  if (report.tested_commit === candidateSha && Array.isArray(body.acceptance)) {
+    const exactNames = new Set(expected.receipts.map(receipt => receipt.evidence_ref));
+    const commands = new Map(expected.acceptance?.map(ac => [ac.id, ac.command]));
+    report.acceptance = body.acceptance.map((item: unknown) => {
+      if (!isPlainObject(item) || item.executed !== true || typeof item.producer !== 'string' ||
+          typeof item.acceptance_id !== 'string') return item;
+      const ref = item.evidence_ref;
+      if (typeof ref !== 'string' || exactNames.has(ref) || !/^(?:fixed|supplement)-client-[0-9a-f]{28,36}\.json$/.test(ref)) return item;
+      const command = commands.get(item.acceptance_id);
+      const matches = expected.receipts.filter(receipt => receipt.exit_code === 0 && receipt.producer === item.producer &&
+        (command === undefined || receipt.command_id === command) && boundedEditDistance(ref, receipt.evidence_ref) <= 2);
+      if (matches.length !== 1) return item;
+      const { evidence_ref } = matches[0]!;
+      notes.push(`QA evidence_ref normalized (${item.acceptance_id}): ${ref} -> ${evidence_ref}`);
+      return { ...item, evidence_ref };
+    });
+  }
+  return { body: notes.length ? report : body, notes };
+}
+
+async function restoreOrcaDraft(cwd: string, store: FileStateStore, runId: string, candidateSha: string): Promise<string | undefined> {
+  const draft = await readJsonArtifact<OrcaDraft>(store, runId, 'orca-draft.json');
+  if (draft?.baseSha !== candidateSha || !isSha(draft.treeSha) ||
+      (await git(cwd, ['cat-file', '-t', draft.treeSha]).catch(() => '')).trim() !== 'tree') return undefined;
+  await git(cwd, ['reset', '--hard', candidateSha]);
+  await git(cwd, ['clean', '-fd']);
+  await git(cwd, ['read-tree', '--reset', '-u', draft.treeSha]);
+  await git(cwd, ['reset']);
+  const status = await git(cwd, ['status', '--short']);
+  const diff = await git(cwd, ['diff', '--stat=4096,4080', 'HEAD']);
+  return redactText(`${status}\n${diff}`, environmentSecrets())
+    .replace(/\b[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*"\[REDACTED\]"/gi, '[REDACTED]')
+    .replace(/[\r\n]+/g, ' ').trim().slice(0, 1024);
+}
 const telemetryQueue = new Map<string, Promise<void>>();
 async function recordTelemetry(store: FileStateStore, runId: string, mutate: (data: RunTelemetry) => void): Promise<void> {
   const next = (telemetryQueue.get(runId) ?? Promise.resolve()).catch(() => {}).then(async () => {
@@ -609,32 +703,36 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       stage, task: ctx.task, approval: ctx.approval, request_id: ctx.requestId,
       candidate_sha: ctx.candidateSha, identity, directives: stageDirectives, context_pack: contextPack,
     });
-    let prompt = buildJson();
-    if (Buffer.byteLength(prompt) > MAX_STAGE_ENVELOPE_BYTES && allowedPaths.length > 48) {
-      const visiblePaths = allowedPaths.slice(0, 32);
-      previewPaths = [...visiblePaths, `... (${allowedPaths.length - visiblePaths.length} more authorized paths; enforced by git static gate)`];
-      stageDirectives = { ...directives, allowed_paths: previewPaths };
-      prompt = buildJson();
-    }
-    for (const trim of [
-      () => { if (contextPack.candidate_audit) contextPack.candidate_audit.diff = ''; },
-      () => { delete contextPack.matched_references; },
-      () => { delete contextPack.compound_solutions; },
-      () => { delete contextPack.skill_guide; },
-      () => { if (contextPack.design_excerpt) { delete contextPack.design_excerpt; contextPack.design_truncated = true; } },
-      () => { delete contextPack.failure_dossier; },
-    ]) {
-      if (Buffer.byteLength(prompt) <= MAX_STAGE_ENVELOPE_BYTES) break;
-      trim();
-      prompt = buildJson();
-    }
-    if (redactText(prompt, secrets) !== prompt) {
-      throw new Error('Stage envelope contains potentially sensitive data');
-    }
-    const promptBytes = Buffer.byteLength(prompt);
-    if (promptBytes > MAX_STAGE_ENVELOPE_BYTES) {
-      throw new Error(`Stage envelope exceeds 64 KiB limit (${promptBytes} bytes)`);
-    }
+    const buildPrompt = () => {
+      let prompt = buildJson();
+      if (Buffer.byteLength(prompt) > MAX_STAGE_ENVELOPE_BYTES && previewPaths === allowedPaths && allowedPaths.length > 48) {
+        const visiblePaths = allowedPaths.slice(0, 32);
+        previewPaths = [...visiblePaths, `... (${allowedPaths.length - visiblePaths.length} more authorized paths; enforced by git static gate)`];
+        stageDirectives = { ...stageDirectives, allowed_paths: previewPaths };
+        prompt = buildJson();
+      }
+      for (const trim of [
+        () => { if (contextPack.candidate_audit) contextPack.candidate_audit.diff = ''; },
+        () => { delete contextPack.matched_references; },
+        () => { delete contextPack.compound_solutions; },
+        () => { delete contextPack.skill_guide; },
+        () => { if (contextPack.design_excerpt) { delete contextPack.design_excerpt; contextPack.design_truncated = true; } },
+        () => { delete contextPack.failure_dossier; },
+      ]) {
+        if (Buffer.byteLength(prompt) <= MAX_STAGE_ENVELOPE_BYTES) break;
+        trim();
+        prompt = buildJson();
+      }
+      if (redactText(prompt, secrets) !== prompt) {
+        throw new Error('Stage envelope contains potentially sensitive data');
+      }
+      const promptBytes = Buffer.byteLength(prompt);
+      if (promptBytes > MAX_STAGE_ENVELOPE_BYTES) {
+        throw new Error(`Stage envelope exceeds 64 KiB limit (${promptBytes} bytes)`);
+      }
+      return prompt;
+    };
+    let prompt = buildPrompt();
     const started = Date.now();
     const transcript = transcriptSink(store, ctx.runId);
     const chatEnabled = (stage === 'test' || toolProfile.allowed_tools.includes('workspace-write')) &&
@@ -643,26 +741,48 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     let surface: 'orca-chat' | 'headless' = 'headless';
     let output: { runtimeFailure?: RuntimeFailure; exitCode: number | null; timedOut: boolean; aborted: boolean; fileOut?: string; sessionId?: string; usage?: AgentUsage } | undefined;
     try {
+      const readDraft = () => readJsonArtifact<OrcaDraft>(store, ctx.runId, 'orca-draft.json');
+      const priorDraftSha = chatEnabled && stage !== 'test' ? (await readDraft())?.draftSha : undefined;
+      const stageDeadline = AbortSignal.timeout(stageTimeoutMs);
       const chatOut = chatEnabled ? await getOrca(ctx.runId).tryRunStageInOrcaChat({
         stage, runtimeKind: runtime.kind as 'codex' | 'claude' | 'agy', model: profile.model,
         effort: profile.effort, allowedTools: toolProfile.allowed_tools,
         task: ctx.task, approval: ctx.approval, candidateSha: ctx.candidateSha,
         persistSession: shouldReuseOrcaDevSession(profile.persist_session, stage, ctx.failureKind, ctx.qaRepairAttempt),
         promptPayload: prompt, allowedPaths: previewPaths, targetCwd: ctx.cwd,
-        timeoutMs: stageTimeoutMs, signal: ctx.signal,
+        timeoutMs: stageTimeoutMs, signal: ctx.signal ? AbortSignal.any([ctx.signal, stageDeadline]) : stageDeadline,
         onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
       }) : undefined;
       if (chatOut) {
         surface = 'orca-chat';
         output = { exitCode: chatOut.fileOut ? 0 : null, timedOut: false, aborted: false, ...chatOut };
       } else {
-        output = await createAgentAdapter(runtime.kind).run({
-          runtime, model: profile.model, effort: profile.effort, toolProfile, prompt, cwd: ctx.cwd, stage,
-          persistSession: profile.persist_session,
-          onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
-          worktreeRoot: ctx.cwd, outputPath: resolve(ctx.cwd, 'file-out.json'),
-          timeoutMs: stageTimeoutMs, signal: ctx.signal,
-        });
+        ctx.signal?.throwIfAborted();
+        let remainingMs = chatEnabled ? stageTimeoutMs - (Date.now() - started) : stageTimeoutMs;
+        if (chatEnabled && stage !== 'test') {
+          const draft = await readDraft();
+          if (draft?.baseSha === ctx.candidateSha && (draft.draftSha !== priorDraftSha ||
+              !await git(ctx.cwd, ['status', '--porcelain', '-z']))) {
+            const summary = await restoreOrcaDraft(ctx.cwd, store, ctx.runId, ctx.candidateSha);
+            if (summary !== undefined) {
+              stageDirectives = { ...stageDirectives, worktree_wip_summary: summary };
+              if (remainingMs > 1_000) prompt = buildPrompt();
+            }
+          }
+          remainingMs = stageTimeoutMs - (Date.now() - started);
+        }
+        if (remainingMs <= 1_000) {
+          surface = 'orca-chat';
+          output = { exitCode: null, timedOut: true, aborted: false };
+        } else {
+          output = await createAgentAdapter(runtime.kind).run({
+            runtime, model: profile.model, effort: profile.effort, toolProfile, prompt, cwd: ctx.cwd, stage,
+            persistSession: profile.persist_session,
+            onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
+            worktreeRoot: ctx.cwd, outputPath: resolve(ctx.cwd, 'file-out.json'),
+            timeoutMs: remainingMs, signal: ctx.signal,
+          });
+        }
       }
     } finally {
       await transcript.flush();
@@ -705,6 +825,8 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         `认领｜${stage === 'fix' ? '返修' : '开发'}｜${hostTag}/${modelTag}｜${ctx.task.title ?? ctx.task.plan_key}`, ctx.signal);
     }
     const failureKind = 'failureKind' in ctx ? ctx.failureKind : undefined;
+    const restoredSummary = !await git(ctx.cwd, ['status', '--porcelain', '-z'])
+      ? await restoreOrcaDraft(ctx.cwd, store, ctx.runId, ctx.candidateSha) : undefined;
     const { body, identity } = await invoke(ctx, profile, stage, {
       instructions: 'Modify only the allowed paths. Follow approval.designRef (Read full file if context_pack.design_truncated), context_pack.design_excerpt, skill_guide, matched_references, and compound_solutions. Never modify task.forbidden_paths.' +
         (stage === 'fix' ? ' Resolve every issue in context_pack.failure_dossier at root cause without weakening assertions.' : '') +
@@ -712,7 +834,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       failure_kind: failureKind,
       ...(failureKind === 'test_defect' ? { constraint: 'Only authorized test files and fixtures. Never edit production code.' } : {}),
       allowed_paths: paths, forbidden_paths: ctx.task.forbidden_paths ?? [],
-      human_interventions: ctx.humanInterventions, worktree_wip_summary: ctx.worktreeWipSummary,
+      human_interventions: ctx.humanInterventions, worktree_wip_summary: restoredSummary ?? ctx.worktreeWipSummary,
     }, paths);
     ctx.signal?.throwIfAborted();
     if (stage === 'fix' && body?.completed === false && typeof body.blocked_reason === 'string' && body.blocked_reason.trim()) {
@@ -733,6 +855,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     const handoff = businessHandoff(body.handoff);
     // Even a legacy completed-only reply records which edit must be published on resume.
     await ctx.lease.fenced(() => store.writeArtifact(ctx.runId, `edit-handoff-${sha}.json`, JSON.stringify({ candidateSha: sha, stage, previousSha: ctx.candidateSha, handoff })));
+    if (sha !== ctx.candidateSha) await clearOrcaDraft(repo, store, ctx.runId);
     await bridge.syncWorktreeHead(sha);
     return identity;
   };
@@ -953,19 +1076,12 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
           route.supplementCommandIds.some(id => !supplementProofs.has(id));
         reply = await report([...ctx.fixedEvidence, ...supplementProofs.values()], allowSupplement);
       }
-      const tested = reply.body?.tested_commit;
-      if (typeof reply.body?.status === 'string' && !Array.isArray(reply.body.supplement_commands) &&
-          reply.body.request_id === ctx.requestId &&
-          reply.body?.build_id === ctx.buildId && typeof tested === 'string' &&
-          tested !== ctx.candidateSha && tested !== input.baseSha && isSha(ctx.candidateSha) &&
-          (tested.length >= 7 && ctx.candidateSha.startsWith(tested) ||
-            isSha(tested) && [...tested].filter((char, i) => char !== ctx.candidateSha[i]).length <= 2)) {
-        await store.appendTranscript(ctx.runId, {
-          type: 'workflow', text: `QA tested_commit normalized: ${tested} -> ${ctx.candidateSha}`,
-        });
-        return { ...reply.body, tested_commit: ctx.candidateSha, ...reply.identity };
-      }
-      return { ...reply.body, ...reply.identity };
+      const normalized = normalizeQaReportIdentity(reply.body, {
+        requestId: ctx.requestId, candidateSha: ctx.candidateSha, baseSha: input.baseSha, buildId: ctx.buildId,
+        receipts: [...ctx.fixedEvidence, ...supplementProofs.values()], acceptance: ctx.task.acceptance,
+      });
+      for (const text of normalized.notes) await store.appendTranscript(ctx.runId, { type: 'workflow', text });
+      return { ...(normalized.body as object), ...reply.identity };
     },
     mergeHead: async (candidate, runId) => {
       if (!(backend instanceof GitLabTaskBackend)) return resolveCommit(repo, recipe.mergeRef ?? `refs/agent-workflow/runs/${runId}`);
@@ -985,6 +1101,8 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
   return {
     input, actions, resolvedRecipe,
     async settleOrca(runId: string, state: DeliveryState) {
+      const draft = await readJsonArtifact<OrcaDraft>(store, runId, 'orca-draft.json');
+      if (draft?.baseSha && draft.baseSha !== state.candidateSha) await clearOrcaDraft(repo, store, runId);
       const changed = state.stage === 'AwaitingMerge'
         ? (await gitDiffEntries(repo, baseSha, state.candidateSha).catch(() => [])).map(entry => entry.path) : [];
       const devLabel = state.developer ? `${state.developer.actual_runtime}:${state.developer.actual_model}` : recipe.developProfile;

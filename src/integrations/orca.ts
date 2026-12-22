@@ -15,6 +15,7 @@ interface OrcaBridgeState {
   devSessionId?: string; qaSessionId?: string; qaSessionCandidateSha?: string; lastFallbackReason?: string;
 }
 export interface OrcaBridgeOptions { repo: string; runId: string; planKey: string; store: FileStateStore; }
+export interface OrcaDraft { baseSha: string; treeSha: string; draftSha: string; stage: 'develop' | 'fix'; }
 export interface OrcaChatStageInput {
   stage: 'develop' | 'fix' | 'test'; runtimeKind: 'codex' | 'claude' | 'agy'; model: string;
   effort?: string; allowedTools?: readonly string[];
@@ -47,6 +48,15 @@ function canonicalFallbackBranch(planKey: string): string {
 }
 
 const hasGit = (path: string) => lstat(join(path, '.git')).then(() => true, () => false);
+const draftRef = (runId: string) => `refs/agent-workflow/drafts/${runId}`;
+const stageDraft = (cwd: string) => git(cwd, ['add', '--all', '--', '.', ':(glob,exclude)**/.DS_Store']);
+
+export async function clearOrcaDraft(repo: string, store: FileStateStore, runId: string): Promise<void> {
+  await git(repo, ['update-ref', '-d', draftRef(runId)]).catch(() => undefined);
+  await store.readArtifact(runId, 'orca-draft.json').then(raw => {
+    if (raw !== undefined && raw !== '{}') return store.writeArtifact(runId, 'orca-draft.json', '{}');
+  }).catch(() => undefined);
+}
 
 class OrcaRuntimeError extends Error {
   constructor(readonly failure: RuntimeFailure) { super(runtimeAdvice[failure]); }
@@ -233,16 +243,58 @@ export class OrcaBridge {
     const agentId = input.runtimeKind === 'agy' ? 'antigravity' : input.runtimeKind;
     const saved = await this.readState();
     const isGitWt = await hasGit(wt);
-    if (isGitWt && this.cached.taskBranch) {
-      await git(wt, ['checkout', '-f', '-B', this.cached.taskBranch, input.candidateSha]);
-      await git(wt, ['clean', '-fd']);
-    }
     const rollbackWt = async () => { if (isGitWt) await this.syncWorktreeHead(input.candidateSha); };
+    const { repo, store, runId } = this.options;
+    let syncedDraft = false;
+    const cleanTarget = async () => {
+      await git(input.targetCwd, ['reset', '--hard', input.candidateSha]);
+      await git(input.targetCwd, ['clean', '-fd']);
+    };
+    const foldCommits = async () => {
+      const sha = await headSha(wt);
+      if (sha === input.candidateSha) return;
+      await assertDescendant(wt, input.candidateSha, sha);
+      await git(wt, ['reset', '--soft', input.candidateSha]);
+    };
+    const preserveDraft = async () => {
+      const stage = input.stage;
+      if (!isGitWt || stage === 'test') return;
+      await foldCommits();
+      // Rebuild the index from the worktree so even a force-staged .DS_Store stays out.
+      await git(wt, ['reset']);
+      await stageDraft(wt);
+      const treeSha = (await git(wt, ['write-tree'])).trim();
+      // A resumed turn can delete every incoming draft change. Seal that tree too.
+      if (!syncedDraft && treeSha === (await git(wt, ['rev-parse', 'HEAD^{tree}'])).trim()) return;
+      const draftSha = (await git(wt, ['-c', 'user.name=Agent Workflow', '-c', 'user.email=workflow@local.invalid',
+        '-c', 'commit.gpgSign=false', 'commit-tree', treeSha, '-p', input.candidateSha, '-m', `Orca ${stage} draft`])).trim();
+      const draft: OrcaDraft = { baseSha: input.candidateSha, treeSha, draftSha, stage };
+      await git(repo, ['update-ref', draftRef(runId), draftSha]);
+      await store.writeArtifact(runId, 'orca-draft.json', JSON.stringify(draft));
+      input.onTranscript?.({ type: 'workflow', text: `[orca-chat] preserved draft snapshot ${draftSha.slice(0, 8)}` });
+      if (syncedDraft) await cleanTarget();
+    };
     const clearSession = input.stage === 'test'
       ? { qaSessionId: undefined, qaSessionCandidateSha: undefined }
       : { devSessionId: undefined, devSettings: undefined };
 
+    if (isGitWt && this.cached.taskBranch) {
+      await git(wt, ['checkout', '-f', '-B', this.cached.taskBranch, input.candidateSha]);
+      await git(wt, ['clean', '-fd']);
+    }
     try {
+      if (isGitWt && input.stage !== 'test' && await git(input.targetCwd, ['status', '--porcelain', '-z'])) {
+        await git(input.targetCwd, ['reset']);
+        try {
+          await stageDraft(input.targetCwd);
+          const treeSha = (await git(input.targetCwd, ['write-tree'])).trim();
+          await git(wt, ['read-tree', '--reset', '-u', treeSha]);
+          syncedDraft = true;
+          await git(wt, ['reset']);
+        } finally {
+          await git(input.targetCwd, ['reset']);
+        }
+      }
       const settings = JSON.stringify([input.runtimeKind, input.model, input.effort, input.allowedTools]);
       const sameDev = saved.devSettings === settings || (!saved.devSettings && !input.effort && !input.allowedTools);
       let sessionId = input.stage === 'fix' && input.persistSession && sameDev ? saved.devSessionId
@@ -329,6 +381,7 @@ export class OrcaBridge {
         break;
       }
       if (timedOut) {
+        await preserveDraft().catch(() => undefined);
         await rollbackWt();
         await this.writeState({
           lastFallbackReason: 'Orca agent turn timed out',
@@ -369,21 +422,19 @@ export class OrcaBridge {
             throw new Error('Independent QA modified workspace files');
           }
         } else {
-          if (await headSha(wt) !== input.candidateSha) {
-            await assertDescendant(wt, input.candidateSha, await headSha(wt));
-            await git(wt, ['reset', '--soft', input.candidateSha]);
-          }
-          await git(wt, ['add', '--all']);
-          if (await git(wt, ['status', '--porcelain', '-z'])) {
-            const treeSha = (await git(wt, ['write-tree'])).trim();
-            await git(input.targetCwd, ['read-tree', '--reset', '-u', treeSha]);
-          }
+          await foldCommits();
+          await git(wt, ['reset']);
+          await stageDraft(wt);
+          const treeSha = (await git(wt, ['write-tree'])).trim();
+          await cleanTarget();
+          await git(input.targetCwd, ['read-tree', '--reset', '-u', treeSha]);
         }
       }
       input.onTranscript?.({ type: 'result', text: 'orca_chat_completed' });
       return { fileOut: reply, sessionId: `orca:${sessionId}` };
     } catch (error) {
       const reason = cleanText(error instanceof Error ? error.message : String(error), 120);
+      await preserveDraft().catch(() => undefined);
       await rollbackWt();
       await this.writeState({
         lastFallbackReason: reason,
@@ -399,6 +450,10 @@ export class OrcaBridge {
     stage: string; qa?: string; devLabel?: string; qaLabel?: string;
     candidateSha: string; issueRef?: string; mrRef?: string; changedFiles?: readonly string[];
   }): Promise<void> {
+    if (info.stage === 'Done' || info.stage === 'Cancelled') {
+      const { repo, store, runId } = this.options;
+      await clearOrcaDraft(repo, store, runId);
+    }
     const available = await this.ensureAvailable();
     if (info.stage === 'Paused') {
       if (!available) this.cached = await this.readState();
@@ -429,6 +484,7 @@ export class OrcaBridge {
 export async function finalizeOrcaRun(
   repo: string, store: FileStateStore, runId: string, planKey: string, finalStatus: 'completed' | 'todo',
 ): Promise<void> {
+  await clearOrcaDraft(repo, store, runId);
   if (!isOrcaEnabled()) return;
   const check = await callOrca(repo, ['worktree', 'show', '--worktree', `path:${repo}`, '--json']);
   if (!check) return;
