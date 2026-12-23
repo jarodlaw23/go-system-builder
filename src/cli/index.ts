@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
-import { hostname } from 'node:os';
+import { lstat, readFile, realpath, statfs, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { probeQa } from './probe-qa.js';
 import { createAgentAdapter, probeRuntime } from '../adapters/index.js';
 import { optionError, runtimeAdvice } from '../adapters/options.js';
 import { environmentSecrets, redactText, runProcess } from '../adapters/process-tree.js';
-import { assertAgentHost, defaultGlobalConfig, exampleAgentsPath, inRepoProjectSource, loadConfig, quotaAdvice, readData, type AgentConfig } from '../config/loader.js';
+import { assertAgentHost, defaultGlobalConfig, exampleAgentsPath, inRepoProjectSource, loadConfig, loadMinFreeDiskMb, quotaAdvice, readData, type AgentConfig } from '../config/loader.js';
 import { verifyExternalBinding, type ProjectSource } from '../config/registry.js';
 import { type ContractName, validateContract } from '../contracts/validator.js';
 import { buildPrompt } from '../engine/prompt-builder.js';
+import { errorCode } from '../engine/lease.js';
+import { formatDiagnostic } from '../engine/recipe-checks.js';
 import { FileStateStore, transcriptSink } from '../engine/store.js';
 import type { ExecutionAdapter, ExecutionTarget } from '../executors/interface.js';
 import { LocalExecutor } from '../executors/local.js';
@@ -149,6 +151,31 @@ function showRoles({ config, sources }: Awaited<ReturnType<typeof loadConfig>>) 
   return { valid, selectedRuntimes };
 }
 
+type DiskSpace = { mib: number; reason?: never } | { mib?: never; reason: string };
+
+async function diskSpace(path: string, label: string): Promise<DiskSpace> {
+  try {
+    const { bavail, bsize } = await statfs(path, { bigint: true });
+    return { mib: Number((bavail * bsize) / 1048576n) };
+  } catch (error) {
+    return { reason: `${label}卷不可读取${errorCode(error) ? ` (${errorCode(error)})` : ''}` };
+  }
+}
+
+async function inspectDiskSpace(projectDir: string) {
+  const runtimeDir = join(projectDir, '.agent-runtime');
+  const workspace = async (): Promise<DiskSpace> => {
+    try {
+      if (!(await lstat(runtimeDir)).isDirectory()) return { reason: '工作区 .agent-runtime 不可用或非目录' };
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return diskSpace(projectDir, '工作区');
+      return { reason: `工作区 .agent-runtime 不可用或非目录${errorCode(error) ? ` (${errorCode(error)})` : ''}` };
+    }
+    return diskSpace(runtimeDir, '工作区');
+  };
+  return Promise.all([workspace(), diskSpace(tmpdir(), '临时目录')]);
+}
+
 async function doctor(argv: string[]): Promise<number> {
   const { values } = parseArgs({ args: argv, options: { ...configOptions, 'plan-key': { type: 'string' }, run: { type: 'string' }, 'check-remote': { type: 'boolean' }, 'probe-qa': { type: 'boolean' } } });
   console.log(`agent-workflow ${await frameworkVersion()}`);
@@ -171,9 +198,11 @@ async function doctor(argv: string[]): Promise<number> {
   let selectedRuntimes = new Set<string>();
   let runtimes: Record<string, RuntimeSpec>, keepSkills: string[] | undefined, loadedConfig: AgentConfig | undefined;
   let projectSource: ProjectSource | undefined;
+  let diagnosticThreshold: number | undefined;
+  const opts = { projectRoot: cwd, globalPath: values.global, overridePath: values.override, planKey: values['plan-key'], runId: values.run };
   if (projectDiagnosis) {
     try {
-      const loaded = await loadConfig({ projectRoot: cwd, globalPath: values.global, overridePath: values.override, planKey: values['plan-key'], runId: values.run });
+      const loaded = await loadConfig(opts);
       loadedConfig = loaded.config;
       projectSource = loaded.projectSource;
       ({ valid: rolesValid, selectedRuntimes } = showRoles(loaded));
@@ -181,14 +210,18 @@ async function doctor(argv: string[]): Promise<number> {
       keepSkills = loadedConfig.keep_skills;
     } catch (error) {
       if (!(error instanceof Error) || !error.message.startsWith('Invalid agent-config:') ||
-          await verifyExternalBinding(cwd, values.global)) throw error;
+          values['probe-qa'] || values['check-remote']) throw error;
+      diagnosticThreshold = await loadMinFreeDiskMb(opts, { diagnosticsOnly: true });
+      const binding = await verifyExternalBinding(cwd, values.global);
       const hasGlobal = await lstat(defaultGlobalConfig().path).then(() => true, () => false);
       const hasAgents = await lstat(join(cwd, '.workflow/agents.yaml')).then(() => true, () => false);
       const project = await readData(join(cwd, '.workflow/project.yaml'), true);
       const hasRoles = project && ['profiles', 'dev', 'qa', 'fix'].some(key => Object.hasOwn(Object(project), key));
-      if (values['probe-qa'] || values['check-remote'] || values['plan-key'] || values.run || values.global || values.override || hasGlobal || hasAgents || hasRoles) {
+      if (diagnosticThreshold === undefined &&
+          (binding || values['plan-key'] || values.run || values.global || values.override || hasGlobal || hasAgents || hasRoles)) {
         throw error;
       }
+      projectSource = binding?.projectSource;
       console.log('未配置项目角色，以下是样例的工具清单，真实交付能力未验证。');
       ({ runtimes } = await readData(exampleAgentsPath) as { runtimes: Record<string, RuntimeSpec> });
     }
@@ -199,6 +232,22 @@ async function doctor(argv: string[]): Promise<number> {
   if (values.project) {
     for (const line of formatProjectSources(projectSource ?? await inRepoProjectSource(cwd), await inspectProjectSources(cwd))) {
       console.log(redactText(line, environmentSecrets()));
+    }
+  }
+  const [workspace, temporary] = await inspectDiskSpace(cwd);
+  const display = ({ mib }: DiskSpace) => mib === undefined ? '不可读取' : `${mib} MiB`;
+  const diskSummary = `磁盘可用空间 · 工作区 ${display(workspace)} · 临时目录 ${display(temporary)}`;
+  console.log(diskSummary);
+  const threshold = loadedConfig?.min_free_disk_mb ?? diagnosticThreshold ??
+    (projectDiagnosis && !loadedConfig ? await loadMinFreeDiskMb(opts) : undefined);
+  if (threshold !== undefined) {
+    if (workspace.mib === undefined || temporary.mib === undefined) {
+      console.log(formatDiagnostic('AW_DISK_CHECK_UNAVAILABLE',
+        [workspace.reason, temporary.reason].filter(Boolean).join(' · '), '检查目录类型与读取权限'));
+      rolesValid = false;
+    } else if (workspace.mib < threshold || temporary.mib < threshold) {
+      console.log(formatDiagnostic('AW_LOW_DISK_SPACE', `${diskSummary} · min_free_disk_mb=${threshold} MiB`, '释放相应卷的磁盘空间'));
+      rolesValid = false;
     }
   }
   if ([...selectedRuntimes].some(name => runtimes[name]?.kind === 'mock')) {

@@ -221,7 +221,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
           approved.approval.specRevision !== state.specRevision) throw new Error('Approved design or task changed since the candidate handoff');
       if (Boolean(original.gitlabIssue) !== (backend instanceof GitLabTaskBackend) ||
           (original.gitlabIssue && original.gitlabIssue !== approved.id)) throw new Error('Reverify requires the original task backend');
-      const selected = deriveDeliveryRecipe(config, original.planKey, { task: approved.task }, state.candidateSha);
+      const selected = deriveDeliveryRecipe(config, original.planKey, { task: approved.task }, state.candidateSha, { skipSelfCheck: true });
       const recipe: DeliveryRecipe = {
         ...original, testProfile: selected.testProfile,
         fixedCheckCommands: selected.fixedCheckCommands, supplementCommands: selected.supplementCommands,

@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { validateContract } from '../contracts/validator.js';
 import { LocalTaskBackend, type DesignApproval, type TaskBackend, type TaskSpec } from '../integrations/task-backend.js';
 import { routeDesign } from './router.js';
+import { taskAcceptanceWarnings } from './recipe-checks.js';
 
 export async function runDesign(
   repo: string, request: { tasks: TaskSpec[]; approval?: DesignApproval },
@@ -17,5 +18,6 @@ export async function runDesign(
   )));
   // The backend owns approval validation and atomic publication.
   const published = request.approval ? await backend.syncPlanByKey(request.approval, request.tasks, options) : [];
-  return { routes, referenceContent, published };
+  const warnings = request.tasks.flatMap(taskAcceptanceWarnings);
+  return { routes, referenceContent, published, ...(warnings.length ? { warnings } : {}) };
 }

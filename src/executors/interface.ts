@@ -17,6 +17,7 @@ export interface LocalTarget {
 
 export interface SshTarget {
   kind: 'ssh';
+  known_commands?: readonly string[];
   binary_path: string;
   destination: string;
   verify_path: string;
@@ -27,6 +28,7 @@ export interface SshTarget {
 
 export interface GitLabCiTarget extends GitLabConfig {
   kind: 'gitlab-ci';
+  known_commands?: readonly string[];
   ref: string;
   expected_ref_sha?: string;
   screenshot_checks?: readonly string[];

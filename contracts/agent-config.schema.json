@@ -14,6 +14,7 @@
     "auto_fix": { "type": "boolean" },
     "stage_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 7200000 },
     "check_timeout_ms": { "type": "integer", "minimum": 5000, "maximum": 1800000 },
+    "min_free_disk_mb": { "type": "integer", "minimum": 1, "maximum": 1048576 },
     "keep_skills": {
       "type": "array",
       "uniqueItems": true,
@@ -78,6 +79,10 @@
           "pattern": "^(?:(?!\\.{1,2}(?:/|$))[\\p{L}\\p{M}\\p{N}._@+-]+(?:/|$))+$"
         }
       }
+    },
+    "knownCommands": {
+      "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": true,
+      "items": { "allOf": [{ "$ref": "#/definitions/key" }, { "not": { "const": "preflight" } }] }
     },
     "text": { "type": "string", "minLength": 1, "pattern": "\\S" },
     "executable": {"type":"string","minLength":1,"pattern":"^(?=.*\\S)[^\\u0000-\\u001f\\u007f]+$"},
@@ -233,6 +238,7 @@
       "required": ["kind", "api_base_url", "project_id", "token_env", "ref", "job_name", "artifact_paths"],
       "properties": {
         "kind": { "const": "gitlab-ci" },
+        "known_commands": { "$ref": "#/definitions/knownCommands" },
         "expected_ref_sha": { "type": "string", "pattern": "^[a-f0-9]{40}$" },
         "screenshot_checks": {
           "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true,
@@ -315,6 +321,7 @@
           "required": ["kind", "binary_path", "destination", "verify_path", "status_path"],
           "properties": {
             "kind": { "const": "ssh" },
+            "known_commands": { "$ref": "#/definitions/knownCommands" },
             "environment_target": { "$ref": "#/definitions/key" },
             "build_checks": { "$ref": "#/definitions/buildChecks" },
             "binary_path": { "$ref": "#/definitions/executable" },

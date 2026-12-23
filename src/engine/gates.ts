@@ -1,6 +1,7 @@
 import { posix } from 'node:path';
 import { validateAcceptance, validateContract } from '../contracts/validator.js';
 import { git, gitDiffEntries, isSha, readBlob, resolveCommit, type GitDiffEntry } from '../integrations/git.js';
+import { formatDiagnostic } from './recipe-checks.js';
 
 export interface GateResult { exitCode: 0 | 1 | 2; reasons: string[]; }
 export interface DesignApproval { specRevision: string; designRef: string; }
@@ -362,18 +363,18 @@ async function testChanges(repo: string, baseSha: string, headSha: string, entri
   let justified: boolean | undefined;
   for (const { path, status } of entries) {
     if (!isTest(path)) continue;
-    if (status === 'D' || status === 'T') { redlines.push(`Removed or replaced existing test file: ${path}`); continue; }
-    if (status === 'A' && badTestName.test(posix.basename(path))) naming.push(`Invalid test filename: ${path}`);
-    if (status !== 'A' && status !== 'M') { redlines.push(`Cannot inspect committed test change: ${path}`); continue; }
+    if (status === 'D' || status === 'T') { redlines.push(formatDiagnostic('AW_TEST_REDLINE', `Removed or replaced existing test file: ${path}`)); continue; }
+    if (status === 'A' && badTestName.test(posix.basename(path))) naming.push(formatDiagnostic('AW_INVALID_TEST_FILENAME', `Invalid test filename: ${path}`));
+    if (status !== 'A' && status !== 'M') { redlines.push(formatDiagnostic('AW_TEST_REDLINE', `Cannot inspect committed test change: ${path}`)); continue; }
     try {
       const [before, after] = await Promise.all([status === 'A' ? '' : readBlob(repo, baseSha, path), readBlob(repo, headSha, path)]);
       const previous = protectedCalls(before), current = protectedCalls(after);
-      if (hasNew(current.suppressions, previous.suppressions)) redlines.push(`Added skip/only: ${path}`);
+      if (hasNew(current.suppressions, previous.suppressions)) redlines.push(formatDiagnostic('AW_TEST_REDLINE', `Added skip/only: ${path}`));
       if (hasNew(previous.assertions, current.assertions)) {
         justified ??= await isApprovedJustification(repo, headSha, rationale);
-        if (!justified) redlines.push(`Removed or changed an existing assertion: ${path}`);
+        if (!justified) redlines.push(formatDiagnostic('AW_TEST_REDLINE', `Removed or changed an existing assertion: ${path}`));
       }
-    } catch { redlines.push(`Cannot inspect committed test file: ${path}`); }
+    } catch { redlines.push(formatDiagnostic('AW_TEST_REDLINE', `Cannot inspect committed test file: ${path}`)); }
   }
   return redlines.length ? { exitCode: 2, reasons: [...redlines, ...naming] }
     : naming.length ? { exitCode: 1, reasons: naming } : { exitCode: 0, reasons: [] };
@@ -396,13 +397,13 @@ function writeScope(entries: readonly GitDiffEntry[], scope: WriteScope): GateRe
   for (const entry of entries) {
     const path = relativePath(entry.path);
     if (forbidden(path, forbiddenPaths)) {
-      forbiddenReasons.push(`Touched forbidden path: ${path}`);
+      forbiddenReasons.push(formatDiagnostic('AW_FORBIDDEN_PATH', `Touched forbidden path: ${path}`));
       continue;
     }
     const inScope = writePaths.some(root => under(path, root));
     if (!inScope || (allowedFiles && !allowedFiles.has(path)) ||
         (scope.kind === 'test_defect' && !isTestRepair(path))) {
-      reasons.push(`Write outside ${scope.kind} scope: ${path}`);
+      reasons.push(formatDiagnostic('AW_WRITE_SCOPE', `Write outside ${scope.kind} scope: ${path}`));
     }
   }
   if (forbiddenReasons.length > 0) return { exitCode: 2, reasons: [...forbiddenReasons, ...reasons] };

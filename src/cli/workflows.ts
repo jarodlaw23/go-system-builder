@@ -8,7 +8,7 @@ import type { AgentUsage } from '../adapters/interface.js';
 import { runtimeAdvice, type RuntimeFailure } from '../adapters/options.js';
 import { createAgentAdapter } from '../adapters/index.js';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
-import { assertAgentHost, loadConfig, loadTaskBackendConfig, loadTriggerActors, quotaAdvice, readData, type AgentConfig } from '../config/loader.js';
+import { assertAgentHost, loadConfig, loadOptionalApproveConfig, loadTaskBackendConfig, loadTriggerActors, quotaAdvice, readData, type AgentConfig } from '../config/loader.js';
 import { clearTaskOverrides } from '../config/overrides.js';
 import { probeQa } from './probe-qa.js';
 import { runDesign } from '../engine/runner-design.js';
@@ -19,8 +19,9 @@ import { cancelRemoteIntent, runRemoteIntent, type RemoteIntentRequest, type Rem
 import { withLease } from '../engine/lease.js';
 import { FileStateStore, transcriptSink } from '../engine/store.js';
 import { evidenceReceiptGate } from '../engine/gates.js';
+import { formatDiagnostic, validateRecipeTargetCommands, validateRecipeTaskCoverage, validateTaskAcceptanceChecks } from '../engine/recipe-checks.js';
 import { GitLabCIExecutor, screenshotLink } from '../executors/gitlab-ci.js';
-import { safeExecutionId, type ExecutionRequest, type ExecutionResult, type ExecutionTarget, type RemoteStatus } from '../executors/interface.js';
+import type { ExecutionRequest, ExecutionResult, ExecutionTarget, RemoteStatus } from '../executors/interface.js';
 import { GitLabTaskBackend, defaultHostLabel, publicText, type GitLabRouting } from '../integrations/gitlab.js';
 import { SSHExecutor } from '../executors/ssh.js';
 import { LocalExecutor } from '../executors/local.js';
@@ -240,7 +241,7 @@ function handoffRecipe(entry: DeliveryEntry, commit?: string, retest = false): P
 }
 
 export function deriveDeliveryRecipe(
-  config: AgentConfig, planKey: string, entry?: DeliveryEntry, commit?: string,
+  config: AgentConfig, planKey: string, entry?: DeliveryEntry, commit?: string, options?: { skipSelfCheck?: boolean },
 ): DeliveryRecipe {
   const developProfile = Object.hasOwn(config.profiles, 'dev') ? 'dev' : config.default_profile;
   const testProfile = Object.hasOwn(config.profiles, 'qa') ? 'qa' : config.default_profile;
@@ -248,45 +249,57 @@ export function deriveDeliveryRecipe(
     : config.auto_fix !== false && Object.hasOwn(config.profiles, 'dev') ? 'dev' : undefined;
   const devTarget = config.execution_targets[config.profiles[developProfile]!.execution_target]!;
   const qaTarget = config.execution_targets[config.profiles[testProfile]!.execution_target]!;
+  if (entry) validateTaskAcceptanceChecks(entry.task, qaTarget);
   const acceptance = entry?.task.acceptance ?? [];
   const optional = new Set(acceptance.filter(ac => !ac.required).map(ac => ac.command));
   for (const ac of acceptance) if (ac.required) optional.delete(ac.command);
   const devIds = devTarget.kind === 'local' ? Object.keys(devTarget.commands).filter(id => id !== 'preflight' && !optional.has(id)) : [];
-  const pickSelf = (fallback: string) => ['self-check', 'self_check', 'unit', 'test'].find(id => devIds.includes(id)) ?? devIds[0] ?? fallback;
-  let selfCheckCommand = 'self-check', fixedCheckCommands: string[] = [], supplementCommands: string[] = [];
+  let selfCheckCommand = 'self-check';
+  if (devTarget.kind === 'local') {
+    selfCheckCommand = ['self-check', 'self_check', 'unit', 'test'].find(id => devIds.includes(id)) ?? devIds[0] ?? selfCheckCommand;
+  } else if (devTarget.kind === 'gitlab-ci' || devTarget.kind === 'ssh') {
+    const known = devTarget.known_commands;
+    selfCheckCommand = ['self-check', 'ci-verify'].find(id => known?.includes(id)) ?? known?.[0] ??
+      (devTarget.kind === 'gitlab-ci' ? 'ci-verify' : 'self-check');
+  }
+  let fixedCheckCommands: string[] = [], supplementCommands: string[] = [];
   if (qaTarget.kind === 'local') {
     const ids = Object.keys(qaTarget.commands).filter(id => id !== 'preflight');
     const mandatory = ids.filter(id => !optional.has(id));
-    if (!mandatory.length) throw new Error('Zero-glue delivery requires at least one non-preflight check command');
-    selfCheckCommand = pickSelf(mandatory[0]!);
-    const declared = [...new Set(acceptance.filter(ac => ac.required)
-      .map(ac => ac.command).filter((c): c is string => typeof c === 'string' && c !== 'preflight' && ids.includes(c)))];
+    if (!mandatory.length) throw new Error(formatDiagnostic('AW_INVALID_CHECK_RECIPE',
+      'Zero-glue delivery requires at least one non-preflight check command', 'register a QA check command'));
+    const declared = acceptance.filter(ac => ac.required && ac.command !== undefined).map(ac => ac.command!);
     const baseFixed = ['fixed-e2e', 'e2e', selfCheckCommand].find(id => mandatory.includes(id)) ?? mandatory[0]!;
     fixedCheckCommands = [...new Set([baseFixed, ...declared])];
     supplementCommands = ids.filter(id => !fixedCheckCommands.includes(id));
   } else if (qaTarget.kind === 'gitlab-ci' || qaTarget.kind === 'ssh') {
-    selfCheckCommand = pickSelf(qaTarget.kind === 'gitlab-ci' ? 'ci-verify' : 'self-check');
     const base = qaTarget.kind === 'gitlab-ci' ? 'ci-verify' : 'fixed-e2e';
-    const fixed = new Set<string>(optional.has(base) ? [] : [base]);
+    const known = qaTarget.known_commands;
+    const fixed = new Set<string>();
+    if (!optional.has(base) && (known === undefined || known.includes(base))) fixed.add(base);
     const supplements = new Set<string>();
     // Only IDs cross the transport. The trusted project entry point owns the command allowlist.
-    for (const { command, required, id } of acceptance) {
-      if (command === undefined || (command === 'preflight' && !required)) continue;
-      if (!safeExecutionId(command) || command === 'preflight') {
-        throw new Error(`Task ${planKey} AC ${id} requires a valid remote check ID`);
-      }
+    for (const { command, required } of acceptance) {
+      if (command === undefined || command === 'preflight') continue;
       (required ? fixed : supplements).add(command);
     }
-    if (!fixed.size) throw new Error('Remote delivery requires at least one non-optional check command');
+    if (!fixed.size) {
+      const fallback = known?.find(id => !optional.has(id));
+      if (!fallback) throw new Error(formatDiagnostic('AW_INVALID_CHECK_RECIPE',
+        'Remote delivery requires at least one non-optional check command', 'register a non-optional QA check command'));
+      fixed.add(fallback);
+    }
     fixedCheckCommands = [...fixed];
     supplementCommands = [...supplements].filter(id => !fixed.has(id));
   }
-  return {
+  const recipe = {
     planKey, developProfile, testProfile, ...(fixProfile && entry?.task.task_mode !== 'test_only' && entry?.stage !== 'stage:ready-test' ? { fixProfile } : {}),
     ...(config.gitlab && entry?.id ? { gitlabIssue: entry.id } : {}),
     ...(entry ? handoffRecipe(entry, commit) : {}),
     selfCheckCommand, fixedCheckCommands, supplementCommands,
   };
+  validateRecipeTargetCommands(recipe, devTarget, qaTarget, options);
+  return recipe;
 }
 
 export async function remoteCheck(repo: string, runId: string, executor: SSHExecutor | GitLabCIExecutor,
@@ -620,14 +633,21 @@ export function shouldReuseOrcaDevSession(
     (stage !== 'fix' || failureKind === 'self_check' || (qaRepairAttempt ?? 0) <= 1);
 }
 
-export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: DeliveryRecipe, starting = false) {
-  const backend = taskBackend(repo, config);
+function deliveryProfiles(config: AgentConfig, recipe: DeliveryRecipe) {
   const devProfile = Object.hasOwn(config.profiles, recipe.developProfile) ? config.profiles[recipe.developProfile] : undefined;
   const qaProfile = Object.hasOwn(config.profiles, recipe.testProfile) ? config.profiles[recipe.testProfile] : undefined;
   if (!devProfile) throw new Error('Unknown develop profile');
   if (!qaProfile || qaProfile.persist_session) throw new Error(!qaProfile ? 'Unknown QA profile' : 'Independent QA cannot enable persist_session');
+  return { devProfile, qaProfile };
+}
+
+export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: DeliveryRecipe, starting = false) {
+  const backend = taskBackend(repo, config);
+  const { devProfile, qaProfile } = deliveryProfiles(config, recipe);
+  const qaTarget = config.execution_targets[qaProfile.execution_target]!;
   if (backend instanceof GitLabTaskBackend) validateGitLabRef(recipe);
   const approved = await backend.assertReady(recipe.planKey);
+  if (starting) validateRecipeTaskCoverage(recipe, approved.task, qaTarget);
   const testOnly = approved.task.task_mode === 'test_only';
   const issueEntry = backend instanceof GitLabTaskBackend ? await backend.getEntry(recipe.planKey) : undefined;
   if (recipe.gitlabIssue && issueEntry?.id !== recipe.gitlabIssue) throw new Error('Stale GitLab issue binding');
@@ -673,7 +693,6 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
   let orcaBridge: OrcaBridge | undefined;
   const getOrca = (runId: string) => (orcaBridge ??= new OrcaBridge({ repo, runId, planKey: recipe.planKey, store }));
   const devTarget = config.execution_targets[devProfile.execution_target]!;
-  const qaTarget = config.execution_targets[qaProfile.execution_target]!;
   const environment = config.environment_targets[qaProfile.environment_target]!;
   if (devTarget.kind === 'mock' || qaTarget.kind === 'mock' || environment.kind !== 'isolated_test') {
     throw new Error('Delivery requires a Local/SSH/GitLab CI executor and isolated_test environment');
@@ -1245,18 +1264,14 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
       planKey: values['plan-key'] ?? (plan.tasks.length === 1 ? plan.tasks[0]?.plan_key : undefined) };
     const backendCfg = values.approve ? await loadTaskBackendConfig(opts) : undefined;
     const actors = values.approve && backendCfg?.gitlab ? await loadTriggerActors(opts) : undefined;
-    const fullCfg = values.approve ? await loadConfig(opts).catch(() => undefined)?.then(r => r?.config) : undefined;
+    const fullCfg = values.approve ? (await loadOptionalApproveConfig(opts))?.config : undefined;
     if (values.approve) for (const task of plan.tasks) {
       const taskConfig = task.plan_key === opts.planKey ? fullCfg
-        : await loadConfig({ ...opts, planKey: task.plan_key }).then(loaded => loaded.config, () => undefined);
-      const qa = taskConfig && (taskConfig.profiles.qa ?? taskConfig.profiles[taskConfig.default_profile]);
-      const target = qa && taskConfig.execution_targets[qa.execution_target];
-      if (target?.kind !== 'local') continue;
-      for (const ac of task.acceptance ?? []) {
-        if (ac.command && (ac.command === 'preflight' || !Object.hasOwn(target.commands, ac.command))) {
-          throw new Error('Task ' + task.plan_key + ' AC ' + ac.id + ' references unknown check command "' + ac.command + '"');
-        }
-      }
+        : (await loadOptionalApproveConfig({ ...opts, planKey: task.plan_key }))?.config;
+      if (!taskConfig) continue;
+      const qa = taskConfig.profiles.qa ?? taskConfig.profiles[taskConfig.default_profile]!;
+      const target = taskConfig.execution_targets[qa.execution_target]!;
+      validateTaskAcceptanceChecks(task, target, { strictOptionalPreflight: target.kind === 'local' });
     }
     const backend = values.approve ? taskBackend(repo, { ...backendCfg, allowed_trigger_users: actors }) : undefined;
     const environmentSummary = fullCfg ? formatTopologySummary(fullCfg) : undefined;
@@ -1312,6 +1327,8 @@ export async function beginDelivery(repo: string, config: AgentConfig, configHas
     reverifyFrom?: { runId: string; requestId: string; specRevision: string } } = {},
   request?: TestRequest) {
   if (Boolean(recipe.reverify) !== Boolean(execution.reverifyFrom)) throw new Error('Use the authorized reverify command');
+  const { devProfile, qaProfile } = deliveryProfiles(config, recipe);
+  validateRecipeTargetCommands(recipe, config.execution_targets[devProfile.execution_target]!, config.execution_targets[qaProfile.execution_target]!);
   const runId = execution.runId ?? randomUUID();
   const backend = taskBackend(repo, config);
   if (backend instanceof GitLabTaskBackend) {

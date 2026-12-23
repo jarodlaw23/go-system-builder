@@ -1,7 +1,8 @@
 import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { loadConfig, loadTaskBackendConfig, loadTriggerActors } from '../config/loader.js';
+import { loadConfig, loadGitLabDispatchAuthority, loadGitLabDispatchConfig, loadTaskBackendConfig, loadTriggerActors } from '../config/loader.js';
+import { assertDispatcherHost } from '../engine/lease.js';
 import { auditRemoteBranches } from '../integrations/git.js';
 import { GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertWorktreeCapability } from '../integrations/worktree.js';
@@ -29,29 +30,33 @@ export async function gitlabCli(argv: string[]): Promise<number> {
   } });
   const repo = await realpath(resolve(values.project ?? '.'));
   const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override, planKey: values['plan-key'] };
-  const { gitlab, protectedRefs = [] } = await loadTaskBackendConfig(opts, subcommand === 'branches');
-  const actors = gitlab ? await loadTriggerActors(opts) : undefined;
-
-  if (subcommand === 'bootstrap') {
-    if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml (or external project binding)');
-    const result = await new GitLabTaskBackend(repo, gitlab, actors).bootstrapBoard({ boardName: values.board });
-    console.log(JSON.stringify(result, null, 2));
-    return 0;
-  }
   if (subcommand === 'next') {
-    if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml (or external project binding)');
     const role = (values.role ?? 'all') as 'all' | 'dev' | 'qa';
     if (!['all', 'dev', 'qa'].includes(role)) throw new Error('gitlab next --role must be all, dev, or qa');
     if (values.drain && !values.run) throw new Error('gitlab next --drain requires --run');
-    const backend = new GitLabTaskBackend(repo, gitlab, actors);
-    if (!values.drain) {
-      if (values.run) await assertWorktreeCapability(repo);
-      const next = await backend.nextBoardTask({ role });
-      if (!next) { console.log('null'); return 0; }
-      if (!values.run) { console.log(JSON.stringify(next, null, 2)); return 0; }
+    if (!values.run) {
+      const { gitlab } = await loadTaskBackendConfig(opts);
+      if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml (or external project binding)');
+      const backend = new GitLabTaskBackend(repo, gitlab, await loadTriggerActors(opts));
+      console.log(JSON.stringify(await backend.nextBoardTask({ role }) ?? null, null, 2));
+      return 0;
+    }
+    const nextTask = async () => {
+      await assertWorktreeCapability(repo);
+      const { gitlab, actors, authorityHost } = await loadGitLabDispatchConfig(opts);
+      assertDispatcherHost(authorityHost);
+      return new GitLabTaskBackend(repo, gitlab, actors).nextBoardTask({ role });
+    };
+    const runTask = async (next: NonNullable<Awaited<ReturnType<typeof nextTask>>>) => {
       const { config, config_hash, overrideSnapshot } = await loadConfig({ ...opts, planKey: next.task.plan_key });
-      const state = await beginDelivery(repo, config, config_hash, deriveDeliveryRecipe(config, next.task.plan_key, next),
+      assertDispatcherHost(await loadGitLabDispatchAuthority(opts));
+      return beginDelivery(repo, config, config_hash, deriveDeliveryRecipe(config, next.task.plan_key, next),
         { overrideSnapshot: overrideSnapshot() });
+    };
+    if (!values.drain) {
+      const next = await nextTask();
+      if (!next) { console.log('null'); return 0; }
+      const state = await runTask(next);
       console.log(JSON.stringify(state, null, 2));
       return state.exitCode;
     }
@@ -61,14 +66,11 @@ export async function gitlabCli(argv: string[]): Promise<number> {
     const seen = new Set<string>();
     let stoppedReason = 'queue_empty';
     for (let i = 0; i < maxTasks; i++) {
-      await assertWorktreeCapability(repo);
-      const next = await backend.nextBoardTask({ role });
+      const next = await nextTask();
       if (!next) { stoppedReason = 'queue_empty'; break; }
       if (seen.has(next.task.plan_key)) { stoppedReason = 'repeated_task'; break; }
       seen.add(next.task.plan_key);
-      const { config, config_hash, overrideSnapshot } = await loadConfig({ ...opts, planKey: next.task.plan_key });
-      const state = await beginDelivery(repo, config, config_hash, deriveDeliveryRecipe(config, next.task.plan_key, next),
-        { overrideSnapshot: overrideSnapshot() });
+      const state = await runTask(next);
       runs.push({ planKey: next.task.plan_key, issueId: next.id, runId: state.runId, stage: state.stage, qa: state.qa, exitCode: state.exitCode });
       if (state.exitCode !== 0 || (state.stage !== 'AwaitingMerge' && state.stage !== 'Done')) {
         console.log(JSON.stringify({ drained: runs.length, stoppedReason: `stopped_${state.stage.toLowerCase()}`, runs }, null, 2));
@@ -77,6 +79,14 @@ export async function gitlabCli(argv: string[]): Promise<number> {
       if (i + 1 === maxTasks) stoppedReason = 'max_tasks_reached';
     }
     console.log(JSON.stringify({ drained: runs.length, stoppedReason, runs }, null, 2));
+    return 0;
+  }
+  const { gitlab, protectedRefs = [] } = await loadTaskBackendConfig(opts, subcommand === 'branches');
+  const actors = gitlab ? await loadTriggerActors(opts) : undefined;
+  if (subcommand === 'bootstrap') {
+    if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml (or external project binding)');
+    const result = await new GitLabTaskBackend(repo, gitlab, actors).bootstrapBoard({ boardName: values.board });
+    console.log(JSON.stringify(result, null, 2));
     return 0;
   }
   if (subcommand === 'close') {

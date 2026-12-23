@@ -52,6 +52,20 @@ function validateProfileReferences(config: AgentConfigReferences): void {
         }
       }
     }
+    if ((target.kind === 'gitlab-ci' || target.kind === 'ssh') && target.known_commands) {
+      const known = new Set(target.known_commands);
+      const groups = {
+        build_checks: Object.keys(target.build_checks ?? {}),
+        ...(target.kind === 'gitlab-ci' ? {
+          parallel_checks: target.parallel_checks ?? [], screenshot_checks: target.screenshot_checks ?? [],
+        } : {}),
+      };
+      for (const [field, commands] of Object.entries(groups)) for (const command of commands) {
+        if (!known.has(command)) {
+          throw new Error(`Invalid agent-config: unknown ${field} command ${command} for ${name} (not in known_commands)`);
+        }
+      }
+    }
     const env = target.environment_target;
     if (env !== undefined && (!Object.hasOwn(config.environment_targets, env) || config.environment_targets[env]?.kind !== 'isolated_test')) {
       throw new Error(`Invalid agent-config: execution target "${name}" requires a registered isolated_test environment_target`);

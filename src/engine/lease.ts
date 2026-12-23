@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, rmdir, unlink } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
+import { formatDiagnostic } from './recipe-checks.js';
 
 export interface LeaseOptions { dispatcherHost?: string }
 export interface Lease {
@@ -22,7 +23,10 @@ export const isSafeId = (id: string): boolean =>
 const code = errorCode;
 
 export function assertDispatcherHost(configuredHost: string): void {
-  if (!configuredHost || configuredHost !== hostname()) throw new Error('Automatic dispatch requires the configured dispatcher_host');
+  if (!configuredHost || configuredHost !== hostname()) {
+    throw new Error(formatDiagnostic('AW_WRONG_DISPATCHER_HOST', 'Automatic dispatch requires the configured dispatcher_host',
+      'update dispatcher_host in project/global config or run on the owning host'));
+  }
 }
 async function ensureDirectory(path: string): Promise<void> {
   try { await mkdir(path, { mode: 0o700 }); } catch (error) { if (code(error) !== 'EEXIST') throw error; }

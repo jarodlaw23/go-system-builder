@@ -19,7 +19,7 @@ type RecordValue = Record<string, unknown>;
 
 export interface AgentConfig {
   default_profile: string; dispatcher_host: string; gitlab?: GitLabConfig; auto_fix?: boolean; keep_skills?: string[];
-  stage_timeout_ms?: number; check_timeout_ms?: number;
+  stage_timeout_ms?: number; check_timeout_ms?: number; min_free_disk_mb?: number;
   allowed_trigger_users: string[]; profiles: Record<string, Profile>; runtimes: Record<string, RuntimeSpec>;
   agent_hosts: Record<string, AgentHost>; tool_profiles: Record<string, ToolProfile>;
   execution_targets: Record<string, ExecutionTarget>; environment_targets: Record<string, EnvironmentTarget>;
@@ -126,7 +126,7 @@ export async function inRepoProjectSource(projectRoot: string): Promise<ProjectS
 }
 
 async function readEffectiveConfig(options: ConfigOptions, sources?: ProfileSources,
-  selected?: Awaited<ReturnType<typeof selectOverride>>, selectedProject?: Awaited<ReturnType<typeof selectProject>>): Promise<RecordValue> {
+  selected?: Awaited<ReturnType<typeof selectOverride>>, selectedProject?: Awaited<ReturnType<typeof selectProject>>) {
   const global = options.globalPath ?? defaultGlobalConfig().path;
   const layer = selectedProject ?? await selectProject(options);
   const external = layer.name === 'external-project';
@@ -141,7 +141,9 @@ async function readEffectiveConfig(options: ConfigOptions, sources?: ProfileSour
     global: globalConfig, ...(external ? {} : { 'agents.yaml': agents }), [layer.name]: project, override: task.data,
   };
   let raw: RecordValue = {};
+  let authorityHost: unknown;
   for (const [name, layer] of Object.entries(layers)) {
+    if (name === 'override') authorityHost = raw.dispatcher_host;
     if (sources) {
       const record = (role: string, spec: unknown) => {
         if (!isRecord(spec)) return;
@@ -170,7 +172,7 @@ async function readEffectiveConfig(options: ConfigOptions, sources?: ProfileSour
     }
     raw = merge(raw, layer);
   }
-  return raw;
+  return { raw, authorityHost };
 }
 
 // Match offline without fetching credentials or requiring developer model configuration.
@@ -182,14 +184,13 @@ function gitLabProject(api: string, project: unknown): string {
 
 export async function loadTaskBackendConfig(options: ConfigOptions, auditBranches = false):
     Promise<{ gitlab?: GitLabConfig; protectedRefs?: string[] }> {
-  const { gitlab, execution_targets } = await readEffectiveConfig(options);
-  if (gitlab === undefined) return {};
-  validateGitLabConfig(gitlab);
-  protectProcessEnvironment([gitlab.token_env]);
+  const { raw } = await readEffectiveConfig(options);
+  const gitlab = taskBackendGitLab(raw);
+  if (!gitlab) return {};
   if (!auditBranches) return { gitlab };
   const refs = [gitlab.base_branch, gitlab.target_branch, gitlab.deployment_job?.ref];
   const project = gitLabProject(gitlab.api_base_url, gitlab.project_id);
-  for (const target of Object.values(isRecord(execution_targets) ? execution_targets : {})) {
+  for (const target of Object.values(isRecord(raw.execution_targets) ? raw.execution_targets : {})) {
     if (!isRecord(target) || target.kind !== 'gitlab-ci') continue;
     validateGitLabTarget(target);
     if (gitLabProject(target.api_base_url as string, target.project_id) === project) refs.push(target.ref as string);
@@ -198,9 +199,50 @@ export async function loadTaskBackendConfig(options: ConfigOptions, auditBranche
 }
 
 export async function loadTriggerActors(options: ConfigOptions): Promise<string[] | undefined> {
-  const { allowed_trigger_users } = await readEffectiveConfig(options);
+  const { raw } = await readEffectiveConfig(options);
+  return triggerActors(raw);
+}
+
+function triggerActors({ allowed_trigger_users }: RecordValue): string[] | undefined {
   return Array.isArray(allowed_trigger_users)
     ? allowed_trigger_users.filter((entry): entry is string => typeof entry === 'string') : undefined;
+}
+
+function taskBackendGitLab({ gitlab }: RecordValue): GitLabConfig | undefined {
+  if (gitlab === undefined) return undefined;
+  validateGitLabConfig(gitlab);
+  protectProcessEnvironment([gitlab.token_env]);
+  return gitlab;
+}
+
+function dispatcherHost(value: unknown): string {
+  return value === undefined ? hostname() : nonEmpty(value, 'Invalid agent-config: dispatcher_host');
+}
+
+export async function loadGitLabDispatchAuthority(options: ConfigOptions): Promise<string> {
+  const { overridePath, override, planKey, runId, ...authorityOptions } = options;
+  const { authorityHost } = await readEffectiveConfig(authorityOptions);
+  return dispatcherHost(authorityHost);
+}
+
+export async function loadGitLabDispatchConfig(options: ConfigOptions) {
+  const { raw, authorityHost } = await readEffectiveConfig(options);
+  const gitlab = taskBackendGitLab(raw);
+  if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml (or external project binding)');
+  return { gitlab, actors: triggerActors(raw), authorityHost: dispatcherHost(authorityHost) };
+}
+
+const designConfigKeys = ['gitlab', 'allowed_trigger_users', 'dispatcher_host', 'keep_skills'];
+
+export async function loadMinFreeDiskMb(options: ConfigOptions, { diagnosticsOnly = false } = {}): Promise<number | undefined> {
+  const { raw } = await readEffectiveConfig(options);
+  if (diagnosticsOnly && Object.keys(raw).some(key => key !== 'min_free_disk_mb' && !designConfigKeys.includes(key))) return undefined;
+  const threshold = raw.min_free_disk_mb;
+  if (threshold === undefined) return undefined;
+  if (typeof threshold !== 'number' || !Number.isSafeInteger(threshold) || threshold < 1 || threshold > 1048576) {
+    throw new Error('Invalid agent-config: min_free_disk_mb must be an integer between 1 and 1048576');
+  }
+  return threshold;
 }
 
 export function localEnvironment(buildId: string): EnvironmentTarget {
@@ -394,18 +436,34 @@ function fillProfileDefaults(config: RecordValue): void {
   }
 }
 
-export async function loadConfig(options: ConfigOptions) {
+async function readDeliveryConfig(options: ConfigOptions) {
   const sources: ProfileSources = new Map();
   if (options.projectConfig !== undefined) checkKeys(options.projectConfig);
   const selectedProject = await selectProject(options);
   const selected = await selectOverride(options);
-  const raw = await readEffectiveConfig(options, sources, selected, selectedProject);
+  const { raw } = await readEffectiveConfig(options, sources, selected, selectedProject);
+  return { raw, sources, selected, selectedProject };
+}
+
+export async function loadOptionalApproveConfig(options: ConfigOptions) {
+  const snapshot = await readDeliveryConfig(options);
+  if (Object.keys(snapshot.raw).some(key => !designConfigKeys.includes(key))) return resolveDeliveryConfig(options, snapshot);
+  return undefined;
+}
+
+export async function loadConfig(options: ConfigOptions) {
+  return resolveDeliveryConfig(options, await readDeliveryConfig(options));
+}
+
+async function resolveDeliveryConfig(options: ConfigOptions,
+  { raw, sources, selected, selectedProject }: Awaited<ReturnType<typeof readDeliveryConfig>>) {
   let inheritedFixEnvironment: string | undefined;
   const fix = sources.get('fix'), dev = sources.get('dev');
   if (fix?.inheritsDev && fix.execution_target === 'override' && dev?.execution_target === 'override') {
     // Pinning the original fix target must preserve its unbound environment when dev moves.
     const baselineSources: ProfileSources = new Map();
-    const baseline = expandShorthand(await readEffectiveConfig(options, baselineSources, { data: {}, kind: 'default' }, selectedProject), baselineSources);
+    const { raw: baselineRaw } = await readEffectiveConfig(options, baselineSources, { data: {}, kind: 'default' }, selectedProject);
+    const baseline = expandShorthand(baselineRaw, baselineSources);
     fillProfileDefaults(baseline);
     const profiles = baseline.profiles as AgentConfig['profiles'] | undefined;
     const environment = (profiles?.fix ?? profiles?.dev)?.environment_target;
@@ -440,7 +498,8 @@ export async function loadConfig(options: ConfigOptions) {
       if (expandedIssue) throw new Error('Invalid agent-config: ' + expandedIssue);
     }
   }
-  const hash = createHash('sha256').update(JSON.stringify(canonical(config))).digest('hex');
+  const { min_free_disk_mb: _ignored, ...hashed } = config;
+  const hash = createHash('sha256').update(JSON.stringify(canonical(hashed))).digest('hex');
   const fixOrigin = sources.get('fix');
   const fixInheritsDev = !config.profiles.fix || Boolean(fixOrigin?.inheritsDev) ||
     !fixOrigin?.runtime || !fixOrigin?.model;
