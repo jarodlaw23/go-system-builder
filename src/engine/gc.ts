@@ -20,6 +20,7 @@ export interface GcReport {
   draftRefsStatus: 'ok' | 'not_git' | 'error';
   runs: GcRun[];
   unownedResources: (Resource & { classification: 'unowned_resource' })[];
+  unknownResources?: (Resource & { classification: 'unknown_state' })[];
   skippedEntries: { path: string; reason: string }[];
 }
 
@@ -33,33 +34,39 @@ const workflowStates: Record<WorkflowStage, StateKind> = {
 };
 const genericStates: Record<string, StateKind> = { running: 'non_terminal', completed: 'terminal', failed: 'terminal' };
 const draftPrefix = 'refs/agent-workflow/drafts/';
+const dispatchLedger = /^test-claims-[a-f0-9]{64}$/;
+const dispatchTree = /^qa-[a-f0-9]{64}$/;
+const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
-async function readDraftRefs(repo: string): Promise<{ status: GcReport['draftRefsStatus']; refs: Map<string, string> }> {
+async function readDraftRefs(repo: string, skip: (path: string, reason: string) => void): Promise<{
+  status: GcReport['draftRefsStatus']; refs: Map<string, string>; absenceKnown: boolean;
+}> {
   const refs = new Map<string, string>();
   try {
     const marker = await lstat(join(repo, '.git')).catch(error => {
       if (errorCode(error) !== 'ENOENT') throw error;
     });
-    if (marker && !marker.isFile() && !marker.isDirectory()) return { status: 'error', refs };
+    if (marker && !marker.isFile() && !marker.isDirectory()) return { status: 'error', refs, absenceKnown: false };
     const top = await git(repo, ['rev-parse', '--show-toplevel']).catch(error => {
       if (!marker && /not a git repository/i.test(String(error))) return undefined;
       throw error;
     });
-    if (top === undefined || top.replace(/\r?\n$/, '') !== await realpath(repo)) {
-      return { status: marker ? 'error' : 'not_git', refs };
+    if (top === undefined || top.replace(/\r?\n$/, '') !== repo) {
+      return { status: marker ? 'error' : 'not_git', refs, absenceKnown: top === undefined };
     }
     for (const name of (await git(repo, ['for-each-ref', '--format=%(refname)', draftPrefix])).split('\n')) {
       if (!name.startsWith(draftPrefix)) continue;
       const id = name.slice(draftPrefix.length);
       if (/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.exec(id)?.[0] === id) refs.set(id, name);
+      else skip(name, 'invalid draft ref');
     }
-    return { status: 'ok', refs };
+    return { status: 'ok', refs, absenceKnown: true };
   } catch {
-    return { status: 'error', refs };
+    return { status: 'error', refs, absenceKnown: false };
   }
 }
 
-async function readRunState(path: string): Promise<{ value: string; kind: StateKind } | undefined> {
+async function readStateFile(path: string): Promise<Record<string, unknown> | undefined> {
   try {
     if (!(await lstat(path)).isFile()) return;
     const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -70,15 +77,32 @@ async function readRunState(path: string): Promise<{ value: string; kind: StateK
       const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
       if (bytesRead !== info.size) return;
       const state = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, bytesRead)));
-      const value = state?.stage === undefined ? state?.status : state.stage;
-      const states: Record<string, StateKind> = state?.stage === undefined ? genericStates : workflowStates;
-      if (typeof value === 'string' && Object.hasOwn(states, value)) return { value, kind: states[value]! };
+      if (state && typeof state === 'object' && !Array.isArray(state)) return state;
     } finally {
       await file.close();
     }
   } catch {
     // A state being replaced or unreadable cannot authorize a terminal classification.
   }
+}
+
+function readRunStage(state: Record<string, unknown> | undefined): { value: string; kind: StateKind } | undefined {
+  const value = state?.stage === undefined ? state?.status : state.stage;
+  const states: Record<string, StateKind> = state?.stage === undefined ? genericStates : workflowStates;
+  if (typeof value === 'string' && Object.hasOwn(states, value)) return { value, kind: states[value]! };
+}
+
+function dispatcherWorktrees(ledgerId: string, state: Record<string, unknown> | undefined): string[] | undefined {
+  const requests = state?.requests;
+  if (!requests || typeof requests !== 'object' || Array.isArray(requests)) return;
+  const names: string[] = [];
+  for (const [id, request] of Object.entries(requests)) {
+    if (!request || typeof request.project !== 'string' || request.request_id !== id ||
+        ledgerId !== 'test-claims-' + digest(JSON.stringify([request.project]))) return;
+    // The dispatcher hashes [project, requestId] and keeps its checkout under the dispatcher lease.
+    names.push('qa-' + digest(JSON.stringify([request.project, id])));
+  }
+  return names;
 }
 
 async function logicalSize(path: string, onSkip: (path: string, reason: string) => void): Promise<Size> {
@@ -122,8 +146,15 @@ function classifyRun(
 }
 
 export async function inspectRuntimeGc(projectRoot: string): Promise<GcReport> {
-  const repo = resolve(projectRoot), runtime = join(repo, '.agent-runtime');
   const report: GcReport = { draftRefsStatus: 'error', runs: [], unownedResources: [], skippedEntries: [] };
+  let repo: string;
+  try {
+    repo = await realpath(resolve(projectRoot));
+  } catch (error) {
+    if (errorCode(error) !== 'ENOENT') report.skippedEntries.push({ path: '.', reason: errorCode(error) ?? 'read_error' });
+    return report;
+  }
+  const runtime = join(repo, '.agent-runtime');
   const skip = (path: string, reason: string) => { report.skippedEntries.push({ path: relative(repo, path) || '.', reason }); };
   const directory = async (path: string) => {
     try {
@@ -148,27 +179,58 @@ export async function inspectRuntimeGc(projectRoot: string): Promise<GcReport> {
     }
   };
   if (await directory(repo) !== 'ok') return report;
-  const drafts = await readDraftRefs(repo);
+  const drafts = await readDraftRefs(repo, (path, reason) => { report.skippedEntries.push({ path, reason }); });
   report.draftRefsStatus = drafts.status;
   const runtimeStatus = await directory(runtime);
   const runsRoot = join(runtime, 'runs'), treesRoot = join(runtime, 'worktrees'), leasesRoot = join(runtime, 'leases');
   const treeOwners = new Map<string, string>();
+  const dispatcherTreeOwners = new Map<string, string>();
   const resourcesByRun = new Map<string, Resource[]>();
+  const statesByRun = new Map<string, ReturnType<typeof readRunStage>>();
+  const uncertainRuns = new Set<string>();
   const uncertainTrees = new Set<string>();
+  let runsComplete = runtimeStatus !== 'error';
+  let dispatcherClaimsComplete = true;
   const attach = (owner: string, resource: Resource) => {
     const resources = resourcesByRun.get(owner);
     if (resources) resources.push(resource);
-    else report.unownedResources.push({ ...resource, classification: 'unowned_resource' });
+    else if (!runsComplete || uncertainRuns.has(owner) ||
+        (resource.type === 'worktree' && dispatchTree.test(resource.name) && !dispatcherClaimsComplete)) {
+      (report.unknownResources ??= []).push({ ...resource, classification: 'unknown_state' });
+    } else report.unownedResources.push({ ...resource, classification: 'unowned_resource' });
   };
+  const dispatcherRuns = new Set<string>();
 
   let treesComplete = runtimeStatus !== 'error';
   if (runtimeStatus === 'ok') {
-    for (const id of (await entries(runsRoot)).names) {
+    const runs = await entries(runsRoot);
+    runsComplete = runs.status !== 'error';
+    for (const id of runs.names) {
       const path = join(runsRoot, id);
-      if (!isSafeId(id)) { skip(path, 'invalid run ID'); continue; }
-      if (await directory(path) !== 'ok') continue;
-      treeOwners.set(`qa-${createHash('sha256').update(id).digest('hex').slice(0, 32)}`, id);
+      if (!isSafeId(id)) {
+        uncertainRuns.add(id);
+        skip(path, 'invalid run ID');
+        continue;
+      }
+      treeOwners.set(`qa-${digest(id).slice(0, 32)}`, id);
+      const status = await directory(path);
+      if (status !== 'ok') {
+        uncertainRuns.add(id);
+        if (status === 'absent') skip(path, 'ENOENT');
+        if (dispatchLedger.test(id)) dispatcherClaimsComplete = false;
+        continue;
+      }
       resourcesByRun.set(id, []);
+      const state = await readStateFile(join(path, 'state.json'));
+      statesByRun.set(id, readRunStage(state));
+      if (dispatchLedger.test(id)) {
+        const names = dispatcherWorktrees(id, state);
+        if (!names) {
+          dispatcherClaimsComplete = false;
+          skip(join(path, 'state.json'), 'invalid dispatcher claims');
+        }
+        for (const name of names ?? []) dispatcherTreeOwners.set(name, id);
+      }
     }
     for (const id of (await entries(leasesRoot)).names) {
       const path = join(leasesRoot, id);
@@ -192,21 +254,25 @@ export async function inspectRuntimeGc(projectRoot: string): Promise<GcReport> {
     for (const name of trees.names) {
       const path = join(treesRoot, name);
       if (!isSafeId(name)) { skip(path, 'invalid worktree ID'); continue; }
-      const owner = treeOwners.get(name) ?? name;
+      const dispatcherOwner = dispatcherTreeOwners.get(name);
+      const owner = dispatcherOwner ?? treeOwners.get(name) ?? name;
       if (await directory(path) !== 'ok') { uncertainTrees.add(owner); continue; }
+      if (dispatcherOwner) dispatcherRuns.add(dispatcherOwner);
       attach(owner, { type: 'worktree', name, ...await logicalSize(path, skip) });
     }
   }
   for (const [id, name] of drafts.refs) attach(id, { type: 'draft_ref', name, logicalBytes: '0', sizeIncomplete: false, sizeIssues: [] });
 
+  const dispatcherLease = dispatcherRuns.size ? await readLeaseOwner(repo, 'test-dispatch') : undefined;
   for (const [runId, resources] of resourcesByRun) {
     const path = join(runsRoot, runId);
-    const { status: leaseStatus } = await readLeaseOwner(repo, runId);
-    const state = await readRunState(join(path, 'state.json'));
+    const { status: leaseStatus } = dispatcherRuns.has(runId) && dispatcherLease
+      ? dispatcherLease : await readLeaseOwner(repo, runId);
+    const state = statesByRun.get(runId);
     const worktree = resources.some(resource => resource.type === 'worktree');
     const draft = resources.some(resource => resource.type === 'draft_ref');
     const classification = classifyRun(
-      leaseStatus, state?.kind, worktree, draft, treesComplete && !uncertainTrees.has(runId) && drafts.status !== 'error',
+      leaseStatus, state?.kind, worktree, draft, treesComplete && !uncertainTrees.has(runId) && drafts.absenceKnown,
     );
     const flags: GcRun['flags'] = [];
     if (classification.startsWith('terminal_orphan')) {

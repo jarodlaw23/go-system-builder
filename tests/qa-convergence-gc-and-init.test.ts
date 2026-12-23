@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, truncate, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir, userInfo } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { detectStackSuggestions } from '../dist/cli/init.js';
 import { deliveryRecipe, type DeliveryRecipe } from '../dist/cli/workflows.js';
 import type { AgentConfig } from '../dist/config/loader.js';
+import { consumeTestRequest } from '../dist/engine/dispatcher.js';
 import { inspectRuntimeGc } from '../dist/engine/gc.js';
 import { readLeaseOwner, withLease } from '../dist/engine/lease.js';
 import { runDelivery, type QaContext } from '../dist/engine/runner-delivery.js';
@@ -18,6 +19,7 @@ import { GitLabCIExecutor } from '../dist/executors/gitlab-ci.js';
 import type { GitLabCiTarget } from '../dist/executors/interface.js';
 import { git, headSha } from '../dist/integrations/git.js';
 import { LocalTaskBackend, type TaskSpec } from '../dist/integrations/task-backend.js';
+import { withWorktree } from '../dist/integrations/worktree.js';
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
@@ -208,6 +210,23 @@ test('QA prompts keep sealed disclosures and expand only under the documented co
   });
 });
 
+test('QA keeps the full task and sealed receipt fields when the envelope cannot fit receipt bodies', async t => {
+  const f = await fixture(t);
+  const { actions } = await deliveryRecipe(f.repo, f.config, f.recipe);
+  await withQaFixture(f, async ctx => {
+    const proof = { producer: 'ci_fixed', evidence_ref: 'large-receipt.json', exit_code: 0 } as const;
+    await f.store.writeArtifact(ctx.runId, proof.evidence_ref, JSON.stringify({ ...proof, stdout: 'v'.repeat(8_000) }));
+    const description = 'd'.repeat(59_500);
+    await actions.test({ ...ctx, task: { ...ctx.task, description }, fixedEvidence: [proof] });
+    const raw = await readFile(f.capture + '.test', 'utf8');
+    const prompt = JSON.parse(raw);
+    assert.ok(Buffer.byteLength(raw) <= 65_536);
+    assert.equal(prompt.task.description, description);
+    assert.deepEqual(prompt.directives.evidence, [proof]);
+    assert.equal(prompt.directives.receipt_bodies_omitted, true);
+  });
+});
+
 for (const mode of ['verified', 'missing', 'unsafe', 'write-error'] as const) {
   test(`fix pauses with its consumed budget and preserves the primary reason (${mode})`, async t => {
     const sensitive = 'fixture-should-be-redacted';
@@ -258,6 +277,35 @@ for (const mode of ['verified', 'missing', 'unsafe', 'write-error'] as const) {
     });
   });
 }
+
+test('fix propagates loss of the diagnostic fence and cancellation during evidence lookup', async t => {
+  const blocked = { completed: false, blocked_reason: 'Blocked by evidence', evidence_ref: 'repair-proof.json' };
+  const f = await fixture(t, { blocked });
+  const { actions } = await deliveryRecipe(f.repo, f.config, f.recipe);
+  const leaseFailure = Object.assign(new Error('Unable to read the lease owner'), { code: 'EACCES' });
+  await withQaFixture(f, ctx => withWorktree(f.repo, ctx.runId, ctx.candidateSha, async cwd => {
+    let attempts = 0;
+    const lease = { ...ctx.lease, fenced: async <T,>(write: () => Promise<T>) => {
+      // Allow stage telemetry to finish, then fail the fence for the diagnostic.
+      if (++attempts === 2) throw leaseFailure;
+      return ctx.lease.fenced(write);
+    } };
+    await assert.rejects(actions.fix!({ ...ctx, cwd, lease, stage: 'FixingProduct' }, 'product_defect', f.task.write_paths),
+      error => error === leaseFailure);
+    assert.equal(attempts, 2);
+
+    const controller = new AbortController();
+    const cancellation = new Error('Run cancellation requested');
+    const readArtifact = FileStateStore.prototype.readArtifact;
+    t.mock.method(FileStateStore.prototype, 'readArtifact', function(this: FileStateStore, runId: string, name: string) {
+      if (name === blocked.evidence_ref) controller.abort(cancellation);
+      return readArtifact.call(this, runId, name);
+    });
+    await assert.rejects(actions.fix!({ ...ctx, cwd, signal: controller.signal, stage: 'FixingProduct' },
+      'product_defect', f.task.write_paths), error => error === cancellation);
+    assert.equal(await f.store.readArtifact(ctx.runId, 'fix-blocked.json'), undefined);
+  }));
+});
 
 test('GC inventories local runtime and draft refs without changing either', async t => {
   const repo = await temporary(t);
@@ -332,6 +380,10 @@ test('GC inventories local runtime and draft refs without changing either', asyn
   const fromCli = JSON.parse((await exec(process.execPath, args, { env: { ...process.env, GIT_DIR: '/invalid' } })).stdout);
   assert.deepEqual(await snapshot(repo), before);
   assert.equal(fromCli.draftRefsStatus, 'ok');
+  const cliRuns = Object.fromEntries(fromCli.runs.map(run => [run.runId, run.classification]));
+  assert.equal(cliRuns.live, 'active_lease');
+  assert.equal(cliRuns.remote, 'unknown_owner_host');
+  assert.equal(cliRuns.invalid, 'unknown_state');
   assert.deepEqual(fromCli.unownedResources, report.unownedResources);
   const rows = Object.fromEntries(report.runs.map(run => [run.runId, run]));
   assert.deepEqual(Object.fromEntries(report.runs.map(run => [run.runId, run.classification])), {
@@ -348,6 +400,8 @@ test('GC inventories local runtime and draft refs without changing either', asyn
     [['unowned_resource', 'worktree', 'stray', '8589934599'], ['unowned_resource', 'draft_ref', 'refs/agent-workflow/drafts/unowned', '0']]);
   assert.ok(report.skippedEntries.some(entry => entry.path.endsWith('stateLink/state.json')));
   assert.ok(report.skippedEntries.some(entry => entry.path.endsWith('worktrees/outside')));
+  assert.ok(report.skippedEntries.some(entry =>
+    entry.path === 'refs/agent-workflow/drafts/invalid/nested' && entry.reason === 'invalid draft ref'));
 
   const shim = join(repo, 'shim');
   await mkdir(shim);
@@ -358,6 +412,112 @@ test('GC inventories local runtime and draft refs without changing either', asyn
   assert.equal(failed.draftRefsStatus, 'error');
   assert.equal(failed.runs.find(run => run.runId === 'clean').classification, 'unknown_state');
   assert.equal(failed.runs.find(run => run.runId === 'orphan').classification, 'terminal_orphan_worktree');
+});
+
+test('GC distinguishes unknown resource ownership from confirmed absence', async t => {
+  const root = await temporary(t), repo = join(root, 'repo');
+  await mkdir(repo);
+  await git(repo, ['init', '-q', '--initial-branch=main']);
+  await writeFile(join(repo, 'file'), 'fixture');
+  const sha = await commit(repo, 'Draft base');
+  const runtime = join(repo, '.agent-runtime'), runs = join(runtime, 'runs'), worktrees = join(runtime, 'worktrees');
+  await mkdir(join(runs, 'live'), { recursive: true });
+  await writeFile(join(runs, 'live', 'state.json'), '{"stage":"Testing"}');
+  const qa = 'qa-' + createHash('sha256').update('live').digest('hex').slice(0, 32);
+  for (const name of ['live', qa, 'stray']) await mkdir(join(worktrees, name), { recursive: true });
+  const ref = 'refs/agent-workflow/drafts/';
+  for (const id of ['live', 'stray']) await git(repo, ['update-ref', ref + id, sha]);
+  const inventory = async (project = repo) => JSON.parse((await exec(process.execPath,
+    [cli, 'gc', '--project', project, '--json'])).stdout) as Awaited<ReturnType<typeof inspectRuntimeGc>>;
+  const names = (resources: { name: string }[] = []) => resources.map(resource => resource.name).sort();
+
+  const known = await inventory();
+  assert.equal(known.unknownResources, undefined);
+  assert.deepEqual(names(known.runs[0]?.resources), ['live', qa, ref + 'live']);
+  assert.deepEqual(names(known.unownedResources), [ref + 'stray', 'stray']);
+
+  const alias = join(root, 'alias');
+  await symlink(repo, alias);
+  assert.deepEqual(await inventory(alias), known);
+
+  if (process.getuid?.() !== 0) {
+    await chmod(runs, 0);
+    try {
+      const unreadable = await inventory();
+      assert.equal(unreadable.draftRefsStatus, 'ok');
+      assert.deepEqual(names(unreadable.unknownResources), ['live', qa, ref + 'live', ref + 'stray', 'stray']);
+      assert.deepEqual(unreadable.unownedResources, []);
+      assert.ok(unreadable.skippedEntries.some(entry => entry.path === '.agent-runtime/runs' && entry.reason === 'EACCES'));
+    } finally {
+      await chmod(runs, 0o700);
+    }
+  }
+
+  await rm(join(runs, 'live'), { recursive: true });
+  await symlink('missing', join(runs, 'live'));
+  const unresolved = await inventory();
+  assert.deepEqual(names(unresolved.unknownResources), ['live', qa, ref + 'live']);
+  assert.ok(unresolved.unknownResources?.every(resource => resource.classification === 'unknown_state'));
+  assert.deepEqual(names(unresolved.unownedResources), [ref + 'stray', 'stray']);
+  assert.ok(unresolved.skippedEntries.some(entry => entry.path === '.agent-runtime/runs/live' && entry.reason === 'symbolic link'));
+
+  const nested = join(repo, 'nested');
+  const nestedRun = join(nested, '.agent-runtime', 'runs', 'live');
+  await mkdir(nestedRun, { recursive: true });
+  await writeFile(join(nestedRun, 'state.json'), '{"stage":"Done"}');
+  const partial = await inventory(nested);
+  assert.equal(partial.draftRefsStatus, 'not_git');
+  assert.equal(partial.runs[0]?.classification, 'unknown_state');
+});
+
+test('GC associates a dispatcher QA checkout with its claim and live lease', async t => {
+  const f = await fixture(t);
+  const project = 'fixture/project', requestId = 'request-1';
+  const actor = userInfo().username;
+  await consumeTestRequest({ repo: f.repo, project, dispatcherHost: hostname(),
+    allowedActors: [actor], allowedProfiles: ['qa'] }, {
+    project, issue: '1', request_id: requestId, candidate_sha: f.baseSha, spec_revision: f.baseSha, profile: 'qa',
+  }, actor, async (_request, context) => {
+    const report = JSON.parse((await exec(process.execPath, [cli, 'gc', '--project', f.repo, '--json'])).stdout) as
+      Awaited<ReturnType<typeof inspectRuntimeGc>>;
+    const ledger = report.runs.find(run => run.runId.startsWith('test-claims-'));
+    assert.equal(ledger?.leaseStatus, 'live');
+    assert.equal(ledger?.classification, 'active_lease');
+    const worktree = basename(context.cwd);
+    assert.match(worktree, /^qa-[a-f0-9]{64}$/);
+    assert.deepEqual(ledger?.resources.map(resource => resource.name), [worktree]);
+    assert.deepEqual(report.unownedResources, []);
+    assert.equal(report.unknownResources, undefined);
+  });
+});
+
+test('GC discloses byte counts limited by entry caps and unreadable descendants', async t => {
+  const root = await temporary(t);
+  const worktrees = join(root, '.agent-runtime', 'worktrees');
+  const many = join(worktrees, 'many'), unreadable = join(worktrees, 'unreadable', 'locked');
+  await mkdir(many, { recursive: true });
+  await mkdir(unreadable, { recursive: true });
+  const seed = join(root, 'seed');
+  await writeFile(seed, 'x');
+  await writeFile(join(unreadable, 'file'), 'hidden');
+  for (let start = 0; start < 20_000; start += 200) {
+    await Promise.all(Array.from({ length: 200 }, (_, i) => link(seed, join(many, String(start + i)))));
+  }
+  await chmod(unreadable, 0);
+  try {
+    const report = await inspectRuntimeGc(root);
+    const limited = Object.fromEntries(report.unownedResources.map(resource => [resource.name, resource]));
+    assert.deepEqual(limited.many?.sizeIssues, ['entry_limit']);
+    assert.equal(limited.many?.sizeIncomplete, true);
+    assert.equal(limited.many?.logicalBytes, '19999');
+    if (process.getuid?.() !== 0) {
+      assert.deepEqual(limited.unreadable?.sizeIssues, ['EACCES']);
+      assert.equal(limited.unreadable?.sizeIncomplete, true);
+      assert.equal(limited.unreadable?.logicalBytes, '0');
+    }
+  } finally {
+    await chmod(unreadable, 0o700);
+  }
 });
 
 test('required GitLab artifacts take download slots across jobs and reach low-risk QA before optional text', async t => {

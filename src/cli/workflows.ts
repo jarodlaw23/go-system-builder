@@ -383,21 +383,21 @@ async function fixBlocked(
   const ref = reply.evidence_ref;
   const evidenceRef = typeof ref === 'string' && /^[A-Za-z0-9][A-Za-z0-9_./-]{0,127}$/.exec(ref)?.[0] === ref &&
     !ref.includes('..') && unchanged(ref) ? ref : undefined;
-  try {
-    await ctx.lease.fenced(async () => {
-      ctx.signal?.throwIfAborted();
-      const evidenceVerified = evidenceRef === undefined ? undefined :
-        await store.readArtifact(ctx.runId, evidenceRef).then(artifact => artifact !== undefined, () => false);
-      ctx.signal?.throwIfAborted();
+  await ctx.lease.fenced(async () => {
+    ctx.signal?.throwIfAborted();
+    const evidenceVerified = evidenceRef === undefined ? undefined :
+      await store.readArtifact(ctx.runId, evidenceRef).then(artifact => artifact !== undefined, () => false);
+    ctx.signal?.throwIfAborted();
+    try {
       await store.writeArtifact(ctx.runId, 'fix-blocked.json', JSON.stringify({
         stage: 'fix', failure_kind: failureKind, candidate_sha: ctx.candidateSha, reason,
         blocked_files: files.size ? [...files] : undefined,
         evidence_ref: evidenceRef, evidence_verified: evidenceVerified, recorded_at: new Date().toISOString(),
       }));
-    });
-  } catch (error) {
-    if (ctx.signal?.aborted || (!(error as NodeJS.ErrnoException)?.code && /lease|fencing/i.test(String(error)))) throw error;
-  }
+    } catch {
+      // Preserve the blocking reason when only the diagnostic write fails.
+    }
+  });
   ctx.signal?.throwIfAborted();
   const message = `Fix blocked: ${reason}`;
   let listed = '';
@@ -802,11 +802,11 @@ export async function deliveryRecipe(
     const secrets = environmentSecrets();
     let stageDirectives = directives as {
       design_resume?: { conflict_summary?: string }; worktree_wip_summary?: string; allowed_paths?: readonly string[];
+      evidence?: readonly { evidence_ref?: string; path?: string }[]; receipt_bodies_omitted?: boolean;
     };
     let previewPaths = allowedPaths;
-    let promptTask = ctx.task;
     const buildJson = () => JSON.stringify({
-      stage, task: promptTask, approval: ctx.approval, request_id: ctx.requestId,
+      stage, task: ctx.task, approval: ctx.approval, request_id: ctx.requestId,
       candidate_sha: ctx.candidateSha, identity, directives: stageDirectives, context_pack: contextPack,
     });
     const buildPrompt = () => {
@@ -845,12 +845,6 @@ export async function deliveryRecipe(
           stageDirectives = { ...stageDirectives };
           delete stageDirectives.worktree_wip_summary;
         },
-        () => {
-          if (stage === 'test' && promptTask.description && Buffer.byteLength(promptTask.description) > 8192) {
-            promptTask = { ...promptTask, description: clipUtf8(promptTask.description, 8192) +
-              '\n[Task description truncated. Read the frozen approval.designRef at approval.specRevision.]' };
-          }
-        },
         () => { if (contextPack.design_excerpt) { delete contextPack.design_excerpt; contextPack.design_truncated = true; } },
         () => {
           const previous = contextPack.failure_dossier?.previous_result;
@@ -859,6 +853,14 @@ export async function deliveryRecipe(
           }
         },
         () => { delete contextPack.failure_dossier; },
+        () => {
+          if (stage !== 'test' || !stageDirectives.evidence) return;
+          const receipts = new Set(stageDirectives.evidence.map(item => item.evidence_ref));
+          const evidence = stageDirectives.evidence.filter(item => item.path === undefined || !receipts.has(item.path));
+          if (evidence.length < stageDirectives.evidence.length) {
+            stageDirectives = { ...stageDirectives, evidence, receipt_bodies_omitted: true };
+          }
+        },
       ]) {
         if (Buffer.byteLength(prompt) <= MAX_STAGE_ENVELOPE_BYTES) break;
         trim();
@@ -1257,8 +1259,8 @@ export async function deliveryRecipe(
             '(2) Audit context_pack.candidate_audit for scope, forbidden_paths and behavior against approval.designRef (Read full file if context_pack.design_truncated). ' +
             'If changed_files_truncated === true, diff_truncated === true, or diff_error is present, seek missing changes with read-only tools. Deleted files or old lines need baseline evidence. Keep status="inconclusive" if required baseline diff evidence is unavailable; ' +
             '(3) Check added or changed tests for genuine behavioral assertions. Report status="failed" with failure_kind="test_defect" for inadequate tests or "product_defect" for an implementation defect. ' +
-            `Step 1 (all risk levels, mandatory; current risk_level=${route.riskLevel}): Complete (1)–(3). Audit sealed receipts, required AC coverage, write boundaries, and behavior against the frozen approval.designRef and context_pack.design_excerpt. Verify that added or changed tests contain genuine behavioral assertions. Review any directives.required_artifact_warnings for evidence gaps. ` +
-            'Step 2 (bounded expansion): Expand workspace reads with Read/Glob/Grep whenever route.riskLevel === "high" (risk_level=high), changed_files_truncated === true, diff_truncated === true, diff_error is present, design_truncated === true, context_pack.design_excerpt is missing or empty, or Step 1 reveals anomalies or integration boundaries. When the design excerpt is truncated, missing or empty, read the frozen approval.designRef at approval.specRevision. Limit expansion to relevant files and evidence. With risk_level=low, complete context, no errors and a clean Step 1, converge to the final JSON verdict without scanning unrelated directories. ' +
+            `Step 1 (all risk levels, mandatory; current risk_level=${route.riskLevel}): Complete (1)–(3). Check context_pack.design_excerpt and directives.required_artifact_warnings. ` +
+            'Step 2 (bounded expansion): Use Read/Glob/Grep on relevant files if route.riskLevel === "high", a diff trigger in (2) applies, design_truncated === true, context_pack.design_excerpt is missing or empty, or Step 1 reveals anomalies or integration boundaries. For incomplete design, read the frozen approval.designRef at approval.specRevision. With risk_level=low, complete context, no errors and a clean Step 1, converge to final JSON. ' +
             'Probe counterexamples at real integration boundaries where relevant. Write summary in natural Chinese. Do not open summary by restating agreement among candidate_sha, build_id, and expected_ref_sha. Use this order: ① 阻断缺陷（含文件:行号与复现/反例；通过时省略）→ ② 覆盖缺口与人工实测项 → ③ 结论. Explicitly distinguish simulated checks, real integrations and deployed tests where relevant. Never infer deployment from a passing mock. Do not repeat evidence filenames. ' +
             'Reply with a single raw JSON object matching result.schema.json and only the keys in directives.required_result_shape. Replace placeholders with real values. In headless mode emit JSON alone; in Orca chat end with the requested single ```json fence. ' +
             'For each passing AC copy producer and evidence_ref verbatim from its receipt. Omit failure_kind on a pass. ' +
