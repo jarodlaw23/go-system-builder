@@ -17,6 +17,7 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
+| `fw-v0.4.20-rc.1` 增量（`FW-0425`，`6f92b64`） | 统一 `gitlab next --run/--drain` 权威 `dispatcher_host` 校验与跨轮重建后端、全入口检查命令闭合与远端可选 `known_commands`、`doctor` 只读磁盘空间诊断（`min_free_disk_mb` 不入 `config_hash`）、紧凑 `[AW_...]` 短错误码 | 新增 `src/engine/recipe-checks.ts` 收口诊断码与配方校验；保持 `StaticGating` 纯静态与零新增运行依赖 | [设计与验收](plans/fw-v0.4.25.md) · [v0.5 路线图](plans/fw-v0.5-roadmap.md) · 本地候选 |
 | `fw-v0.4.20-rc.1` 增量（`FW-0424`，`2ee605c`） | QA 报告去套话与下游预算放宽、设计锁基线前 10 秒只读预检、新增测试命名门禁与 GitLab 分页/全阶段续跑兼容 | 保持四态与强绑定验真零弱化；`buildFailureDossier` 升至 4,096 B、Issue 评论升至 6,000 字、MR 摘要升至 600 字；`pages()` 支持 `perPage=20`；`withDeliveryLease` 闭合全阶段 `beforeEdit` | [设计与验收](plans/fw-v0.4.24.md) · 本地候选 |
 | `fw-v0.4.20-rc.1` 增量（`FW-0423`，`c3c3cec`） | `PausedDesign` 修订设计后原地增量继承旧候选改动、统一 `newBaseSha` 闭包、重置返修预算与堆叠防分裂 | 沿用既有状态机与静态门禁，新增纯内存 `merge-tree` / 二进制补丁预检继承、`design-resume.json` 崩溃恢复日志与 `directives.design_resume` 透传 | [设计与验收](plans/fw-v0.4.23.md) · 本地候选 |
 | `fw-v0.4.20-rc.1` 增量（`FW-0422`，`b387c8b`） | QA 回执与请求 ID 轻微抄写容错、开发暂停后人工 `submit` 兜底、Orca 超时/闪断草稿快照抢救与阶段总耗时预算封顶 | 沿用既有状态机与验真门禁，新增 `refs/agent-workflow/drafts/<runId>` 与 `orca-draft.json` 草稿恢复及预算共享 | [设计与验收](plans/fw-v0.4.22.md) · 本地候选 |

@@ -205,3 +205,13 @@
   - **P1-5**：修正远端 `known_commands` 默认基命令选择、按 `devTarget` 解析自测默认命令、显式配方校验必测 AC 覆盖、保留派生阶段对可选 `preflight` 的既有忽略兼容、按是否实际执行 `SelfChecking` 区分 `reverify` 与首次 `test_only`；
   - **P1-6**：将 `min_free_disk_mb` 排除出 `config_hash`（不阻断存量运行恢复/合并/取消），支持无角色仓的 `doctor --project` 读取，并将不可读取拆分为独立 `[AW_DISK_CHECK_UNAVAILABLE]`；
   - **P2-1/P2-2**：`statfs(path, { bigint: true })` 仅对 `ENOENT` 回退项目根、软链/权限错独立报告，测试采用 `--import` + `syncBuiltinESMExports()` 确定性注入；`gates.ts` 仅加紧凑短码前缀不追加逐路径长提示。
+
+---
+
+## 六、实施与验收记录
+
+- **交接快照**　任务 FW-0425 · 运行 e4b44fc6-b49f-4798-8f69-bb916c5cefae · 本地 · MR 未绑定 · 候选 6f92b649f18020c545d781119c450aba67dbe3b8 · 独立 QA 通过 · 请求 67ff2429-defa-42c4-804c-6574d7096258 · 证据 result.json、result-seal.json · 首份回执 fixed-client-0f84060b892166aaff6128bec3a44e72.json
+- 2026-12-24，本地开发分支 `codex/workflow-lightweight`，设计基线 `58026d4c9d310352ae2142b1998f2d228191cef1`。Codex `gpt-6.2-sol (high)` 隔离开发并经 1 轮自动返修，GLM-5.4 (`high`) 全新只读会话验收，`BUILD` / `REGRESSION` / `DISPATCH_AND_RECIPE_CLOSURE` / `DISK_AND_DIAGNOSTICS` 全部 `passed (ci_fixed)`，封存摘要校验通过。已通过 `approve --merge` 收尾 `Done` 并快进合入 `6f92b64`，重建成功。
+- 实跑证据：`output/fw0425/validation-*/tests.stdout` 全量 38 份测试文件（含新增 `tests/dispatch-and-recipe-preflight.test.ts`），**318 通过 / 0 失败 / 0 取消 / 1 默认跳过**（`Codex and Claude File-Out on the synthetic receipt project # SKIP`），零既有测试文件修改，`package.json` 运行依赖保持 `ajv`、`ajv-formats`、`yaml` 三项。
+- 本机只读实测：`node dist/cli/index.js doctor --project /Users/ljw/project/go-system-builder` 退出 0 并输出 `磁盘可用空间 · 工作区 13264 MiB · 临时目录 13264 MiB`。
+- 遗留观察（不阻断，后续批次按需处理）：① `doctor --probe-qa` 低磁盘退出 1 时提示“角色配置无效，未发起请求”措辞可优化；② `fixed-e2e` 回执 `stdout` 截断导致 QA 无法从回执直接读取完整计数（已由本机完整 `tests.stdout` 核验）；③ 真实 GitLab/SSH/CI 与跨平台（Windows/WSL/远程 Linux）未执行。
