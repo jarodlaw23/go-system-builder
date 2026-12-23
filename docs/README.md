@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | `docs/guides/`（说明书与教程） | 新接入同事、项目维护人、日常使用者 | [5 分钟上手教程](guides/getting-started.md) · [Orca Bot 日常使用说明书](guides/orca-bot-playbook.md) · [老项目迁移手册](guides/migration-from-legacy.md) · [进阶与底层参考手册](guides/advanced-reference.md) |
 | `docs/architecture/`（现行架构） | 框架维护人、架构审查 | [通用多 Agent 框架架构蓝图](architecture/framework-blueprint.md) |
-| `docs/decisions/`（架构决策 ADR） | 框架维护人、设计追溯 | [ADR-001 核心决策](decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](decisions/ADR-002-ux-and-runtime-evolutions.md) |
-| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.24` 与 UI 专题版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
+| `docs/decisions/`（架构决策 ADR） | 框架维护人、设计追溯 | [ADR-001 核心决策](decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](decisions/ADR-002-ux-and-runtime-evolutions.md) · [ADR-003 `v0.5.0` 架构治理与跨平台边界](decisions/ADR-003-v05-architecture-and-governance.md) |
+| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.28`、`fw-v0.5-roadmap.md` 与 UI 专题版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
 
 ---
 
@@ -17,6 +17,7 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
+| `fw-v0.5.0`（`FW-0428`，`4432cf3`） | 架构债清偿（`ADR-003` 取代旧 8,000 行上限，立模块级预算与诚实平台矩阵）、无损抽离 `src/cli/report-format.ts`、显式写入 `directives.receipt_bodies_omitted === true` 扩查触发、清除 `clipUtf8` 死导入、正式升号 `0.5.0` | `src/cli/report-format.ts` 119 行（12 项导出），`workflows.ts` 降至 1,394 行（重导出 3 项兼容），运行依赖严格为 `ajv`、`ajv-formats`、`yaml` | [ADR-003](decisions/ADR-003-v05-architecture-and-governance.md) · [设计与验收](plans/fw-v0.4.28.md) · 本地正式标签（未推送） |
 | `fw-v0.4.20-rc.1` 增量（`FW-0427`，`006ff38`） | QA 两段式收敛指令、结构化 `fix` 阻塞诊断（`fix-blocked.json`、不退预算）、只读 `gc` 运行态盘点、`artifact_paths` 可选 `always_load` 两层优先、通用产物样例脚本与 `init --minimal` 多栈只读建议 | 新增 `src/engine/gc.ts`、`examples/artifact-checks/`；`lease.ts` 导出只读 `readLeaseOwner`；保持零删除与零新增运行依赖 | [设计与验收](plans/fw-v0.4.27.md) · 本地候选 |
 | `fw-v0.4.20-rc.1` 增量（`FW-0426`，`0f09c97`） | 分离 `SelfChecking` 开发与 QA 环境、`verifySealedPass` 统一守卫发布与合并、生效超时入清单、`candidate_audit` 完整度/截断/错误显式标记、按实测能力动态披露 QA 认证强度 | 保持 `StaticGating` 纯静态与旧运行兼容；3 处合成夹具补齐封印 | [设计与验收](plans/fw-v0.4.26.md) · 本地候选 |
 | `fw-v0.4.20-rc.1` 增量（`FW-0425`，`6f92b64`） | 统一 `gitlab next --run/--drain` 权威 `dispatcher_host` 校验与跨轮重建后端、全入口检查命令闭合与远端可选 `known_commands`、`doctor` 只读磁盘空间诊断（`min_free_disk_mb` 不入 `config_hash`）、紧凑 `[AW_...]` 短错误码 | 新增 `src/engine/recipe-checks.ts` 收口诊断码与配方校验；保持 `StaticGating` 纯静态与零新增运行依赖 | [设计与验收](plans/fw-v0.4.25.md) · [v0.5 路线图](plans/fw-v0.5-roadmap.md) · 本地候选 |

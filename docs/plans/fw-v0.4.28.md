@@ -118,3 +118,17 @@
   - **P2-1**：如实说明 `publicText` 间接读取 Schema 与进程环境变量、`report-format.ts` 导出 12 项函数（`handoffLabels`/`handoffKeys` 留内部，`workflows.ts` 导入 11 项并重导出 3 项），记录仓库既有 2 个环未被引入或放大；
   - **P2-2**：准确说明 `receipt_bodies_omitted` 在 `workflows.ts:848` 删 `design_excerpt` 后于 `:861` 置位，补入 Step 2 使触发显式可见且保持既有断言；
   - **P2-3**：在 `ADR-003` 限定 `FW-0425` `approve` 命令闭合仅在完整配置解析时执行、`FW-0426` `verifySealedPass` 仅覆盖 `publishDelivery` 与 `approve --merge`（`gitlab close` 不重读封条）。
+
+---
+
+## 七、实施与验收记录
+
+- **交接快照**　任务 FW-0428 · 运行 94130193-ef85-4a13-9667-b29bc8292a31 · 本地 · MR 未绑定 · 候选 4432cf332304c54c449117bd5f4731731ab693fe · 独立 QA 通过 · 请求 f3ba1caa-d764-4a2e-9ce7-b6d29401b386 · 证据 result.json、result-seal.json · 首份回执 fixed-client-bd66033ab9f4922f4f432ac02fb0e7fb.json
+- 2026-12-24，本地开发分支 `codex/workflow-lightweight`，设计基线 `c4f78bb0517fc526ecf05869229e000b42d19f66`。Codex `gpt-6.2-sol (high)` 隔离开发，**0 轮返修**（`productFixes: 0`、`testFixes: 0`、`selfFixes: 0`），GLM-5.4 (`high`) 全新只读会话验收（`observedModel: glm-5.4`），`BUILD` 与 `REGRESSION_AND_RELEASE` 全部 `passed (ci_fixed)`，封存摘要校验通过（`SEAL_OK: true`），总耗时 37m35s。
+- 合前人工/主控全量核验：`git diff c4f78bb..4432cf3 -- src/cli/workflows.ts` 对比 `src/cli/report-format.ts`（119 行）确认 14 项迁出声明零未匹配行（补齐 QA 无 shell 时的等价性人工目检提示）；`src/cli/workflows.ts` 由 1,501 行降至 1,394 行，`src/**/*.ts` 合计 12,610 行；`package.json`（第 3 行）与 `package-lock.json`（第 3、9 行）均仅升至 `0.5.0`；`tests/external-project-binding.test.ts` 仅改动第 12、307 行版本字面量；`approve --merge` 收尾 `Done`、快进合入 `4432cf3`、重建成功、`--version` 输出 `fw-v0.5.0`、`gc --project . --json` 确认 `94130193` 为 `terminal_clean`。
+- **实测与未执行平台边界（`fw-v0.5.0` 诚实矩阵）**：
+  - **通过**：macOS（`Darwin 24.6.0 x86_64`，Node `v22.22.2`，Git `2.39.3 (Apple Git-146)`）全量 41 份测试文件，**350 通过 / 0 失败 / 0 取消 / 1 默认跳过**（`output/fw0428/validation-xvn0gq/tests.stdout`），运行依赖严格为 `ajv`、`ajv-formats`、`yaml`。
+  - **历史时点通过（非本版复测）**：Ubuntu 22.04 断网容器（Node 22.22.2 / Git 2.39.5）仅在 `FW-0420` 节点实测通过（Git 2.34.1 被提前拒绝）。
+  - **默认跳过**：真实双客户端 File-Out 冒烟（`real-cli-smoke`，未获本轮授权执行）。
+  - **未执行 / 待后续实测**：`FW-0425`～`FW-0428` 在 Linux 容器、Windows 原生、WSL 2 与真实远程 Linux 虚拟机上的全量复测；真实业务仓对两段式 QA 收敛与 `completed:false` 阻塞形状的遵循度及 A/B 提速幅度；`npm` 远端发布与 `git push`（本地已打标签 `fw-v0.5.0`，待主人审阅后决定推送）。
+- **QA 非阻断跟进观察**：① 排查 QA 信封在 `workflows.ts` diff 被裁剪止于 `@@ -358,14 +335,6 @@` 时未显式标 `diff_truncated` 的装配边界（留作后续小单核查）；② `tests/report-format-and-release.test.ts:199` 以 59,500 字节逼近 64 KiB 裁剪阈值，日后 QA 指令变长时将显式报错提醒调整夹具。

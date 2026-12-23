@@ -97,6 +97,7 @@ agent-workflow approve --merge --run RUN_ID [--project DIR]
 
 ```bash
 agent-workflow runs [--project DIR] [--limit 10] [--json]
+agent-workflow gc [--project DIR] [--json]
 agent-workflow status --run RUN_ID
 agent-workflow logs --run RUN_ID [-f|--follow] [--raw]
 agent-workflow pause --run RUN_ID
@@ -107,6 +108,7 @@ agent-workflow cancel --run RUN_ID
 ```
 
 - `logs` 默认输出脱敏日志，`--raw` 输出 JSONL（单次运行上限 2 MiB）。
+- `gc` 严格只读盘点 `.agent-runtime/` 与草稿引用（零写入、零加锁、零删除），映射开发与 QA 哈希 worktree，外机租约不做 PID 探测，明确区分 `active_lease`、`paused_retained`、`terminal_clean`、`terminal_orphan_worktree`、`terminal_orphan_draft_ref`、`unknown_state` 与 `unowned_resource`。
 - `pause` 保留开发/修复 worktree 中的未提交改动；待 `status` 确认已暂停后，可用 `steer` 追加一条不超过 8 KiB 的纠偏指令并在 `resume` 时注入提示词。`ReadyForTest`、`Testing` 与从 `Testing` 暂停的运行禁止插话。
 - 人工接管提交新 commit 后用 `submit --run ID --commit SHA`，仍强制从 `StaticGating` 重过删测红线（`exit 2`）与写边界校验。
 
@@ -263,7 +265,8 @@ execution_targets:
     expected_ref_sha: "0123456789abcdef0123456789abcdef01234567"
     job_name: workflow-verify
     environment_target: ci-test
-    artifact_paths: [{ path: workflow/summary.txt, level: 2 }]
+    artifact_paths: [{ path: workflow/summary.txt, level: 2, always_load: true }]
+    known_commands: [ci-verify, web-build, web-e2e]
     screenshot_checks: [web-e2e]
 environment_targets:
   ci-test:
@@ -276,6 +279,8 @@ environment_targets:
 ```
 
 `expected_ref_sha` 是受保护验证分支的完整 Git SHA。启用时核对实际流水线提交，并将每次作业的构建标识与环境的 `expected_build_id` 比较。受信作业应从真实环境获取这个标识，业务候选仍按 `CANDIDATE_SHA` 检出。旧配置可继续使用自定义检查。更新验证脚本时先审查新版本、同步锁定值，待原任务完成或重新取证后再切换。出现漂移时先查原请求，避免重复派发。
+
+`known_commands`（可选，适用于 `gitlab-ci`/`ssh`）用于在审批/派发前静态校验任务必测与配方声明的命令 ID 已登记。`artifact_paths[].always_load: true`（可选）确保低风险路由下该必需 L3 产物在下载名额与正文字节预算两层优先送达 QA，并在 404/超限/非文本时写入 `required_artifact_warnings`。顶层可选 `min_free_disk_mb`（不入 `config_hash`）供 `doctor --project` 输出只读磁盘可用空间提醒。
 
 `screenshot_checks` 只为已选中的指定命令提供浏览入口，不会追加测试。先用合成数据试一张图。受信脚本在沙箱清理前将截图导出到隔离暂存区，按固定名称拒绝链接、超限文件和无效图片。检查脱敏后，将图归档至 `workflow/screenshots/`，并单独归档内容为 `SCREENSHOTS_EXPORTED=1` 的 `workflow/screenshots.txt`。这两个路径要和原有文本回执一起写入验证作业的 `artifacts.paths`。不要让被测代码直接写回执。框架只读标记并关联本次出图作业。浏览、下载和保留时间由 GitLab 的权限与过期策略决定。链接缺失时查作业，禁止把“有图”当成业务通过。没有 GitLab 作业的本机或 SSH 测试沿用项目证据位置。
 
@@ -363,6 +368,6 @@ build_checks:
 
 ## 6. 里程碑与追溯文档
 
-- [架构蓝图](../architecture/framework-blueprint.md) · [ADR-001 核心决策](../decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](../decisions/ADR-002-ux-and-runtime-evolutions.md)
+- [架构蓝图](../architecture/framework-blueprint.md) · [ADR-001 核心决策](../decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](../decisions/ADR-002-ux-and-runtime-evolutions.md) · [ADR-003 `v0.5.0` 架构治理](../decisions/ADR-003-v05-architecture-and-governance.md)
 - [能力与实测矩阵](../plans/archive/capability-matrix.md) · [现行执行计划](../plans/archive/active-v0-execution-plan.md)
 - [v3.0 原始终审版](../plans/archive/2026-12-06-final-execution-plan-v3.md) · [历史讨论稿](../plans/archive/) · 旧版基线保留于 Git 历史标签/提交 `upstream-v0.3.2-workflow`（`0bea691`）。
