@@ -214,7 +214,7 @@ async function buildFailureDossier(
       dossier.previous_result = {
         status: parsed.status,
         failure_kind: parsed.failure_kind,
-        summary: parsed.summary ? safePromptText(parsed.summary, secrets, 1_500) : undefined,
+        summary: parsed.summary ? safePromptText(parsed.summary, secrets, 4_096) : undefined,
         ...(failedAcc.length ? { failed_acceptance: failedAcc } : {}),
       };
     }
@@ -269,7 +269,7 @@ function clipMarked(value: string, limit: number, note: string): { text: string;
   return { text: body > 0 ? `${clipUtf8(base, body)}${note}` : clipUtf8(note, limit), truncated: true };
 }
 
-function fitBudget(pack: StageContextPack, maxBytes: number, designNote: string): StageContextPack {
+function fitBudget(pack: StageContextPack, maxBytes: number, designNote: string, secrets: readonly string[]): StageContextPack {
   const bytes = () => Buffer.byteLength(JSON.stringify(pack));
   if (bytes() <= maxBytes) return pack;
   if (pack.candidate_audit?.diff) {
@@ -283,6 +283,10 @@ function fitBudget(pack: StageContextPack, maxBytes: number, designNote: string)
   if (bytes() > maxBytes) delete pack.compound_solutions;
   if (bytes() > maxBytes && pack.skill_guide) pack.skill_guide = clipUtf8(pack.skill_guide, 1_500);
   if (bytes() > maxBytes) delete pack.skill_guide;
+  const previous = pack.failure_dossier?.previous_result;
+  if (bytes() > maxBytes && previous?.summary && Buffer.byteLength(previous.summary) > 1_500) {
+    previous.summary = safePromptText(previous.summary, secrets, 1_500);
+  }
   if (bytes() > maxBytes && pack.design_excerpt) {
     const keep = Math.max(1_500, Buffer.byteLength(pack.design_excerpt) - (bytes() - maxBytes) - 128);
     pack.design_excerpt = clipMarked(pack.design_excerpt, keep, designNote).text;
@@ -337,5 +341,5 @@ export async function assembleStageContext(options: StageContextOptions): Promis
       forbidden_paths: [...(options.task.forbidden_paths ?? [])], diff: diffText,
     };
   }
-  return fitBudget(pack, options.maxPackBytes ?? MAX_STAGE_PACK_BYTES, designNote);
+  return fitBudget(pack, options.maxPackBytes ?? MAX_STAGE_PACK_BYTES, designNote, secrets);
 }

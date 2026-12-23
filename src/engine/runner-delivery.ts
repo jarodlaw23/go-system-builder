@@ -13,7 +13,7 @@ import {
 } from './gates.js';
 import { FileStateStore } from './store.js';
 import { ManualPause, withCancellation, withLease, type Lease } from './lease.js';
-import { safePromptText } from './prompt-builder.js';
+import { clipUtf8, safePromptText } from './prompt-builder.js';
 import { isEditableStage, isPauseSource, transition, type PauseSource, type WorkflowStage } from './state-machine.js';
 
 export type FixKind = 'product_defect' | 'test_defect';
@@ -210,8 +210,10 @@ function receiptOutput(result: ExecutionResult): string {
     ? ['[TAP diagnostics from truncated stdout]', ...diagnostics].join('\n') : result.stdout;
 }
 
-function safeLine(value: string): string {
-  return redactText(value, environmentSecrets()).replace(/[\r\n]+/g, ' ').slice(0, 1024);
+const DESIGN_CONFLICT_SUMMARY_BYTES = 4_608;
+
+function safeLine(value: string, maxBytes = 1_024): string {
+  return clipUtf8(redactText(value, environmentSecrets()).replace(/[\r\n]+/g, ' '), maxBytes);
 }
 
 function parseArtifact<T>(body: string | undefined): Partial<T> {
@@ -228,7 +230,8 @@ function readDesignResume(body: string | undefined): DesignResumeRecord | undefi
       !newBaseSha || !isSha(newBaseSha)) return undefined;
   return {
     oldBaseSha: oldBaseSha && isSha(oldBaseSha) ? oldBaseSha : undefined, oldCandidateSha, oldSpecRevision, newBaseSha,
-    conflictSummary: typeof conflictSummary === 'string' ? safePromptText(conflictSummary, environmentSecrets(), 2_000) : undefined,
+    conflictSummary: typeof conflictSummary === 'string'
+      ? safePromptText(conflictSummary, environmentSecrets(), DESIGN_CONFLICT_SUMMARY_BYTES) : undefined,
     status: status && ['applied', 'none', 'conflict', 'skipped_design_touch'].includes(status) ? status : undefined,
   };
 }
@@ -254,7 +257,7 @@ export function designConflict(designRef: string, summary: string): string {
     '### [设计基线冲突回报] 暂停等待澄清',
     `1. **冲突锚点**：${safeLine(designRef)}`,
     '2. **复现命令与位置**：按交接中的候选 SHA 复验独立测试及所涉 AC。',
-    `3. **预期 vs 实际冲突**：${safeLine(summary || '报告指出已批准的规格无法同时满足。')}`,
+    `3. **预期 vs 实际冲突**：${safeLine(summary || '报告指出已批准的规格无法同时满足。', 4_096)}`,
     '4. **待拍板问题**：请项目负责人确认冲突 AC 的优先规则并重新审批。',
   ].join('\n');
 }
@@ -498,7 +501,8 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         designResume = {
           oldBaseSha: prior.base && isSha(prior.base) && prior.approval?.specRevision !== approval.specRevision ? prior.base : undefined,
           oldCandidateSha: previous.candidateSha, oldSpecRevision: previous.specRevision, newBaseSha: base,
-          conflictSummary: typeof summary === 'string' ? safePromptText(summary, environmentSecrets(), 2_000) : undefined,
+          conflictSummary: typeof summary === 'string'
+            ? safePromptText(summary, environmentSecrets(), DESIGN_CONFLICT_SUMMARY_BYTES) : undefined,
         };
       }
       designResume = { ...designResume, newBaseSha: base, status: undefined };

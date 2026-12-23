@@ -158,16 +158,18 @@ export class GitLabClient {
     return this.redact((await this.read(path, options)).body);
   }
 
-  async pages<T>(path: string, signal?: AbortSignal): Promise<T[]> {
+  async pages<T>(path: string, signal?: AbortSignal, perPage = 100): Promise<T[]> {
+    if (!Number.isInteger(perPage) || perPage < 1 || perPage > 100) throw new Error('Invalid GitLab perPage');
+    const maxPages = Math.max(50, Math.ceil(5000 / perPage));
     const result: T[] = [];
-    for (let page = 1; page <= 50; page++) {
-      const { body, next } = await this.read(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, { signal });
+    for (let page = 1; page <= maxPages; page++) {
+      const { body, next } = await this.read(`${path}${path.includes('?') ? '&' : '?'}per_page=${perPage}&page=${page}`, { signal });
       const batch = this.json<T[]>(body);
-      if (!Array.isArray(batch) || batch.length > 100 || (next && next !== String(page + 1))) {
+      if (!Array.isArray(batch) || batch.length > perPage || (next && next !== String(page + 1))) {
         throw new Error('Invalid GitLab pagination response');
       }
       result.push(...batch);
-      if (next === '' || (next === null && batch.length < 100)) return result;
+      if (next === '' || (next === null && batch.length < perPage)) return result;
     }
     throw new Error('GitLab pagination limit exceeded');
   }
@@ -546,15 +548,29 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         throw new Error('Stale GitLab test request. Resume only the bound request or start fresh QA for the current request.');
       }
       const candidate = previous?.candidateSha ?? binding.candidateSha;
+      const allowedRemoteCandidates = new Set<string>();
+      const expected = candidate ?? routing.candidate_sha;
+      if (exact(sha, expected)) allowedRemoteCandidates.add(expected);
+      const source = previous?.paused_from_stage ?? previous?.stage;
       // An interrupted repair can still have its own pre-edit commit on the remote MR.
-      let beforeEdit: string | undefined;
-      if (previous && ['StaticGating', 'SelfChecking'].includes(previous.paused_from_stage ?? previous.stage)) {
-        const edit = JSON.parse(await this.store.readArtifact(runId, `edit-handoff-${candidate}.json`) ?? 'null');
-        if (edit?.candidateSha === candidate) beforeEdit = edit.previousSha;
+      if (exact(sha, candidate) && source && ['Developing', 'StaticGating', 'PausedRedline', 'SelfChecking'].includes(source)) {
+        try {
+          const edit = JSON.parse(await this.store.readArtifact(runId, `edit-handoff-${candidate}.json`) ?? 'null');
+          if (edit?.candidateSha === candidate && exact(sha, edit.previousSha)) allowedRemoteCandidates.add(edit.previousSha);
+        } catch { /* An unreadable handoff cannot authorize another remote candidate. */ }
+      }
+      if (source === 'ReadyForDev' || source === 'Developing') {
+        try {
+          const record = JSON.parse(await this.store.readArtifact(runId, 'design-resume.json') ?? 'null');
+          if (exact(sha, record?.oldCandidateSha) && exact(sha, record.newBaseSha) &&
+              (candidate === record.newBaseSha || candidate === record.oldCandidateSha)) {
+            allowedRemoteCandidates.add(record.oldCandidateSha);
+          }
+        } catch { /* An unreadable journal cannot authorize another remote candidate. */ }
       }
       if ((binding.mrIid && routing.mr_iid && binding.mrIid !== routing.mr_iid) ||
           (binding.workBranch && routing.work_branch && binding.workBranch !== routing.work_branch) ||
-          (candidate && routing.candidate_sha && ![candidate, beforeEdit].includes(routing.candidate_sha))) {
+          (routing.candidate_sha && !allowedRemoteCandidates.has(routing.candidate_sha))) {
         throw new Error(`GitLab handoff is stale (#${iid}, MR !${routing.mr_iid ?? '?'}, candidate ${routing.candidate_sha ?? 'unknown'}). ` +
           'Check the bound MR, branch and candidate. A different candidate requires a new QA request.');
       }
@@ -562,8 +578,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       const checkHead = async () => {
         if (!mrIid) return;
         const mr = await this.getMergeRequestStatus(mrIid);
-        const expected = candidate ?? routing.candidate_sha;
-        if (mr.state !== 'opened' || (expected && ![expected, beforeEdit].includes(mr.headSha))) {
+        if (mr.state !== 'opened' || (expected && !allowedRemoteCandidates.has(mr.headSha))) {
           throw new Error(`GitLab MR or candidate is stale (!${mrIid}, ${mr.state}, HEAD ${mr.headSha}, expected ${exact(sha, expected) ? expected : 'unknown'}). ` +
             'Check the original open MR. A different candidate requires a new QA request.');
         }
@@ -604,7 +619,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   }
   private async index(): Promise<Map<string, Entry>> {
     const index = new Map<string, Entry>();
-    for (const issue of await this.pages<Issue>('issues?scope=all&state=all')) {
+    for (const issue of await this.pages<Issue>('issues?scope=all&state=all', undefined, 20)) {
       const item = handoff(issue);
       if (!item) continue;
       if (index.has(item.task.plan_key)) throw new Error('Duplicate GitLab issue plan_key');
@@ -1099,7 +1114,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       await this.store.writeState(key, { binding, since });
       return since;
     });
-    return (await this.pages<Note>(path + '/notes?sort=asc&order_by=created_at', options.signal)).map(note => {
+    return (await this.pages<Note>(path + '/notes?sort=asc&order_by=created_at', options.signal, 20)).map(note => {
       const body = !note.system && Date.parse(note.created_at) >= since ? note.body : '';
       const profile = item.routing.profile ?? parseTestCommand(body)?.profile ?? options.profile;
       const request_id = item.routing.request_id ?? options.requestId ?? createHash('sha256')
@@ -1123,7 +1138,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     const issue = gitlabId(binding.issue), path = 'merge_requests/' + gitlabId(binding.mrIid);
     const name = 'qa-issue-' + issue, marker = `<!-- agent-workflow:${name}:`;
     const author = await this.authenticatedUserId();
-    const notes = await this.pages<Note & { author: { id: number } }>(path + '/notes');
+    const notes = await this.pages<Note & { author: { id: number } }>(path + '/notes', undefined, 20);
     const matches = notes.filter(n => !n.system && n.author?.id === Number(author) && n.body.includes(marker));
     const note = matches[0];
     // Never resubmit redacted human text or GitLab quick actions on edit.

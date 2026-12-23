@@ -478,7 +478,7 @@ test('GitLab delivery comments bound and redact failed QA details and show a mis
   await store.writeArtifact(state.runId, 'result.json', JSON.stringify({ request_id: state.requestId,
     tested_commit: candidate, status: 'failed', failure_kind: 'test_defect', actual_runtime: 'generic-cli',
     actual_host: hostname(), actual_model: 'fixture-qa-model',
-    summary: '① 回执核对：Authorization: Bearer ' + secret + '；② 边界审计：无越界；③ 断言质量：' + 'word '.repeat(260),
+    summary: '① 回执核对：Authorization: Bearer ' + secret + '；② 边界审计：无越界；③ 断言质量：' + 'word '.repeat(480),
     acceptance: [{ acceptance_id: 'AC-1', executed: true, status: 'failed', producer: 'qa_supplement',
       runner_host: hostname(), actual_runtime: 'generic-cli', actual_model: 'fixture-qa-model', evidence_ref: 'supplement-check.json' }],
   }));
@@ -616,8 +616,8 @@ test('delivery titles follow the interrupted stage and publish only current QA e
   await store.writeArtifact(state.runId, 'result.json', JSON.stringify({
     request_id: state.requestId, tested_commit: state.candidateSha, status: 'inconclusive',
     summary: '重复录入没有覆盖，请补充边界场景。',
-    acceptance: Array.from({ length: 30 }, (_, i) => ({
-      acceptance_id: 'AC-' + i, producer: 'ci_fixed', status: 'not_run', runner_host: 'x'.repeat(96),
+    acceptance: Array.from({ length: 44 }, (_, i) => ({
+      acceptance_id: 'AC-' + i, producer: 'ci_fixed', status: 'not_run', runner_host: i < 14 ? 'qa' : 'x'.repeat(96),
     })),
   }));
   const long = await publish();

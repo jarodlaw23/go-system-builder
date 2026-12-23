@@ -363,7 +363,7 @@ async function testChanges(repo: string, baseSha: string, headSha: string, entri
   for (const { path, status } of entries) {
     if (!isTest(path)) continue;
     if (status === 'D' || status === 'T') { redlines.push(`Removed or replaced existing test file: ${path}`); continue; }
-    if (badTestName.test(posix.basename(path))) naming.push(`Invalid test filename: ${path}`);
+    if (status === 'A' && badTestName.test(posix.basename(path))) naming.push(`Invalid test filename: ${path}`);
     if (status !== 'A' && status !== 'M') { redlines.push(`Cannot inspect committed test change: ${path}`); continue; }
     try {
       const [before, after] = await Promise.all([status === 'A' ? '' : readBlob(repo, baseSha, path), readBlob(repo, headSha, path)]);

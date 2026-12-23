@@ -366,7 +366,7 @@ export function formatBusinessHandoff(raw: unknown): string[] {
   }
   return ['- **交接说明**：本轮未提供行为、边界与复测说明，请结合 MR 差异和验收条件复核。'];
 }
-function formatAuditSummary(raw: string, maxChars = 640): string[] {
+function formatAuditSummary(raw: string, maxChars = 1_800): string[] {
   const clean = modelProse(raw).replace(/\r\n?/g, '\n').trim();
   if (!clean) return [];
   let clipped = clean;
@@ -376,7 +376,7 @@ function formatAuditSummary(raw: string, maxChars = 640): string[] {
     clipped = (cut >= Math.floor(maxChars * 0.5) ? win.slice(0, cut + (win[cut] === '。' || win[cut] === '；' ? 1 : 0)) : win).trimEnd() + '…';
   }
   const parts = clipped.replace(/([^\n])\s*(?=[①②③④⑤])/g, '$1\n').split(/\n+|；+/u).map(s => s.replace(/^[-*•]\s*/, '').trim()).filter(Boolean);
-  return (parts.length ? parts : [clipped]).slice(0, 6).map(p => `- ${p}`);
+  return (parts.length ? parts : [clipped]).slice(0, 10).map(p => `- ${p}`);
 }
 function formatAuditNotes(summary: string, hasReport: boolean) {
   const lead = [hasReport ? '#### 代码与测试审计结论' : '#### 中断原因'];
@@ -393,17 +393,29 @@ function formatAuditNotes(summary: string, hasReport: boolean) {
   if (lead.length === 1) lead.push(hasReport ? '- 本轮未提供审计说明，覆盖范围请核对逐项证据。' : '- 本轮未提供中断原因。');
   return { lead: lead.join('\n'), more: more.length ? ['#### 审计补充', ...more].join('\n') : '' };
 }
-function reportTable(lines: string[], limit: number): string {
+function reportTable(lines: string[], limit: number, moreRows = false): string {
   if (!lines.length || limit < 50) return '';
   const header = lines.slice(0, 3).join('\n');
   let table = header;
+  const omitted = '部分明细已省略，完整回执见本次运行记录。';
   for (const row of lines.slice(3)) {
     if (table.length + row.length + 32 > limit) {
-      return (table === header ? '' : table + '\n\n') + '部分明细已省略，完整回执见本次运行记录。';
+      return (table === header ? '' : table + '\n\n') + omitted;
     }
     table += '\n' + row;
   }
-  return table;
+  return moreRows ? table + '\n\n' + omitted : table;
+}
+
+function qaNoteDetail(summary: string): string {
+  const maxChars = 600;
+  const clean = modelProse(summary).replace(/\s+/gu, ' ').trim();
+  if (clean.length <= maxChars) return clean.replace(/[:=]$/u, '');
+  const window = clean.slice(0, maxChars - 1);
+  const sentenceEnd = Math.max(window.lastIndexOf('。'), window.lastIndexOf('；'), window.lastIndexOf('. '), window.lastIndexOf('; '));
+  const space = window.lastIndexOf(' ');
+  const cut = sentenceEnd + 1 >= maxChars / 2 ? sentenceEnd + 1 : space >= maxChars / 2 ? space : window.length;
+  return window.slice(0, cut).replace(/[\uD800-\uDBFF]$/u, '').trimEnd().replace(/[:=]$/u, '') + '…';
 }
 type QaSeal = { digest: string; requestId: string; proofs?: Record<string, {
   producer: string; commandId?: string; jobId?: string; exitCode: number;
@@ -486,7 +498,7 @@ export async function publishDelivery(
     [hostname(), hostTag].includes(state.developer.actual_host);
   const stage = passed ? 'stage:ready-merge' : handoff ? 'stage:ready-test'
     : ['stale', 'product_defect', 'test_defect'].includes(kind) ? 'stage:rework' : 'stage:blocked';
-  const summary = backend.redact(typeof report?.summary === 'string' ? report.summary : state.reason ?? '').slice(0, 1200);
+  const summary = backend.redact(typeof report?.summary === 'string' ? report.summary : state.reason ?? '').slice(0, 2_400);
   const line = (value: unknown) => typeof value === 'string' ? publicText(backend.redact(value)).replace(/[\r\n|]+/g, ' ').slice(0, 128) : '';
   const fixes = (state.productFixes ?? 0) + (state.testFixes ?? 0);
   const round = state.stage === 'FixingProduct' || state.stage === 'FixingTest' ? Math.max(1, fixes) : fixes + 1;
@@ -506,9 +518,11 @@ export async function publishDelivery(
     ...latestChecks.slice(-8).map(c =>
       `| \`${line(c.commandId)}\` | \`${line(c.commandLine)}\` | ${c.exitCode ?? '-'} | ${(c.durationMs / 1000).toFixed(1)}s${c.tapSummary ? ` (${c.tapSummary})` : ''} | ${c.evidenceRef ? `\`${line(c.evidenceRef)}\`` : '-'} |`),
   ] : [];
+  const acceptanceLimit = 32;
+  const hasMoreAcceptance = Array.isArray(report?.acceptance) && report.acceptance.length > acceptanceLimit;
   const acceptance = Array.isArray(report?.acceptance) && report.acceptance.length ? [
     '#### 分项验收（AC 证据矩阵）', '| 验收与结论 | 执行端 / 请求模型 | 证据文件 |', '| :--- | :--- | :--- |',
-    ...report.acceptance.slice(0, 32).map((entry: { acceptance_id?: unknown; status?: unknown; producer?: unknown; runner_host?: unknown; actual_runtime?: unknown; actual_model?: unknown; evidence_ref?: unknown } | null) =>
+    ...report.acceptance.slice(0, acceptanceLimit).map((entry: { acceptance_id?: unknown; status?: unknown; producer?: unknown; runner_host?: unknown; actual_runtime?: unknown; actual_model?: unknown; evidence_ref?: unknown } | null) =>
       `| ${line(entry?.acceptance_id)}: ${line(entry?.status)} (${line(entry?.producer)}) | \`${line(entry?.runner_host) || hostTag}\` · ${line(entry?.actual_runtime ?? report?.actual_runtime)} / ${line(entry?.actual_model ?? report?.actual_model)} | ${entry?.evidence_ref ? `\`${line(entry.evidence_ref)}\`` : '-'} |`),
   ] : [];
   const interrupted = source === 'StaticGating' || source === 'PausedRedline' ? '静态门禁中断'
@@ -528,9 +542,10 @@ export async function publishDelivery(
       topology, identity,
     ].filter(Boolean).join('\n');
   const notes = [fixes > 0 && passed ? '- **复验**：本次通过前已完成 ' + fixes + ' 轮返修。' : '', audit.more].filter(Boolean).join('\n\n');
-  const budget = 3940 - intro.length - notes.length;
+  const replyOverhead = `<!-- workflow-dispatcher:reply kind=${kind} -->\n`.length + 6;
+  const budget = 6_000 - replyOverhead - intro.length - notes.length;
   const commands = report || source === 'SelfChecking' ? reportTable(checkRows, Math.min(1100, Math.floor(budget / 2))) : '';
-  const matrix = reportTable(acceptance, budget - commands.length);
+  const matrix = reportTable(acceptance, budget - commands.length, hasMoreAcceptance);
   const body = state.stage === 'PausedDesign' ? await store.readArtifact(state.runId, 'design-conflict.md')
     : [intro, commands, matrix, notes].filter(Boolean).join('\n\n');
   const passedAcceptanceIds = passed && Array.isArray(report?.acceptance)
@@ -572,7 +587,7 @@ export async function publishDelivery(
         report ? '独立 QA 报告见 Issue' : '当前候选无独立 QA 报告',
       ].join(' / ');
       const detail = report && typeof report.summary === 'string'
-        ? modelProse(backend.redact(report.summary)).replace(/\s+/gu, ' ').trim().slice(0, 240)
+        ? qaNoteDetail(backend.redact(report.summary))
         : '';
       const uncovered = Array.isArray(report?.acceptance)
         ? report.acceptance.filter((entry: { status?: unknown } | null) => ['skipped', 'not_run'].includes(String(entry?.status))).length : 0;
@@ -735,6 +750,12 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
           delete stageDirectives.worktree_wip_summary;
         },
         () => { if (contextPack.design_excerpt) { delete contextPack.design_excerpt; contextPack.design_truncated = true; } },
+        () => {
+          const previous = contextPack.failure_dossier?.previous_result;
+          if (previous?.summary && Buffer.byteLength(previous.summary) > 1_500) {
+            previous.summary = safePromptText(previous.summary, secrets, 1_500);
+          }
+        },
         () => { delete contextPack.failure_dossier; },
       ]) {
         if (Buffer.byteLength(prompt) <= MAX_STAGE_ENVELOPE_BYTES) break;
@@ -893,9 +914,18 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       throw new Error('Fix must produce a new candidate SHA' + (summary ? `: ${summary}` : ''));
     }
     const handoff = businessHandoff(body.handoff);
+    let previousSha = designResume?.priorCandidateSha ?? ctx.candidateSha;
+    if (stage === 'fix' && failureKind === 'self_check') {
+      const previous = await readJsonArtifact<{ candidateSha: string; previousSha?: string }>(
+        store, ctx.runId, `edit-handoff-${ctx.candidateSha}.json`,
+      );
+      if (previous?.candidateSha === ctx.candidateSha && previous.previousSha && isSha(previous.previousSha)) {
+        previousSha = previous.previousSha;
+      }
+    }
     // Even a legacy completed-only reply records which edit must be published on resume.
     await ctx.lease.fenced(() => store.writeArtifact(ctx.runId, `edit-handoff-${sha}.json`, JSON.stringify({
-      candidateSha: sha, stage, previousSha: designResume?.priorCandidateSha ?? ctx.candidateSha, handoff,
+      candidateSha: sha, stage, previousSha, handoff,
     })));
     if (sha !== ctx.candidateSha) await clearOrcaDraft(repo, store, ctx.runId);
     await bridge.syncWorktreeHead(sha);
@@ -1075,10 +1105,10 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         })().finally(() => Promise.all(scratch.map(path => rm(path, { recursive: true, force: true }))));
         return invoke(ctx, recipe.testProfile, 'test', {
           instructions: 'Perform an independent adversarial QA audit without modifying any files: ' +
-            '(1) Verify the sealed execution receipts in directives.evidence ran on candidate_sha with exitCode 0 and cover every required AC; ' +
+            '(1) The engine has authenticated the sealed evidence bindings (candidate_sha, build_id, ref_sha) and the pass gate requires exit_code === 0. Check each receipt in directives.evidence for its exit_code and verify coverage of every required AC. Report failed if any receipt has a nonzero exit_code; ' +
             '(2) Audit context_pack.candidate_audit (and inspect read-only workspace files with Read/Glob/Grep if available) against approval.designRef (Read full file if context_pack.design_truncated) and context_pack.design_excerpt to confirm write boundaries, forbidden_paths, and behavioral correctness; ' +
             '(3) Verify added/changed tests contain genuine behavioral assertions rather than tautological or empty checks (report status="failed", failure_kind="test_defect" if tests are fake/insufficient, or "product_defect" if implementation is wrong). ' +
-            'Probe counterexamples at real integration boundaries where relevant. Write summary in natural Chinese, prioritizing uncovered risks, observed behavior and actionable retest steps. Explicitly distinguish simulated checks, real integrations and deployed tests where relevant. Never infer deployment from a passing mock. Do not repeat evidence filenames. ' +
+            'Probe counterexamples at real integration boundaries where relevant. Write summary in natural Chinese. Do not open summary by restating agreement among candidate_sha, build_id, and expected_ref_sha. Use this order: ① 阻断缺陷（含文件:行号与复现/反例；通过时省略）→ ② 覆盖缺口与人工实测项 → ③ 结论. Explicitly distinguish simulated checks, real integrations and deployed tests where relevant. Never infer deployment from a passing mock. Do not repeat evidence filenames. ' +
             'Reply with a single raw JSON object matching result.schema.json. Include ONLY the keys shown in directives.required_result_shape (never copy sibling keys like route, session_id, or evidence). In headless mode emit zero prose before or after JSON; in Orca chat end with the single ```json code fence requested. Replace placeholders with real values. ' +
             'For each passing AC copy producer and evidence_ref verbatim from its receipt. Omit failure_kind on a pass. ' +
             'Use JSON booleans for executed. For an unexecuted AC use skipped or not_run and a null evidence_ref.' +
