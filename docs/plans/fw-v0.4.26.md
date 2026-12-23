@@ -192,3 +192,12 @@
   - **P1-5**：补齐 `buildPrompt` 64 KiB 裁剪置 `diff_truncated = true`、读取失败时 `changed_files_total: null` 与固定脱敏 `diff_error`、等 SHA 明示零变更、`=== true` 布尔判断；
   - **P1-6**：按实际代码校准 `gitlab-ci`（有/无 `expected_ref_sha`）与 `local`/`ssh` 认证强度措辞；
   - **P2-1/P2-2/P2-3**：补齐 `src/cli/lifecycle.ts` 与 `tests/merge-dependencies.test.ts` 至 `write_paths`；说明 `test_diff_justification` 随外部 `design.json` 传入，不触及仓库禁改文件；保留全部 `workflow-ux` / `qa-report-and-gitlab-resilience` 断言子串。
+
+---
+
+## 七、实施与验收记录
+
+- **交接快照**　任务 FW-0426 · 运行 44952ffb-efbc-46d9-81fc-b8b0c3ecc5e6 · 本地 · MR 未绑定 · 候选 0f09c9737a3b664549c730f4ced159bc127e959c · 独立 QA 通过 · 请求 83e761f2-60c3-41f9-914e-8528338c39ce · 证据 result.json、result-seal.json · 首份回执 fixed-client-030deb619a84e34d4cfcad4486594efc.json
+- 2026-12-24，本地开发分支 `codex/workflow-lightweight`，设计基线 `e428b809961127c8541d53141af036022ae2be96`。Codex `gpt-6.2-sol (high)` 隔离开发**一次通过、0 轮返修**（23.6m），GLM-5.4 (`high`) 全新只读会话验收（13.6m），`BUILD` / `REGRESSION` / `ENV_AND_EVIDENCE_CONSISTENCY` 全部 `passed (ci_fixed)`，封存摘要校验通过。已通过 `approve --merge` 收尾 `Done` 并快进合入 `0f09c97`，重建成功。
+- 实跑证据：`output/fw0426/validation-*/tests.stdout` 全量 39 份测试文件（含新增 `tests/environment-and-evidence-consistency.test.ts`），**327 通过 / 0 失败 / 0 取消 / 1 默认跳过**（`Codex and Claude File-Out on the synthetic receipt project # SKIP`），`package.json` 运行依赖保持 `ajv`、`ajv-formats`、`yaml` 三项。
+- 遗留观察（不阻断）：① `fixed-e2e` 回执 `stdout` 在本轮仍因输出长度被截断（将在 `FW-0427`/`FW-0428` 的 `check.cjs` 中精简摘要解决）；② 远端 SSH/CI 自测叠加调度机 `devEnv` 生命周期、`route.request_id` 异请求分支及真实远端部署未执行；③ `gitlab close`（禁改路径）依赖 `stage:done` 未复查封印，属人工显式收尾入口。
