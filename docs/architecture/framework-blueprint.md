@@ -41,7 +41,11 @@
 
 [fw-v0.4.19](../plans/fw-v0.4.19.md) 补齐 `OrcaBridge` 开发会话复用的生命周期护栏（超时、异常降级无头或 `Paused` 时清空 `devSessionId` / `devSettings`，并通过 `qaRepairAttempt` 与 `shouldReuseOrcaDevSession` 限制仅 `self_check` 与首轮 QA 返修复用、第 2 轮 QA 返修强制开新会话），在通用入口与 `project-design` 落地设计期 1 轮物理只读方案审查（非 QA 阶段、跨模型只读沙盒保留查文件能力、`orca agent launch` 不冒充物理只读）与“纯内部实现 vs 外部/界面可见变更”分级确认边界，并在 `project-dev` 增加只读子 Agent 并行探索、主 Agent 单线写入的软约束。
 
+[fw-v0.4.20](../plans/fw-v0.4.20.md) 为 `doctor --project` 与 8 个核心执行入口补齐 Git 主检出、工作树能力及已选客户端就绪前置检查（在访问远端后端或写入运行态前失败关闭），并使角色配置预览严格零写入、在写锁被占用时仍保持可读。
+
 [fw-v0.4.21](../plans/fw-v0.4.21.md) 将仓外绑定接入配置加载器的项目层。本地候选 `fw-v0.4.20-rc.1` 按 Git 主检出路径、公共 Git 目录、根提交集合和脱敏远端验证身份。绑定与仓内项目配置互斥。首次登记在私有目录内原子发布，更新由 PID 租约保护。运行沿用有效配置指纹，`project show` 和 `doctor --project` 核对安装版本、配置来源和受管资产差异。
+
+[FW-UI-CONTEXT](../plans/ui-design-quality.md) 与 [FW-UI-EXAMPLES](../plans/ui-design-patterns.md) 补齐 UI 设计质量、组件复用与样板路由指导：设计期读取命中参考全文，开发/返修/QA 共享 6,000 字节参考预算（单篇上限 2,500 字节，紧预算优先保留审批设计与失败证据）；路由扩展覆盖省略“页面”的中文界面绘制请求并排除架构图、时序图与数据流图，设计入口优先核查项目已认可的视觉样板与 `docs/design/ui.md`。
 
 [fw-v0.4.22](../plans/fw-v0.4.22.md) 修复三处交付中断。QA 在构建身份一致时对请求 ID 和候选 SHA 的 1～2 字符抄写偏差做规范化，等长 40 位 SHA 按逐位差异计数。回执名须唯一匹配本轮通过的封存回执，且归属和已声明的命令一致。修正写入审计日志，原有验真门禁继续拒绝不一致的证据。开发暂停后人工提交新候选时，缺失的开发身份用 `manual/external` 和本机主机名补齐。
 
@@ -54,7 +58,7 @@ Orca 开发或返修超时、异常退出时先保存工作树快照，再回滚
 > 2. **两层极简配置与零胶水交付**：支持 `agent-workflow setup --dev --qa --auto-fix` 全局默认与项目 10 行简写语法糖（`dev`/`qa`/`fix`/`checks`），内存展开后仍 100% 过六维 Schema 与 `qa-readonly`（默认 `['Read', 'Glob', 'Grep']` 只读审计工具）校验；支持 `execution_targets.*.commands.preflight` 前置体检与 `run delivery --plan-key <KEY>` 零胶水直跑（免手写 `delivery.json`）。
 > 3. **运行透明化、上下文装配与对抗式 QA**：增加 `runs` / `logs -f` 脱敏流式日志、`pause` 保留草稿与独立 `steer` 纠偏、`persist_session` 开发可选与 QA 双层硬禁；`assembleStageContext` 为各阶段自动注入规范引导、风险参考、`docs/solutions/` 复利文档、锁定设计切片、`fix` 失败卷宗（`failure_dossier`）与 QA 候选审计 Diff（`candidate_audit`），并强制执行 `forbidden_paths` 物理红线（`exit 2` 转 `PausedRedline`）。
 > 4. **GitLab 标准 SSOT、看板队列与表格回执**：Issue 正文采用标准 YAML `---` Frontmatter + 四段式中文结构（任务目标/范围与约束/执行与测试环境/`- [ ]`→`- [x]` 验收清单），支持跨机白名单作者验真 SSOT、`prio:*`/`type:*` 分类标签、`gitlab next` 优先级领单（`rework > ready-test > ready-dev`，`p0..p3`），以及含环境拓扑与检查命令/AC 证据矩阵表的中文交付报告；支持 RFC1918 私网 HTTP 显式开关与 `ready_to_merge` / `merged` 双态合前门禁。
-> 5. **Orca 原生深度集成、旧框架迁移防线、远端体检与体量护栏**：在运行起点直接于 Orca 中创建唯一规范任务分支子 Worktree（如 `bugfix/<iid>-<slug>`）及内部 `Workflow · <planKey>` 实时终端，并在同一子 Worktree 中拉起可见的 `Codex`/`Claude` 原生 Chat 会话（`orca agent launch --surface chat`，`git write-tree`/`read-tree` 确定性同步改动；不可用时自动降级 headless 沙盒），同时抑制内网 GitLab MR 徽标导致的桌面端无限转圈；新增 `doctor` 旧框架（`loop-harness`）混装硬检查、`--check-remote` 只读远端连通自检与 `migrate --cleanup-legacy` 安全迁移清理（默认 `--dry-run`、白名单保护与定制资产抢救识别），`init` 缺失时生成不覆盖的 `docs/README.md` 导航，`docs/solutions/` 支持平铺与 1 级分类子目录自动检索。经无损 DRY 瘦身后 `src/` 非测试 TS 护栏维持 `≤ 8,000 行`（当前 `7,872` 行），运行期依赖维持 `ajv`、`ajv-formats`、`yaml` 三项不变。
+> 5. **Orca 原生深度集成、旧框架迁移防线、远端体检与体量护栏**：在运行起点直接于 Orca 中创建唯一规范任务分支子 Worktree（如 `bugfix/<iid>-<slug>`）及内部 `Workflow · <planKey>` 实时终端，并在同一子 Worktree 中拉起可见的 `Codex`/`Claude` 原生 Chat 会话（`orca agent launch --surface chat`，`git write-tree`/`read-tree` 确定性同步改动；不可用时自动降级 headless 沙盒），同时抑制内网 GitLab MR 徽标导致的桌面端无限转圈；新增 `doctor` 旧框架（`loop-harness`）混装硬检查、`--check-remote` 只读远端连通自检与 `migrate --cleanup-legacy` 安全迁移清理（默认 `--dry-run`、白名单保护与定制资产抢救识别），`init` 缺失时生成不覆盖的 `docs/README.md` 导航，`docs/solutions/` 支持平铺与 1 级分类子目录自动检索。随仓外绑定、UI 指导与交付容错增量演进，当前 `src/` 非测试 TS 代码约 `11,373` 行，运行期依赖仍维持 `ajv`、`ajv-formats`、`yaml` 三项不变。
 
 ## 一、顶层架构定位与核心设计定稿
 
@@ -544,7 +548,8 @@ go-system-builder/
 │   ├── contracts/validator.ts                   # ajv Schema 校验 + AC 归属与密封证据真实存在核验
 │   ├── config/
 │   │   ├── loader.ts                            # 全局/项目/任务三级合并、简写语法糖、内置缺省填充与有效配置指纹
-│   │   └── overrides.ts                         # .agent-runtime/overrides/ 任务级托管覆盖读写与自动清理
+│   │   ├── overrides.ts                         # .agent-runtime/overrides/ 任务级托管覆盖读写与自动清理
+│   │   └── registry.ts                          # 仓外私有项目绑定、Git 主检出身份核验与 PID 租约发布
 │   ├── adapters/                                # AI 推理适配器（AgentAdapter）
 │   │   ├── interface.ts / index.ts / native.ts / options.ts
 │   │   ├── process-tree.ts                      # 非 shell spawn、跨平台进程树回收、脱敏与环境净化
@@ -579,6 +584,7 @@ go-system-builder/
 │   └── cli/
 │       ├── index.ts                             # CLI 统一命令路由与版本输出
 │       ├── init.ts                              # setup / setup --orca-bot / init [--minimal] / sync
+│       ├── project.ts                           # project show / list / bind / unbind 仓外绑定与来源核验
 │       ├── role.ts                              # role show / set / clear / default [--apply]
 │       ├── probe-qa.ts                          # doctor [--check-remote] [--probe-qa]
 │       ├── workflows.ts                         # run design|delivery / approve / dispatch / reverify
@@ -587,7 +593,7 @@ go-system-builder/
 │       ├── gitlab.ts                            # gitlab bootstrap / branches / next [--run [--drain]] / close
 │       └── migrate.ts                           # migrate --cleanup-legacy 旧框架安全迁移与资产抢救
 │
-├── tests/                                       # 30+ 份框架自动化测试套件（node:test，覆盖契约、门禁、容错与集成）
+├── tests/                                       # 35 份框架自动化测试套件（node:test，覆盖契约、门禁、容错与集成）
 ├── examples/demo-receipt-app/                   # 隔离虚构收款核销演示项目（零业务隐私数据）
 └── docs/                                        # 【四区规范化框架文档】
     ├── README.md                                # 文档总导航与版本变更索引

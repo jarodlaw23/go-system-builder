@@ -31,7 +31,7 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本地候选为 `fw-v0.4.20-rc.1`。Orca 开发与返修会话在超时、异常降级或运行暂停时清理复用记录。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本地候选为 `fw-v0.4.20-rc.1`。Orca 开发与返修会话在超时、异常降级或运行暂停时先将未提交改动快照保存至 `refs/agent-workflow/drafts/<runId>` 再回滚工作树并清理复用记录，无头回退与 Orca 共用同一阶段超时预算。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
 
 ```bash
 which agent-workflow
@@ -236,7 +236,7 @@ qa: { runtime: review, model: review-model, effort: medium }
   - **多项目隔离**：1～2 个关联仓可共用 1 个 Bot；多个独立主力业务推荐 **一项目一 Bot**——加 `--project <目录>` 首次创建时自动生成单项目专管顶部骨架（防串台与记忆污染，也方便在 Orca 直接整仓挂载该项目 Skill），后续统一用 `--orca-bot` 升级托管区块。
   - 独立需求建议各开一个 Bot 会话，Home Chat 汇总进度。只有经历返修或合后实测发现问题时，Bot 才在收尾询问是否沉淀为硬测试或一页经验。未回复就跳过。
   - **设计期原型混合接力**：先由擅长架构推理的模型在 Bot 定稿 `docs/plans/<topic>.md`；确认后由 Bot 按三级优先级（当次点名 > `SOUL.md` 顶部自定义偏好 > 按需向用户确认）执行 `orca agent launch --surface chat --focus` 拉起擅长 UI 的独立可见会话仅在原型草稿目录高频微调（零传话、不碰正式代码）；定稿后回 Bot 比对差异并回填唯一设计基线锁 SHA，再交由 `agent-workflow` 确定性引擎完成开发、防删测门禁、独立只读 QA 与 MR 交付。
-  - UI 任务在设计期获取完整参考，正式开发、返修和 QA 获得带路径的摘要。默认允许探索页面布局并复用成熟组件，项目可按现有技术栈和规范调整。重要页面按批准的验收检查真实桌面与窄屏渲染，分别记录模拟、真实实现和缺证项。[原型接缝](.agents/references/ui-prototype-seam.md) · [视觉复验](.agents/references/ui-design-quality.md) · [组件复用](.agents/references/ui-component-reuse.md)
+  - UI 任务在设计期获取完整参考，正式开发、返修和 QA 获得带路径的摘要。项目已有 `docs/design/ui.md` 或认可的视觉样板时，优先实际查看样板与项目约定；默认允许探索页面布局并复用成熟组件，项目可按现有技术栈和规范调整。重要页面按批准的验收检查真实桌面与窄屏渲染，分别记录模拟、真实实现和缺证项。[原型接缝](.agents/references/ui-prototype-seam.md) · [视觉复验](.agents/references/ui-design-quality.md) · [组件复用](.agents/references/ui-component-reuse.md)
   - 顶部自定义保留区示例（`~/.orca/bots/<bot名>/SOUL.md`，托管块升级绝不覆盖）：
     ```markdown
     ## 受管项目与设计期原型偏好（自定义保留区）
@@ -249,6 +249,7 @@ qa: { runtime: review, model: review-model, effort: medium }
 | 目的 | 命令 |
 | --- | --- |
 | 新项目接入 / 框架升级同步 / Bot 同步 | `agent-workflow init . --minimal` / `agent-workflow sync .` / `agent-workflow setup --orca-bot <bot名>` |
+| 仓外绑定 / 来源与资产核验 | `agent-workflow project bind --project . [--apply]` / `project show --project . [--orca-bot <bot名>]` / `project list` / `project unbind --project . --apply` |
 | 项目体检 / 远端连通自检 / QA 只读通道预检 | `agent-workflow doctor --project . [--check-remote] [--probe-qa]` |
 | 旧框架只读预览与迁移清理 | `agent-workflow migrate --cleanup-legacy --project . --dry-run`（确认后加 `--apply`） |
 | 查询 / 单次切换 / 恢复 / 修改默认角色模型 | `agent-workflow role show` / `role set --plan-key KEY --role <dev\|qa\|fix> ...` / `role clear` / `role default [--apply]` |
