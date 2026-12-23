@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
-import { hostname, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { hostname, tmpdir, userInfo } from 'node:os';
+import { delimiter, join, relative } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe } from '../dist/cli/workflows.js';
@@ -32,21 +32,27 @@ const task = (plan_key = 'receipt', acceptance: TaskSpec['acceptance'] = []): Ta
 });
 const ac = (command: string, required = true) => ({ id: 'AC-1', description: 'Verify receipt', required, command });
 const json = (path: string, value: unknown) => writeFile(path, JSON.stringify(value));
-const directoryLayout = async (path: string) => (await readdir(path, { recursive: true })).sort();
+const directoryLayout = async (path: string) => (await readdir(path, { recursive: true, withFileTypes: true }))
+  .map(entry => relative(path, join(entry.parentPath, entry.name))).sort();
 
 async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dispatch-preflight-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const repo = join(root, 'repo'), home = join(root, 'home'), workflow = join(repo, '.workflow');
+  const bin = join(root, 'bin');
   await mkdir(workflow, { recursive: true });
   await mkdir(home);
+  await mkdir(bin);
+  for (const client of ['codex', 'agy', 'claude', 'zcode']) {
+    await writeFile(join(bin, client), '#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = "--help" ]\n', { mode: 0o700 });
+  }
   await git(repo, ['init', '-q', '--initial-branch=main']);
   await writeFile(join(repo, 'design.md'), '# Approved design\n');
-  const snapshot = async () => {
+  const snapshot = async (parent?: string) => {
     await git(repo, ['add', '-A']);
     const tree = (await git(repo, ['write-tree'])).trim();
     return (await git(repo, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-      'commit-tree', tree, '-m', 'Fixture snapshot'])).trim();
+      'commit-tree', tree, ...(parent ? ['-p', parent] : []), '-m', 'Fixture snapshot'])).trim();
   };
   const specRevision = await snapshot();
   await git(repo, ['update-ref', 'refs/heads/main', specRevision]);
@@ -67,9 +73,15 @@ async function fixture(t: TestContext) {
       if (path.endsWith('/issues')) return Response.json([]);
       throw new Error('Unexpected simulated GitLab endpoint: ' + path);
     };`;
-  const run = (command: string | string[], args: string[] = [], inject = false) => spawnSync(process.execPath,
-    [...(inject ? ['--import', preload] : []), cli, ...[command].flat(), '--project', repo, ...args],
-    { encoding: 'utf8', env: { ...process.env, HOME: home, AGENT_WORKFLOW_ORCA: '0', PREFLIGHT_FAKE_TOKEN: 'fixture-only' } });
+  const run = (command: string | string[], args: string[] = [], inject = false) => {
+    const result = spawnSync(process.execPath,
+      [...(inject ? ['--import', preload] : []), cli, ...[command].flat(), '--project', repo, ...args], {
+        encoding: 'utf8', env: { ...process.env, PATH: bin + delimiter + process.env.PATH, HOME: home,
+          AGENT_WORKFLOW_ORCA: '0', PREFLIGHT_FAKE_TOKEN: 'fixture-only' },
+      });
+    if (result.error) throw result.error;
+    return result;
+  };
   const plan = (...tasks: TaskSpec[]) => json(request, { tasks, approval });
   return { root, repo, configPath, request, approval, preload, capture, gitlabFetch, run, plan, snapshot,
     opts: { projectRoot: repo, globalPath } };
@@ -217,6 +229,66 @@ test('explicit recipe fails before probe and owner writes, enforces coverage onl
   assert.equal((await store.readState<{ stage: string }>(run))?.stage, 'Cancelled');
 });
 
+test('reverify refreshes QA on the original candidate after the development command is removed', async t => {
+  const f = await fixture(t);
+  const plan = task('receipt', [ac('fixed-e2e')]);
+  await writeFile(join(f.repo, 'receipt.txt'), 'Recorded receipt\n');
+  const candidateSha = await f.snapshot(f.approval.specRevision);
+  await git(f.repo, ['update-ref', 'refs/heads/main', candidateSha]);
+  await new LocalTaskBackend(f.repo).syncPlanByKey(f.approval, [plan]);
+
+  const qaScript = join(f.root, 'qa.mjs'), selfLog = join(f.root, 'self-check.txt');
+  await writeFile(qaScript, `
+    import assert from 'node:assert/strict';
+    import { readFileSync } from 'node:fs';
+    const prompt = JSON.parse(readFileSync(0, 'utf8'));
+    assert.equal(prompt.stage, 'test');
+    assert.equal(readFileSync('receipt.txt', 'utf8'), 'Recorded receipt\\n');
+    const proof = prompt.directives.evidence.find(entry => entry.command_id === 'fixed-e2e' && entry.exit_code === 0);
+    assert.ok(proof);
+    const { actual_runtime, actual_model, actual_host: runner_host } = prompt.identity;
+    console.log(JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify({
+      request_id: prompt.request_id, tested_commit: prompt.candidate_sha, build_id: prompt.directives.build_id,
+      status: 'passed', summary: 'Receipt verified', acceptance: [{ acceptance_id: 'AC-1', executed: true,
+        status: 'passed', producer: proof.producer, evidence_ref: proof.evidence_ref, actual_runtime, actual_model, runner_host }],
+    }) }));
+  `);
+  const settings = {
+    ...localConfig, allowed_trigger_users: [userInfo().username], dev: { ...role, where: 'dev-only' },
+    qa: { runtime: 'claude', model: 'fixture' }, runtimes: { claude: { kind: 'claude', node_script_path: qaScript } },
+    execution_targets: { 'dev-only': { kind: 'local', commands: { 'self-check': { binary_path: process.execPath,
+      args: ['-e', `require('node:fs').appendFileSync(${JSON.stringify(selfLog)}, 'self-check\\n')`],
+    } } } },
+  };
+  await json(f.configPath, settings);
+  const developer = { actual_runtime: 'manual', actual_model: 'fixture', actual_host: hostname() };
+  const request = join(f.root, 'delivery.json');
+  await json(request, { planKey: plan.plan_key, developProfile: 'dev', testProfile: 'qa', candidateSha,
+    baseSha: f.approval.specRevision, verificationOnly: true, developer, selfCheckCommand: 'self-check',
+    fixedCheckCommands: ['fixed-e2e'], supplementCommands: [] });
+  const initial = f.run(['run', 'delivery'], ['--request', request]);
+  assert.equal(initial.status, 0, initial.stderr || initial.stdout);
+  const previous = JSON.parse(initial.stdout);
+  assert.equal(previous.stage, 'AwaitingMerge');
+  assert.ok(previous.history.includes('SelfChecking'));
+
+  await json(f.configPath, { ...settings, execution_targets: { 'dev-only': { kind: 'local', commands: {} } } });
+  const { config } = await loadConfig(f.opts);
+  assert.throws(() => deriveDeliveryRecipe(config, plan.plan_key, { task: plan }), /\[AW_UNKNOWN_CHECK_COMMAND\].*self-check/);
+  const reverify = f.run('reverify', ['--run', previous.runId]);
+  assert.equal(reverify.status, 0, reverify.stderr || reverify.stdout);
+  const verified = JSON.parse(reverify.stdout);
+  assert.equal(verified.stage, 'AwaitingMerge');
+  assert.equal(verified.qa, 'passed');
+  assert.equal(verified.candidateSha, candidateSha);
+  assert.notEqual(verified.requestId, previous.requestId);
+  const store = new FileStateStore(f.repo);
+  const telemetry = JSON.parse((await store.readArtifact(verified.runId, 'telemetry.json'))!);
+  assert.deepEqual(telemetry.checks.map((check: { commandId: string }) => check.commandId), ['fixed-e2e']);
+  assert.deepEqual(await store.readState(previous.runId), previous);
+  assert.equal(await readFile(selfLog, 'utf8'), 'self-check\n');
+});
+
 test('doctor reports deterministic bigint disk capacity read-only, with strict runtime path and threshold handling', async t => {
   const f = await fixture(t);
   const rt = join(f.repo, '.agent-runtime');
@@ -273,8 +345,11 @@ test('doctor reports deterministic bigint disk capacity read-only, with strict r
     return result.stdout;
   };
   assert.match(await unavailable('denied'), /EACCES/);
-  await symlink(f.root, rt);
+  const linkTarget = join(f.root, 'linked-runtime');
+  await mkdir(linkTarget);
+  await symlink(linkTarget, rt);
   await unavailable('symlink');
+  assert.deepEqual(await directoryLayout(linkTarget), []);
   await rm(rt);
   await writeFile(rt, 'fixture');
   await unavailable('file');
