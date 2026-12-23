@@ -147,3 +147,13 @@
   - **P1-5/P1-6**：`src/engine/lease.ts` 补入 `write_paths` 导出只读 `readLeaseOwner`；`gc` 逐层 `lstat`、外机 host 跳过 PID 探测、`ESRCH` 判死/`EPERM` 判活、映射 QA 哈希 worktree、区分 `not_git`/`error`/损坏 `state.json`/旧 `status`/`unowned_resource`；
   - **P1-7**：`always_load` 实现名额与字节两层优先、白名单严比 `Boolean(always_load)`、不可读/404 显式写入 `required_artifact_warnings`；
   - **P2-1~P2-4**：字节统计改为 `bigint` 十进制字符串 + 深度/条目上限标记 `sizeIncomplete`；`init --minimal` 建议兼容 `--dry-run`/不可读/符号链；确认 `examples/` 不被 `npm test`/打包误扫。
+
+---
+
+## 七、实施与验收记录
+
+- **交接快照**　任务 FW-0427 · 运行 2269570d-e6bd-45f8-ae72-f18c01567f30 · 本地 · MR 未绑定 · 候选 006ff38af32d794c60eaec8915a9a9550533e410 · 独立 QA 通过 · 请求 27c520d0-ee5a-4da6-a67f-02b1c309a660 · 证据 result.json、result-seal.json · 首份回执 fixed-client-1ead481908257f25e80c754f87f5cc5b.json
+- 2026-12-24，本地开发分支 `codex/workflow-lightweight`，设计基线 `723d0cb71a1e47b3c3f23b23c4f5f8fe64d4fb99`。Codex `gpt-6.2-sol (high)` 隔离开发并经 1 轮自动返修（`productFixes: 1`），GLM-5.4 (`high`) 全新只读会话验收，`BUILD` / `REGRESSION` / `QA_CONVERGENCE_GC_AND_INIT` 全部 `passed (ci_fixed)`，封存摘要校验通过。紧凑 `check.cjs` 摘要首次实现 `tapSummary: "341 pass / 0 fail / 1 skip"` 直入遥测无截断。
+- 实跑证据：`output/fw0427/validation-*/tests.stdout` 全量 40 份测试文件（含新增 `tests/qa-convergence-gc-and-init.test.ts`），**341 通过 / 0 失败 / 0 取消 / 1 默认跳过**，运行依赖保持 `ajv`、`ajv-formats`、`yaml` 三项。
+- 清理说明：本轮 CLI 在写入 `AwaitingMerge`、`result.json` 与 `result-seal.json` 后于 `finally` 删除开发工作树时报 `Directory not empty`（退出码 1）；经核实原因系 Codex 在隔离工作树 `tmp/` 下运行 `chmod` 单测留下的无写权临时目录 `qa-convergence-Kx1uKS`。已通过 `approve --merge` 收尾 `Done`、快进合入 `006ff38`、重建成功，并用新增 `gc --project . --json` 现场精准检出 `terminal_orphan_worktree (EACCES)`，随后 `chmod -R u+rwX` + 清理 + `git worktree prune` 确认恢复 `terminal_clean`。在非 HKBCS 仓库 `/Users/ljw/project/platform` 实测 `gc --json` 退出 0。
+- 设计回填与遗留观察：① 认可并保留候选新增的 `receipt_bodies_omitted: true` 最后一档 64 KiB 信封保护（仅剔除重复回执正文，保留结构化回执元数据），并在 `FW-0428` 将其补入 QA Step 2 扩查触发与移除未用 `clipUtf8` 导入；② `always_load` 多作业去重告警、`fix-blocked.json` `evidence_ref` 斜杠规则与 `gc` 对 `test-claims-*` 的归类及不存在目录提示列为后续小单候选；③ 真实模型对 `completed:false` 阻塞形状与两段式收敛的遵循度待上线同口径 A/B 实测。

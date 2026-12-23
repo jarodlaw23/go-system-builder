@@ -17,6 +17,7 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
+| `fw-v0.4.20-rc.1` 增量（`FW-0427`，`006ff38`） | QA 两段式收敛指令、结构化 `fix` 阻塞诊断（`fix-blocked.json`、不退预算）、只读 `gc` 运行态盘点、`artifact_paths` 可选 `always_load` 两层优先、通用产物样例脚本与 `init --minimal` 多栈只读建议 | 新增 `src/engine/gc.ts`、`examples/artifact-checks/`；`lease.ts` 导出只读 `readLeaseOwner`；保持零删除与零新增运行依赖 | [设计与验收](plans/fw-v0.4.27.md) · 本地候选 |
 | `fw-v0.4.20-rc.1` 增量（`FW-0426`，`0f09c97`） | 分离 `SelfChecking` 开发与 QA 环境、`verifySealedPass` 统一守卫发布与合并、生效超时入清单、`candidate_audit` 完整度/截断/错误显式标记、按实测能力动态披露 QA 认证强度 | 保持 `StaticGating` 纯静态与旧运行兼容；3 处合成夹具补齐封印 | [设计与验收](plans/fw-v0.4.26.md) · 本地候选 |
 | `fw-v0.4.20-rc.1` 增量（`FW-0425`，`6f92b64`） | 统一 `gitlab next --run/--drain` 权威 `dispatcher_host` 校验与跨轮重建后端、全入口检查命令闭合与远端可选 `known_commands`、`doctor` 只读磁盘空间诊断（`min_free_disk_mb` 不入 `config_hash`）、紧凑 `[AW_...]` 短错误码 | 新增 `src/engine/recipe-checks.ts` 收口诊断码与配方校验；保持 `StaticGating` 纯静态与零新增运行依赖 | [设计与验收](plans/fw-v0.4.25.md) · [v0.5 路线图](plans/fw-v0.5-roadmap.md) · 本地候选 |
 | `fw-v0.4.20-rc.1` 增量（`FW-0424`，`2ee605c`） | QA 报告去套话与下游预算放宽、设计锁基线前 10 秒只读预检、新增测试命名门禁与 GitLab 分页/全阶段续跑兼容 | 保持四态与强绑定验真零弱化；`buildFailureDossier` 升至 4,096 B、Issue 评论升至 6,000 字、MR 摘要升至 600 字；`pages()` 支持 `perPage=20`；`withDeliveryLease` 闭合全阶段 `beforeEdit` | [设计与验收](plans/fw-v0.4.24.md) · 本地候选 |
