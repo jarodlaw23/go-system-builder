@@ -71,6 +71,7 @@ export interface DeliveryActions {
 }
 export interface DeliveryInput {
   repo: string; task: TaskSpec; approval: DesignApproval; baseSha: string; expectedBuildId: string;
+  devExpectedBuildId?: string; stageTimeoutMs?: number; checkTimeoutMs?: number;
   selfCheckCommand: string; supplementCommands: readonly string[]; fixedCheckCommands?: readonly string[];
   buildChecks?: BuildChecks;
   runId?: string; candidateSha?: string; developer?: AgentIdentity; allowedFiles?: readonly string[];
@@ -236,10 +237,36 @@ function readDesignResume(body: string | undefined): DesignResumeRecord | undefi
   };
 }
 
+const timeoutKeys = ['stageTimeoutMs', 'checkTimeoutMs'] as const;
+const optionalManifestKeys = [...timeoutKeys, 'devExpectedBuildId'] as const;
+
+export function assertManifestTimeoutsMatch(oldRaw: string | undefined, timeouts: Pick<DeliveryInput, typeof timeoutKeys[number]>): void {
+  const old = parseArtifact<DeliveryInput>(oldRaw);
+  for (const key of timeoutKeys) {
+    if (Object.hasOwn(old, key) && timeouts[key] !== undefined && old[key] !== timeouts[key]) {
+      throw new Error('Delivery approval or execution configuration changed (timeout drift)');
+    }
+  }
+}
+
+function comparableManifest(locked: object, manifest: string): Record<string, unknown> {
+  const current = JSON.parse(manifest);
+  for (const key of optionalManifestKeys) {
+    if (!Object.hasOwn(locked, key)) delete current[key];
+  }
+  return current;
+}
+
+function sameManifest(old: string | undefined, manifest: string): boolean {
+  if (old === manifest) return true;
+  const locked = parseArtifact<Record<string, unknown>>(old);
+  return isDeepStrictEqual(locked, comparableManifest(locked, manifest));
+}
+
 function reviewedManifestChange(old: string | undefined, manifest: string): boolean {
   if (!old) return false;
-  const { task: before, ...locked } = JSON.parse(old);
-  const { task: after, ...current } = JSON.parse(manifest);
+  const { task: before, ...locked } = parseArtifact<Record<string, unknown>>(old);
+  const { task: after, ...current } = comparableManifest(locked, manifest);
   if (!before || !isDeepStrictEqual(locked, current)) return false;
   const { test_diff_justification: oldReason, write_paths: oldPaths, ...oldTask } = before as TaskSpec;
   const { test_diff_justification: newReason, write_paths: newPaths, ...newTask } = after as TaskSpec;
@@ -274,6 +301,44 @@ export async function checkDeliveryIdentity(ctx: DeliveryContext, buildId: strin
 
 type SnapshotBinding = { planKey: string; gitlabIssue?: string | null; mrIid?: number };
 type SnapshotState = Pick<DeliveryState, 'runId' | 'candidateSha' | 'requestId' | 'qa' | 'passedQaSha' | 'stage'>;
+type PreloadedQaArtifacts = { raw?: string | null; sealRaw?: string | null };
+
+export interface SealedPassCheck {
+  ok: boolean;
+  reason?: string;
+  raw?: string;
+  result?: Record<string, unknown>;
+  seal?: ProofSeal;
+}
+
+function readQaArtifacts(store: FileStateStore, runId: string, preloaded?: PreloadedQaArtifacts) {
+  return Promise.all([
+    preloaded?.raw === undefined ? store.readArtifact(runId, 'result.json') : preloaded.raw,
+    preloaded?.sealRaw === undefined ? store.readArtifact(runId, 'result-seal.json') : preloaded.sealRaw,
+  ]);
+}
+
+export async function verifySealedPass(
+  store: FileStateStore,
+  state: Pick<DeliveryState, 'runId' | 'candidateSha' | 'requestId' | 'passedQaSha'>,
+  preloaded?: PreloadedQaArtifacts,
+): Promise<SealedPassCheck> {
+  if (typeof state.requestId !== 'string' || !state.requestId.trim() ||
+      !isSha(state.candidateSha) || state.passedQaSha !== state.candidateSha) {
+    return { ok: false, reason: 'QA state does not identify a passed candidate and request' };
+  }
+  try {
+    const [raw, sealRaw] = await readQaArtifacts(store, state.runId, preloaded);
+    if (raw && sealRaw) {
+      const result = JSON.parse(raw), seal = JSON.parse(sealRaw);
+      if (result?.request_id === state.requestId && result.tested_commit === state.candidateSha &&
+          result.status === 'passed' && seal?.requestId === state.requestId && seal.digest === digest(raw)) {
+        return { ok: true, raw, result, seal };
+      }
+    }
+  } catch { /* Unreadable or malformed evidence must fail closed. */ }
+  return { ok: false, reason: 'QA result seal is missing or mismatched' };
+}
 
 // Copy only this line. Session commands, logs, model prose and local paths stay in the workspace.
 function snapshotLine(binding: SnapshotBinding, state: SnapshotState, verdict: string, evidence: string): string {
@@ -293,7 +358,9 @@ export function developmentSnapshot(binding: SnapshotBinding, state: SnapshotSta
 }
 
 // Do not infer proof from telemetry, free-form QA claims, or an earlier attempt's result.
-export async function runSnapshot(store: FileStateStore, state: SnapshotState, source?: SnapshotBinding | string): Promise<string> {
+export async function runSnapshot(
+  store: FileStateStore, state: SnapshotState, source?: SnapshotBinding | string, preloaded?: PreloadedQaArtifacts,
+): Promise<string> {
   const read = (name: string) => store.readArtifact(state.runId, name);
   let binding: SnapshotBinding;
   if (typeof source === 'object') binding = source;
@@ -307,12 +374,13 @@ export async function runSnapshot(store: FileStateStore, state: SnapshotState, s
   const absent = () => snapshotLine(binding, state, state.qa === 'stale' ? '候选已变更' : '未确认', '本轮未确认');
   if (!state.requestId || !isSha(state.candidateSha)) return absent();
   try {
-    const [body, sealBody] = await Promise.all([read('result.json'), read('result-seal.json')]);
+    const [body, sealBody] = await readQaArtifacts(store, state.runId, preloaded);
     if (!body || !sealBody) return absent();
     const result = JSON.parse(body), seal = JSON.parse(sealBody);
     if (result.request_id !== state.requestId || result.tested_commit !== state.candidateSha ||
         seal.requestId !== state.requestId || seal.digest !== digest(body)) return absent();
-    const passed = state.stage === 'AwaitingMerge' && state.qa === 'passed' && state.passedQaSha === state.candidateSha;
+    const passed = state.stage === 'AwaitingMerge' && state.qa === 'passed' && state.passedQaSha === state.candidateSha &&
+      Boolean(state.requestId.trim());
     const verdict = result.status === 'passed' && passed ? '通过' : result.status === 'failed' ? '失败'
       : result.status === 'blocked' ? '阻断' : result.status === 'inconclusive' ? '待复验' : undefined;
     if (!verdict) return absent();
@@ -462,9 +530,13 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       await store.appendEvent(runId, { stage: state.stage, candidateSha: state.candidateSha, fencing_token: lease.fencing_token });
     });
   };
-  const manifest = JSON.stringify({ base, task, approval, expectedBuildId, selfCheckCommand: input.selfCheckCommand,
+  const manifest = JSON.stringify({ base, task, approval, expectedBuildId,
+    devExpectedBuildId: input.devExpectedBuildId !== expectedBuildId ? input.devExpectedBuildId : undefined,
+    stageTimeoutMs: input.stageTimeoutMs, checkTimeoutMs: input.checkTimeoutMs, selfCheckCommand: input.selfCheckCommand,
     supplementCommands: input.supplementCommands, fixedCheckCommands: input.fixedCheckCommands,
     buildChecks: input.buildChecks, allowedFiles: input.allowedFiles, configHash: input.configHash, reverify: input.reverify });
+  const old = previous ? await store.readArtifact(runId, 'delivery-input.json') : undefined;
+  assertManifestTimeoutsMatch(old, input);
   if (previous && input.candidateSha !== undefined) {
     if (resume !== 'StaticGating') throw new Error('A new SHA must enter StaticGating');
     if (!isSha(input.candidateSha)) throw new Error('Submit requires a full candidate SHA');
@@ -480,7 +552,6 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     if (input.recipe) await artifact('local-recipe.json', JSON.stringify({ recipe: input.recipe, configHash: input.configHash }));
   };
   if (previous) {
-    const old = await store.readArtifact(runId, 'delivery-input.json');
     if (revisedDesign) {
       const prior = parseArtifact<{ base: string; approval: DesignApproval; task: TaskSpec }>(old);
       if (task.task_mode === 'test_only' || prior.task?.task_mode === 'test_only') {
@@ -508,9 +579,10 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       designResume = { ...designResume, newBaseSha: base, status: undefined };
     }
     if (designResume?.newBaseSha !== base) designResume = undefined;
-    const reviewedUpdate = old !== manifest && redlineResume && input.redlineReviewed === true &&
+    const unchanged = sameManifest(old, manifest);
+    const reviewedUpdate = !unchanged && redlineResume && input.redlineReviewed === true &&
       reviewedManifestChange(old, manifest);
-    if (old !== manifest && !revisedDesign && !reviewedUpdate) {
+    if (!unchanged && !revisedDesign && !reviewedUpdate) {
       throw new Error('Delivery approval or execution configuration changed');
     }
     if (redlineResume && input.redlineReviewed !== true) {
@@ -696,12 +768,19 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           try {
             const ctx = context(cwd);
             const check = await (async () => {
+              let failed = false;
               try {
                 await actions.prepareEnvironment?.(ctx);
                 const result = await actions.check(ctx, input.selfCheckCommand, clientId);
-                if (result.exitCode === 0) await checkDeliveryIdentity(ctx, expectedBuildId, actions);
+                if (result.exitCode === 0) await checkDeliveryIdentity(ctx, input.devExpectedBuildId ?? expectedBuildId, actions);
                 return result;
-              } finally { await actions.teardownEnvironment?.(ctx); }
+              } catch (error) {
+                failed = true;
+                throw error;
+              } finally {
+                try { await actions.teardownEnvironment?.(ctx); }
+                catch (error) { if (!failed) throw error; }
+              }
             })();
             if (check.exitCode === 1) {
               evidenceReceiptGate(check, { candidateSha: state.candidateSha, clientRequestId: clientId });

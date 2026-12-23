@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { hostname, tmpdir } from 'node:os';
@@ -332,10 +333,16 @@ test('GitLab MR HEAD passes only on the QA SHA and returns new pushes to StaticG
   const { specRevision } = approval;
   const store = new FileStateStore(repo);
   const seed = async runId => {
+    const requestId = runId + '-qa';
     await store.writeState(runId, {
       runId, stage: 'AwaitingMerge', history: ['Testing', 'AwaitingMerge'], productFixes: 0, testFixes: 0, selfFixes: 0,
-      candidateSha: specRevision, passedQaSha: specRevision, specRevision, qa: 'passed', exitCode: 0,
+      candidateSha: specRevision, passedQaSha: specRevision, specRevision, requestId, qa: 'passed', exitCode: 0,
     });
+    const result = JSON.stringify({ request_id: requestId, tested_commit: specRevision, status: 'passed' });
+    await store.writeArtifact(runId, 'result.json', result);
+    await store.writeArtifact(runId, 'result-seal.json', JSON.stringify({
+      requestId, digest: createHash('sha256').update(result).digest('hex'),
+    }));
     await store.writeArtifact(runId, 'delivery-input.json', JSON.stringify({ task: (await backend.get(plan.plan_key))?.task }));
     await store.writeArtifact(runId, 'local-recipe.json', JSON.stringify({ configHash, recipe: {
       planKey: plan.plan_key, developProfile: 'demo', testProfile: 'demo', baseSha: specRevision, mrIid: 7,
@@ -539,12 +546,16 @@ test('publishDelivery deduplicates stage telemetry and approve validates AC chec
       { commandId: 'verify', commandLine: 'node --version', stage: 'SelfChecking', exitCode: 0, durationMs: 400 },
     ],
   }));
-  await store.writeArtifact(runId, 'result.json', JSON.stringify({
+  const result = JSON.stringify({
     request_id: 'req-dedupe', tested_commit: approval.specRevision, status: 'passed',
     actual_runtime: 'claude', actual_model: 'sonnet', actual_host: hostname(),
     summary: '①回执核对：通过；②边界审计：通过；③断言质量：通过',
     acceptance: [{ acceptance_id: 'AC-1', executed: true, status: 'passed', producer: 'ci_fixed',
       runner_host: hostname(), actual_runtime: 'claude', actual_model: 'sonnet', evidence_ref: 'fixed-check.json' }],
+  });
+  await store.writeArtifact(runId, 'result.json', result);
+  await store.writeArtifact(runId, 'result-seal.json', JSON.stringify({
+    requestId: state.requestId, digest: createHash('sha256').update(result).digest('hex'),
   }));
   await publishDelivery(repo, { gitlab: config }, plan.plan_key, state);
   const body = notes.at(-1).body;

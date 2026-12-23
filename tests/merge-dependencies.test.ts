@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -65,11 +66,17 @@ test('approve --merge unlocks dependent tasks only after confirming the passing 
   };
   const store = new FileStateStore(repo);
   const seed = async (runId: string, passedQaSha: string, planKey = upstream) => {
+    const requestId = runId + '-qa';
     await store.writeState(runId, {
       runId, stage: 'AwaitingMerge', history: ['Testing', 'AwaitingMerge'],
       productFixes: 0, testFixes: 0, selfFixes: 0,
-      candidateSha: passedQaSha, passedQaSha, specRevision, qa: 'passed', exitCode: 0,
+      candidateSha: passedQaSha, passedQaSha, specRevision, requestId, qa: 'passed', exitCode: 0,
     } satisfies DeliveryState);
+    const result = JSON.stringify({ request_id: requestId, tested_commit: passedQaSha, status: 'passed' });
+    await store.writeArtifact(runId, 'result.json', result);
+    await store.writeArtifact(runId, 'result-seal.json', JSON.stringify({
+      requestId, digest: createHash('sha256').update(result).digest('hex'),
+    }));
     await store.writeArtifact(runId, 'local-recipe.json', JSON.stringify({ configHash, recipe: { ...recipe, planKey } }));
     await store.writeArtifact(runId, 'delivery-input.json', JSON.stringify({ task: (await backend.get(planKey))?.task }));
   };

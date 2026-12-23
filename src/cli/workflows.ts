@@ -14,7 +14,7 @@ import { probeQa } from './probe-qa.js';
 import { runDesign } from '../engine/runner-design.js';
 import { routeTest, loadEvidence, type EvidenceRef } from '../engine/router.js';
 import { assembleStageContext, safePromptText } from '../engine/prompt-builder.js';
-import { deliveryClientId, developmentSnapshot, runDelivery, runSnapshot, type DeliveryActions, type DeliveryContext, type DeliveryInput, type DeliveryState } from '../engine/runner-delivery.js';
+import { deliveryClientId, developmentSnapshot, runDelivery, runSnapshot, verifySealedPass, type DeliveryActions, type DeliveryContext, type DeliveryInput, type DeliveryState, type SealedPassCheck } from '../engine/runner-delivery.js';
 import { cancelRemoteIntent, runRemoteIntent, type RemoteIntentRequest, type RemoteIntentTransport, type TestRequest } from '../engine/dispatcher.js';
 import { withLease } from '../engine/lease.js';
 import { FileStateStore, transcriptSink } from '../engine/store.js';
@@ -58,6 +58,17 @@ function resolveTimeoutMs(
     return parsed;
   }
   return configured ?? fallback;
+}
+
+export function resolveEffectiveTimeouts(config: Pick<AgentConfig, 'check_timeout_ms' | 'stage_timeout_ms'>) {
+  return {
+    checkTimeoutMs: resolveTimeoutMs(
+      'AGENT_WORKFLOW_CHECK_TIMEOUT_MS', config.check_timeout_ms, DEFAULT_CHECK_TIMEOUT_MS, 5_000, 1_800_000,
+    ),
+    stageTimeoutMs: resolveTimeoutMs(
+      'AGENT_WORKFLOW_STAGE_TIMEOUT_MS', config.stage_timeout_ms, DEFAULT_STAGE_TIMEOUT_MS, 10_000, 7_200_000,
+    ),
+  };
 }
 
 const readJsonArtifact = async <T>(store: FileStateStore, runId: string, name: string): Promise<T | null> => {
@@ -430,9 +441,7 @@ function qaNoteDetail(summary: string): string {
   const cut = sentenceEnd + 1 >= maxChars / 2 ? sentenceEnd + 1 : space >= maxChars / 2 ? space : window.length;
   return window.slice(0, cut).replace(/[\uD800-\uDBFF]$/u, '').trimEnd().replace(/[:=]$/u, '') + '…';
 }
-type QaSeal = { digest: string; requestId: string; proofs?: Record<string, {
-  producer: string; commandId?: string; jobId?: string; exitCode: number;
-}> };
+type QaSeal = NonNullable<SealedPassCheck['seal']>;
 
 async function qaScreenshots(
   store: FileStateStore, state: DeliveryState, seal: QaSeal, config: Partial<AgentConfig>, recipe: DeliveryRecipe,
@@ -442,7 +451,8 @@ async function qaScreenshots(
   if (!profile || target?.kind !== 'gitlab-ci' || !target.screenshot_checks || !state.requestId) return [];
   const links: string[] = [];
   for (const [ref, proof] of Object.entries(seal.proofs ?? {})) {
-    const command = proof?.commandId;
+    if (!proof || typeof proof !== 'object') continue;
+    const command = proof.commandId;
     if (!command || !target.screenshot_checks.includes(command) || typeof proof.jobId !== 'string') continue;
     const fixed = proof.producer === 'ci_fixed';
     if (fixed ? !recipe.fixedCheckCommands?.includes(command) && !Object.hasOwn(target.build_checks ?? {}, command)
@@ -484,13 +494,12 @@ export async function publishDelivery(
   const hostTag = defaultHostLabel(config.gitlab.host_label);
   if ((owner && owner.runId !== state.runId) ||
       entry?.issue.labels.some(label => label.startsWith('claimed:') && label !== 'claimed:' + hostTag)) return;
-  const [raw, telemetry, savedRec] = await Promise.all([
-    store.readArtifact(state.runId, 'result.json').catch(() => undefined),
+  const [raw, sealRaw, telemetry, savedRec] = await Promise.all([
+    store.readArtifact(state.runId, 'result.json').catch(() => null),
+    store.readArtifact(state.runId, 'result-seal.json').catch(() => null),
     readJsonArtifact<RunTelemetry>(store, state.runId, 'telemetry.json'),
     readJsonArtifact<SavedRecipe>(store, state.runId, 'local-recipe.json'),
   ]);
-  let saved: any;
-  try { saved = raw && JSON.parse(raw); } catch { /* Missing or incomplete report. */ }
   const recipe = savedRec?.recipe, route = entry?.routing;
   if (recipe && (recipe.planKey !== planKey || (recipe.gitlabIssue && recipe.gitlabIssue !== item.id))) return;
   const source = state.paused_from_stage ?? state.pausedFrom ?? state.stage;
@@ -500,10 +509,17 @@ export async function publishDelivery(
       (route.work_branch && recipe?.workBranch && route.work_branch !== recipe.workBranch) ||
       (route.request_id && ![state.requestId, state.runId, state.retryFromRequestId].includes(route.request_id)))) return;
   const validPass = state.stage === 'AwaitingMerge' && state.qa === 'passed' && state.passedQaSha === state.candidateSha;
+  const preloaded = { raw: raw ?? null, sealRaw: sealRaw ?? null };
+  const passCheck = validPass ? await verifySealedPass(store, state, preloaded) : undefined;
+  const rejectedPass = passCheck?.ok === false;
+  let saved: any;
+  if (!validPass && raw) {
+    try { saved = JSON.parse(raw); } catch { /* Missing or incomplete report. */ }
+  }
   const sameAttempt = state.requestId && saved?.request_id === state.requestId && saved.tested_commit === state.candidateSha;
-  const report = reviewing && sameAttempt &&
-    (validPass ? saved.status === 'passed' : ['failed', 'blocked', 'inconclusive'].includes(saved.status)) ? saved : undefined;
-  const passed = validPass && Boolean(report);
+  const report = validPass ? passCheck?.result
+    : reviewing && sameAttempt && ['failed', 'blocked', 'inconclusive'].includes(saved.status) ? saved : undefined;
+  const passed = passCheck?.ok === true;
   const kind = passed ? 'passed' : state.qa === 'stale' ? 'stale'
     : report?.status === 'failed' ? report.failure_kind : report?.status ?? 'blocked';
   const handoff = config.gitlab.require_different_host && state.stage === 'Paused' &&
@@ -511,7 +527,8 @@ export async function publishDelivery(
     [hostname(), hostTag].includes(state.developer.actual_host);
   const stage = passed ? 'stage:ready-merge' : handoff ? 'stage:ready-test'
     : ['stale', 'product_defect', 'test_defect'].includes(kind) ? 'stage:rework' : 'stage:blocked';
-  const summary = backend.redact(typeof report?.summary === 'string' ? report.summary : state.reason ?? '').slice(0, 2_400);
+  const effectiveReason = state.reason || (rejectedPass ? 'QA result seal is missing or mismatched; refusing to publish PASS' : '');
+  const summary = backend.redact(typeof report?.summary === 'string' ? report.summary : effectiveReason).slice(0, 2_400);
   const line = (value: unknown) => typeof value === 'string' ? publicText(backend.redact(value)).replace(/[\r\n|]+/g, ' ').slice(0, 128) : '';
   const fixes = (state.productFixes ?? 0) + (state.testFixes ?? 0);
   const round = state.stage === 'FixingProduct' || state.stage === 'FixingTest' ? Math.max(1, fixes) : fixes + 1;
@@ -544,7 +561,7 @@ export async function publishDelivery(
   const title = report ? '独立测试报告' : kind === 'stale' ? '候选已变更，需重新验收' : interrupted;
   const audit = formatAuditNotes(summary, Boolean(report));
   const intro = [`### [${title}] Round ${round}`, `- **结论**：\`${conclusion}\``,
-      await runSnapshot(store, state, { planKey, gitlabIssue: item.id, mrIid: savedRec?.recipe.mrIid }),
+      await runSnapshot(store, state, { planKey, gitlabIssue: item.id, mrIid: savedRec?.recipe.mrIid }, preloaded),
       audit.lead,
       report ? '- **验证范围**：模拟检查仅覆盖模拟行为，真实集成与部署实测须有对应证据。' : '',
       `- **${passed || report?.status === 'failed' ? '实测' : '当前'}完整 SHA**：\`${state.candidateSha}\` · 状态 \`${state.stage}\``,
@@ -581,19 +598,21 @@ export async function publishDelivery(
         route?.mr_iid !== recipe.mrIid || (kind !== 'stale' && route.candidate_sha !== state.candidateSha) ||
         (recipe.workBranch && recipe.workBranch !== route.work_branch)) return;
     try {
-      const seal = await readJsonArtifact<QaSeal>(store, state.runId, 'result-seal.json');
-      if (report && (!raw || seal?.requestId !== state.requestId ||
+      if (rejectedPass && (!recipe.workBranch || recipe.workBranch !== route.work_branch)) return;
+      const seal: QaSeal | undefined = validPass ? passCheck?.seal : report && sealRaw ? JSON.parse(sealRaw) : undefined;
+      if (!validPass && report && (!raw || seal?.requestId !== state.requestId ||
           seal.digest !== createHash('sha256').update(raw).digest('hex'))) return;
       // A repaired candidate can pause before replacing the previous attempt's result.json.
-      if (!report && (validPass || sameAttempt)) return;
-      const verdict = passed ? '通过 (PASS)' : report?.status === 'failed' ? '失败 (FAIL)'
+      if (!report && sameAttempt) return;
+      const verdict = passed ? '通过 (PASS)' : rejectedPass ? '阻塞（QA 证据封条缺失或不匹配）' : report?.status === 'failed' ? '失败 (FAIL)'
         : kind === 'stale' ? '待复验（候选已更新）'
           : report?.status === 'inconclusive' ? '未执行或证据不足' : source === 'ReadyForTest' ? '未执行' : '阻塞';
       const links = report && seal ? await qaScreenshots(store, state, seal, config, recipe) : [];
       const qaProfile = config.profiles?.[recipe.testProfile];
       const target = qaProfile && config.execution_targets?.[qaProfile.execution_target];
       const remoteProofs = report && seal && (target?.kind === 'gitlab-ci' || target?.kind === 'ssh') &&
-        Object.values(seal.proofs ?? {}).some(proof => ['ci_fixed', 'qa_supplement'].includes(proof.producer));
+        Object.values(seal.proofs ?? {}).some(proof => proof && typeof proof === 'object' &&
+          ['ci_fixed', 'qa_supplement'].includes(proof.producer));
       const scope = [
         recipe.reverify ? '开发自测本轮未重跑' : reviewing && kind !== 'stale' ? '开发自测见 Issue 交接' : '开发自测待确认',
         remoteProofs ? '远端检查回执见 Issue' : '当前摘要无远端检查回执',
@@ -641,10 +660,23 @@ function deliveryProfiles(config: AgentConfig, recipe: DeliveryRecipe) {
   return { devProfile, qaProfile };
 }
 
-export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: DeliveryRecipe, starting = false) {
+export async function deliveryRecipe(
+  repo: string, config: AgentConfig, recipe: DeliveryRecipe, starting = false,
+  options?: { forCancel?: boolean; timeouts?: ReturnType<typeof resolveEffectiveTimeouts> },
+) {
   const backend = taskBackend(repo, config);
   const { devProfile, qaProfile } = deliveryProfiles(config, recipe);
+  const devTarget = config.execution_targets[devProfile.execution_target]!;
   const qaTarget = config.execution_targets[qaProfile.execution_target]!;
+  const devEnv = config.environment_targets[devProfile.environment_target]!;
+  const qaEnv = config.environment_targets[qaProfile.environment_target]!;
+  if (devTarget.kind === 'mock' || qaTarget.kind === 'mock' ||
+      (!options?.forCancel && (qaEnv.kind !== 'isolated_test' || (!recipe.reverify && devEnv.kind !== 'isolated_test')))) {
+    throw new Error('Delivery requires a Local/SSH/GitLab CI executor and isolated_test environment');
+  }
+  const timeouts = options?.forCancel ? undefined : options?.timeouts ?? resolveEffectiveTimeouts(config);
+  const checkTimeoutMs = timeouts?.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
+  const stageTimeoutMs = timeouts?.stageTimeoutMs ?? DEFAULT_STAGE_TIMEOUT_MS;
   if (backend instanceof GitLabTaskBackend) validateGitLabRef(recipe);
   const approved = await backend.assertReady(recipe.planKey);
   if (starting) validateRecipeTaskCoverage(recipe, approved.task, qaTarget);
@@ -692,26 +724,22 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
   const store = new FileStateStore(repo);
   let orcaBridge: OrcaBridge | undefined;
   const getOrca = (runId: string) => (orcaBridge ??= new OrcaBridge({ repo, runId, planKey: recipe.planKey, store }));
-  const devTarget = config.execution_targets[devProfile.execution_target]!;
-  const environment = config.environment_targets[qaProfile.environment_target]!;
-  if (devTarget.kind === 'mock' || qaTarget.kind === 'mock' || environment.kind !== 'isolated_test') {
-    throw new Error('Delivery requires a Local/SSH/GitLab CI executor and isolated_test environment');
-  }
   const devExecutor = createExecutor(devTarget);
   const qaExecutor = devProfile.execution_target === qaProfile.execution_target ? devExecutor : createExecutor(qaTarget);
-  const lifecycle = new LocalExecutor({ kind: 'local', commands: Object.fromEntries(
+  const lifecycleFor = (environment: typeof qaEnv) => new LocalExecutor({ kind: 'local', commands: Object.fromEntries(
     (['prepare', 'verify_identity', 'reset_data', 'teardown'] as const).map(stage => [
       stage, { binary_path: environment[stage].command, args: environment[stage].args },
     ])) });
-  const checkTimeoutMs = resolveTimeoutMs(
-    'AGENT_WORKFLOW_CHECK_TIMEOUT_MS', config.check_timeout_ms, DEFAULT_CHECK_TIMEOUT_MS, 5_000, 1_800_000,
-  );
-  const stageTimeoutMs = resolveTimeoutMs(
-    'AGENT_WORKFLOW_STAGE_TIMEOUT_MS', config.stage_timeout_ms, DEFAULT_STAGE_TIMEOUT_MS, 10_000, 7_200_000,
-  );
+  // Remote self-checks still run these lifecycle commands on the dispatcher.
+  // Keep the dev commands idempotent, or use no-ops when the remote manages its own lifecycle.
+  const devLifecycle = lifecycleFor(devEnv);
+  const qaLifecycle = devProfile.environment_target === qaProfile.environment_target ? devLifecycle : lifecycleFor(qaEnv);
+  const stageEnv = (ctx: DeliveryContext) => ctx.stage === 'SelfChecking'
+    ? { lifecycle: devLifecycle, target: devTarget, executor: devExecutor, environment: devEnv }
+    : { lifecycle: qaLifecycle, target: qaTarget, executor: qaExecutor, environment: qaEnv };
   const connection = (ctx: DeliveryContext, commandId: string, clientRequestId: string) => ({
     projectRoot: ctx.cwd, commandId, candidateSha: ctx.candidateSha, clientRequestId, timeoutMs: checkTimeoutMs, signal: ctx.signal,
-    expectedBuildId: config.environment_targets[(ctx.stage === 'SelfChecking' ? devProfile : qaProfile).environment_target]!.expected_build_id,
+    expectedBuildId: stageEnv(ctx).environment.expected_build_id,
   });
   const invoke = async (ctx: DeliveryContext, profileName: string, stage: 'develop' | 'fix' | 'test',
     directives: object, allowedPaths: readonly string[]) => {
@@ -746,7 +774,12 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         prompt = buildJson();
       }
       for (const trim of [
-        () => { if (contextPack.candidate_audit) contextPack.candidate_audit.diff = ''; },
+        () => {
+          if (contextPack.candidate_audit?.diff) {
+            contextPack.candidate_audit.diff = '';
+            contextPack.candidate_audit.diff_truncated = true;
+          }
+        },
         () => { delete contextPack.matched_references; },
         () => { delete contextPack.compound_solutions; },
         () => { delete contextPack.skill_guide; },
@@ -1028,7 +1061,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       await getOrca(ctx.runId).onHandoffReady({ workBranch: activeWorkBranch, shortSha, qaLabel, issueRef, mrRef: mrRef() });
     },
     async check(ctx, command, clientId) {
-      const isSelf = ctx.stage === 'SelfChecking', activeExec = isSelf ? devExecutor : qaExecutor, activeTarget = isSelf ? devTarget : qaTarget;
+      const { executor: activeExec, target: activeTarget } = stageEnv(ctx);
       const started = Date.now(), request = connection(ctx, command, clientId);
       const res = activeExec instanceof LocalExecutor ? await activeExec.execute(request) : await (() => {
         const stage = ctx.stage === 'ReadyForTest' ? 'Testing' : ctx.stage;
@@ -1065,8 +1098,9 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       }
     },
     async prepareEnvironment(ctx) {
-      if (qaExecutor instanceof LocalExecutor && qaTarget.kind === 'local' && Object.hasOwn(qaTarget.commands, 'preflight')) {
-        const pre = await qaExecutor.execute(connection(ctx, 'preflight', `${ctx.requestId}-preflight`));
+      const { lifecycle, executor, target } = stageEnv(ctx);
+      if (executor instanceof LocalExecutor && target.kind === 'local' && Object.hasOwn(target.commands, 'preflight')) {
+        const pre = await executor.execute(connection(ctx, 'preflight', `${ctx.requestId}-preflight`));
         if (pre.exitCode !== 0) throw new Error(`Environment preflight check failed: ${(pre.stderr || pre.stdout).slice(0, 240)}`);
       }
       for (const stage of ['prepare', 'reset_data']) {
@@ -1074,9 +1108,11 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       }
     },
     async teardownEnvironment(ctx) {
+      const { lifecycle } = stageEnv(ctx);
       if ((await lifecycle.execute(connection({ ...ctx, signal: undefined }, 'teardown', ctx.requestId))).exitCode !== 0) throw new Error('Environment teardown failed');
     },
     async inspectEnvironment(ctx) {
+      const { lifecycle } = stageEnv(ctx);
       const receipt = await lifecycle.execute(connection(ctx, 'verify_identity', ctx.requestId));
       if (receipt.exitCode !== 0 || receipt.timedOut || receipt.aborted) throw new Error('Environment identity command failed');
       const { candidate_sha, build_id } = JSON.parse(receipt.stdout);
@@ -1101,6 +1137,14 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       }
       const route = routeTest({ risks: ctx.task.risks, supplementCommandIds: ctx.supplementCommands,
         requiredAcceptanceIds: ctx.task.acceptance?.filter(ac => ac.required).map(ac => ac.id) ?? [] });
+      const bindings = qaTarget.kind === 'gitlab-ci'
+        ? qaTarget.expected_ref_sha
+          ? 'command receipts match candidate_sha/client_request_id/verify_command_id, pipeline ref_sha and any job commit SHA are pinned, and receipt build_id is verified'
+          : 'ref name matched; command receipts match candidate_sha/client_request_id/verify_command_id and job status'
+        : 'command receipts match candidate_sha/request; environment identity checked via verify_identity' +
+          (qaTarget.kind === 'ssh' ? '; optional SSH receipt build_id is not compared against expected_build_id' : '');
+      const pinning = qaTarget.kind === 'gitlab-ci' && !qaTarget.expected_ref_sha
+        ? '; expected_ref_sha is not pinned, so pipeline/job commit SHA and expected receipt build_id were not enforced.' : '.';
       const report = async (proofs: readonly { evidence_ref: string }[], allowSupplement: boolean) => {
         const refs: EvidenceRef[] = proofs.map(proof => ({ level: 1, path: proof.evidence_ref }));
         const scratch: string[] = [];
@@ -1124,11 +1168,12 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         })().finally(() => Promise.all(scratch.map(path => rm(path, { recursive: true, force: true }))));
         return invoke(ctx, recipe.testProfile, 'test', {
           instructions: 'Perform an independent adversarial QA audit without modifying any files: ' +
-            '(1) The engine has authenticated the sealed evidence bindings (candidate_sha, build_id, ref_sha) and the pass gate requires exit_code === 0. Check each receipt in directives.evidence for its exit_code and verify coverage of every required AC. Report failed if any receipt has a nonzero exit_code; ' +
-            '(2) Audit context_pack.candidate_audit (and inspect read-only workspace files with Read/Glob/Grep if available) against approval.designRef (Read full file if context_pack.design_truncated) and context_pack.design_excerpt to confirm write boundaries, forbidden_paths, and behavioral correctness; ' +
-            '(3) Verify added/changed tests contain genuine behavioral assertions rather than tautological or empty checks (report status="failed", failure_kind="test_defect" if tests are fake/insufficient, or "product_defect" if implementation is wrong). ' +
+            `(1) The engine has authenticated the sealed evidence bindings (${bindings}) and the pass gate requires exit_code === 0${pinning} Check each receipt in directives.evidence for its exit_code and verify coverage of every required AC. Report failed if any receipt has a nonzero exit_code; ` +
+            '(2) Audit context_pack.candidate_audit for scope, forbidden_paths and behavior against approval.designRef (Read full file if context_pack.design_truncated). ' +
+            'If changed_files_truncated === true, diff_truncated === true, or diff_error is present, seek missing changes with read-only tools. Deleted files or old lines need baseline evidence. Keep status="inconclusive" if required baseline diff evidence is unavailable; ' +
+            '(3) Check added or changed tests for genuine behavioral assertions. Report status="failed" with failure_kind="test_defect" for inadequate tests or "product_defect" for an implementation defect. ' +
             'Probe counterexamples at real integration boundaries where relevant. Write summary in natural Chinese. Do not open summary by restating agreement among candidate_sha, build_id, and expected_ref_sha. Use this order: ① 阻断缺陷（含文件:行号与复现/反例；通过时省略）→ ② 覆盖缺口与人工实测项 → ③ 结论. Explicitly distinguish simulated checks, real integrations and deployed tests where relevant. Never infer deployment from a passing mock. Do not repeat evidence filenames. ' +
-            'Reply with a single raw JSON object matching result.schema.json. Include ONLY the keys shown in directives.required_result_shape (never copy sibling keys like route, session_id, or evidence). In headless mode emit zero prose before or after JSON; in Orca chat end with the single ```json code fence requested. Replace placeholders with real values. ' +
+            'Reply with a single raw JSON object matching result.schema.json and only the keys in directives.required_result_shape. Replace placeholders with real values. In headless mode emit JSON alone; in Orca chat end with the requested single ```json fence. ' +
             'For each passing AC copy producer and evidence_ref verbatim from its receipt. Omit failure_kind on a pass. ' +
             'Use JSON booleans for executed. For an unexecuted AC use skipped or not_run and a null evidence_ref.' +
             (allowSupplement && route.supplementCommandIds.length
@@ -1182,7 +1227,7 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     },
   };
   const input: DeliveryInput = { ...recipe, baseSha, repo, backend, task: approved.task, approval: approved.approval,
-    buildChecks: qaTarget.build_checks, expectedBuildId: environment.expected_build_id };
+    buildChecks: qaTarget.build_checks, expectedBuildId: qaEnv.expected_build_id, devExpectedBuildId: devEnv.expected_build_id, ...timeouts };
   const resolvedRecipe: DeliveryRecipe = {
     ...recipe, baseSha, gitlabIssue: issueRef ?? null, ...(activeMrIid ? { mrIid: activeMrIid } : {}),
     ...(issueEntry ? { finalTargetBranch: config.gitlab?.target_branch ?? issueEntry.routing.final_target_branch ??
@@ -1323,10 +1368,11 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
 
 export async function beginDelivery(repo: string, config: AgentConfig, configHash: string, recipe: DeliveryRecipe,
   execution: { runId?: string; requestId?: string; signal?: AbortSignal; recoverUnstarted?: boolean;
-    overrideSnapshot?: Record<string, unknown>; probe?: boolean | (() => Promise<void>);
+    overrideSnapshot?: Record<string, unknown>; probe?: boolean | (() => Promise<void>); timeouts?: ReturnType<typeof resolveEffectiveTimeouts>;
     reverifyFrom?: { runId: string; requestId: string; specRevision: string } } = {},
   request?: TestRequest) {
   if (Boolean(recipe.reverify) !== Boolean(execution.reverifyFrom)) throw new Error('Use the authorized reverify command');
+  const { timeouts = resolveEffectiveTimeouts(config), ...runOptions } = execution;
   const { devProfile, qaProfile } = deliveryProfiles(config, recipe);
   validateRecipeTargetCommands(recipe, config.execution_targets[devProfile.execution_target]!, config.execution_targets[qaProfile.execution_target]!);
   const runId = execution.runId ?? randomUUID();
@@ -1338,8 +1384,8 @@ export async function beginDelivery(repo: string, config: AgentConfig, configHas
   const preflight = typeof execution.probe === 'function' ? execution.probe : execution.probe
     ? () => requireQaProbe(config, repo, recipe.testProfile, execution.signal) : undefined;
   const start = async () => {
-    const { input, actions, resolvedRecipe, settleOrca } = await deliveryRecipe(repo, config, recipe, true);
-    const state = await runDelivery({ ...input, ...execution, runId, configHash, recipe: resolvedRecipe }, actions);
+    const { input, actions, resolvedRecipe, settleOrca } = await deliveryRecipe(repo, config, recipe, true, { timeouts });
+    const state = await runDelivery({ ...input, ...runOptions, runId, configHash, recipe: resolvedRecipe }, actions);
     if (state.stage === 'Cancelled') await clearTaskOverrides(repo, recipe.planKey);
     await publishDelivery(repo, config, recipe.planKey, state);
     await settleOrca(runId, state);

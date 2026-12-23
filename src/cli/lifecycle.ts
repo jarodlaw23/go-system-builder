@@ -8,14 +8,14 @@ import { loadConfig, readData } from '../config/loader.js';
 import { consumeTestRequest, dispatchOnce, type Consume, type TestNote, type TestRequest } from '../engine/dispatcher.js';
 import { handoffGate, mergeHeadGate } from '../engine/gates.js';
 import { assertDispatcherHost, errorCode, isSafeId, requestLeaseCancellation, requestLeasePause, withLease } from '../engine/lease.js';
-import { type DeliveryInput, type DeliveryState, runDelivery, runSnapshot, sessionSummary } from '../engine/runner-delivery.js';
+import { assertManifestTimeoutsMatch, type DeliveryInput, type DeliveryState, runDelivery, runSnapshot, sessionSummary, verifySealedPass } from '../engine/runner-delivery.js';
 import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
 import { FileStateStore } from '../engine/store.js';
 import { assertCleanCandidate, isAncestor, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
 import { GitLabHttpError, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertIsolatedWorktree, assertWorktreeCapability, recoverOwnedWorktree } from '../integrations/worktree.js';
 import { clearOrcaDraft, finalizeOrcaRun } from '../integrations/orca.js';
-import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, requireQaProbe, resolveApprovedTask, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
+import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, requireQaProbe, resolveApprovedTask, resolveEffectiveTimeouts, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
 export function assertMergeExecuteOption(command: string | undefined, argv: string[]): void {
   if ((command !== 'approve' || !argv.includes('--merge')) &&
@@ -161,7 +161,8 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       const saved = await savedRecipe(repo, runId), { config, config_hash } = await configured();
       cancelledPlan = saved.recipe.planKey;
       if (config_hash !== saved.configHash) throw new Error('Run configuration changed before cancellation');
-      const { actions } = await deliveryRecipe(repo, config, saved.recipe), next = transition(state, 'Cancelled', { action: 'cancel' });
+      const { actions } = await deliveryRecipe(repo, config, saved.recipe, false, { forCancel: true });
+      const next = transition(state, 'Cancelled', { action: 'cancel' });
       await actions.cancelRemote?.(state).catch(() => undefined);
       if (state.worktreePreserved) await recoverOwnedWorktree(repo, runId, state.candidateSha);
       delete next.worktreePreserved;
@@ -227,8 +228,9 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         fixedCheckCommands: selected.fixedCheckCommands, supplementCommands: selected.supplementCommands,
         candidateSha: state.candidateSha, developer: state.developer, fixProfile: undefined, verificationOnly: true, reverify: true,
       };
+      const timeouts = resolveEffectiveTimeouts(config);
       const next = await beginDelivery(repo, config, config_hash, recipe, {
-        requestId: randomUUID(), overrideSnapshot: overrideSnapshot(), probe: values['probe-qa'],
+        requestId: randomUUID(), overrideSnapshot: overrideSnapshot(), probe: values['probe-qa'], timeouts,
         reverifyFrom: { runId, requestId: state.requestId, specRevision: state.specRevision },
       });
       console.log(JSON.stringify(next, null, 2));
@@ -275,11 +277,16 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         close: values.close === true && !config.gitlab?.post_merge_stage,
         merge: { ...mr, mrIid, baseSha },
       }) : backend.markDone(planKey);
+      const requireSealedPass = async () => {
+        const passCheck = await verifySealedPass(store, state);
+        if (!passCheck.ok) throw new Error('Cannot merge or confirm PASS: ' + passCheck.reason);
+      };
       if (state.stage === 'Done') {
         // A durable merge confirmation can outlive a failed task-store update.
         if (mr && (mr.state !== 'merged' || mr.headSha !== state.passedQaSha || mr.targetBranch !== finalTarget)) {
           throw new Error('The GitLab MR no longer confirms the recorded merge');
         }
+        await requireSealedPass();
         if (gitlab) await gitlab.assertDependenciesMerged(planKey);
         await lease.fenced(confirm);
         await clearTaskOverrides(repo, planKey);
@@ -289,6 +296,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       }
       let live = mr?.headSha ?? await (await deliveryRecipe(repo, config, saved.recipe)).actions.mergeHead(state.candidateSha, runId);
       let stage: 'Done' | 'StaticGating' = mergeHeadGate(live, state.passedQaSha).status === 'passed' ? 'Done' : 'StaticGating';
+      if (stage === 'Done') await requireSealedPass();
       if (stage === 'Done' && gitlab && mr && mrIid) {
         const parents = await gitlab.assertDependenciesMerged(planKey);
         await gitlab.assertReady(planKey);
@@ -363,10 +371,12 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     const developer = state.developer ?? saved.recipe.developer ?? (command === 'submit'
       ? { actual_runtime: 'manual', actual_model: 'external', actual_host: hostname() } : undefined);
     const recipe = { ...saved.recipe, candidateSha: values.commit, developer };
+    const timeouts = resolveEffectiveTimeouts(config);
+    const manifest = await store.readArtifact(runId, 'delivery-input.json');
+    assertManifestTimeoutsMatch(manifest, timeouts);
     if (state.stage === 'PausedDesign' && resumeStage === 'ReadyForDev') {
       const verificationOnly = 'Verification-only design changed. Start a new QA run with a candidate bound to the revised approval.';
       if (recipe.verificationOnly) throw new Error(verificationOnly);
-      const manifest = await store.readArtifact(runId, 'delivery-input.json');
       let priorMode: unknown;
       try { priorMode = JSON.parse(manifest ?? 'null')?.task?.task_mode; } catch { /* Legacy manifest may be unreadable. */ }
       if (priorMode === 'test_only') throw new Error(verificationOnly);
@@ -390,7 +400,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         recipe.baseBranch = config.gitlab?.base_branch ?? finalTargetBranch;
       }
     }
-    const { input, actions, settleOrca } = await deliveryRecipe(repo, config, recipe);
+    const { input, actions, settleOrca } = await deliveryRecipe(repo, config, recipe, false, { timeouts });
     if (state.stage === 'PausedDesign' && resumeStage === 'ReadyForDev' && input.approval.specRevision !== recipe.baseSha) {
       throw new Error('Approved design changed during resume. Resume again with the current approval.');
     }

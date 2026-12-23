@@ -82,7 +82,12 @@ export interface StageContextPack {
     failed_checks?: { evidence_ref: string; command_id?: string; exit_code: number; stderr_tail?: string; stdout_tail?: string }[];
   };
   candidate_audit?: {
-    changed_files: { path: string; status: string }[]; write_paths: string[]; forbidden_paths: string[]; diff: string;
+    changed_files: { path: string; status: string }[];
+    changed_files_total: number | null;
+    changed_files_truncated: boolean;
+    diff_truncated: boolean;
+    diff_error?: string;
+    write_paths: string[]; forbidden_paths: string[]; diff: string;
   };
 }
 
@@ -273,8 +278,12 @@ function fitBudget(pack: StageContextPack, maxBytes: number, designNote: string,
   const bytes = () => Buffer.byteLength(JSON.stringify(pack));
   if (bytes() <= maxBytes) return pack;
   if (pack.candidate_audit?.diff) {
-    const target = Math.max(0, Buffer.byteLength(pack.candidate_audit.diff) - (bytes() - maxBytes) - 64);
-    pack.candidate_audit.diff = clipUtf8(pack.candidate_audit.diff, target);
+    const previousBytes = Buffer.byteLength(pack.candidate_audit.diff);
+    const target = Math.max(0, previousBytes - (bytes() - maxBytes) - 64);
+    if (target < previousBytes) {
+      pack.candidate_audit.diff = clipUtf8(pack.candidate_audit.diff, target);
+      pack.candidate_audit.diff_truncated = true;
+    }
   }
   if (bytes() > maxBytes && pack.matched_references?.length) {
     pack.matched_references = pack.matched_references.slice(0, 1).map(ref => ({ ...ref, content: clipUtf8(ref.content, 1_500) }));
@@ -328,18 +337,34 @@ export async function assembleStageContext(options: StageContextOptions): Promis
     const dossier = await buildFailureDossier(options, secrets);
     if (dossier) pack.failure_dossier = dossier;
   } else if (options.stage === 'test') {
-    let changedFiles: { path: string; status: string }[] = [], diffText = '';
-    if (isSha(options.baseSha) && isSha(options.candidateSha) && options.baseSha !== options.candidateSha) {
-      changedFiles = (await gitDiffEntries(options.repo, options.baseSha, options.candidateSha).catch(() => [])).slice(0, 64);
-      diffText = safePromptText(
-        await git(options.repo, ['diff', '--no-ext-diff', '--no-textconv', `${options.baseSha}..${options.candidateSha}`]).catch(() => ''),
-        secrets, 14_000,
-      );
-    }
-    pack.candidate_audit = {
-      changed_files: changedFiles, write_paths: [...options.task.write_paths],
-      forbidden_paths: [...(options.task.forbidden_paths ?? [])], diff: diffText,
+    const { repo, baseSha, candidateSha } = options;
+    const audit: NonNullable<StageContextPack['candidate_audit']> = {
+      changed_files: [], changed_files_total: 0, changed_files_truncated: false, diff_truncated: false,
+      write_paths: [...options.task.write_paths], forbidden_paths: [...(options.task.forbidden_paths ?? [])], diff: '',
     };
+    if (baseSha !== candidateSha) {
+      const errors: string[] = [];
+      try {
+        const entries = await gitDiffEntries(repo, baseSha, candidateSha);
+        audit.changed_files = entries.slice(0, 64);
+        audit.changed_files_total = entries.length;
+        audit.changed_files_truncated = entries.length > 64;
+      } catch {
+        audit.changed_files_total = null;
+        errors.push('git diff --name-status failed');
+      }
+      try {
+        if (!isSha(baseSha) || !isSha(candidateSha)) throw new Error('Invalid diff endpoints');
+        const rawDiff = await git(repo, ['diff', '--no-ext-diff', '--no-textconv', `${baseSha}..${candidateSha}`]);
+        audit.diff = safePromptText(rawDiff, secrets, 14_000);
+        audit.diff_truncated = rawDiff !== audit.diff;
+      } catch {
+        audit.diff_truncated = true;
+        errors.push('git diff failed');
+      }
+      if (errors.length) audit.diff_error = safePromptText(errors.join('; '), secrets, 512);
+    }
+    pack.candidate_audit = audit;
   }
   return fitBudget(pack, options.maxPackBytes ?? MAX_STAGE_PACK_BYTES, designNote, secrets);
 }
