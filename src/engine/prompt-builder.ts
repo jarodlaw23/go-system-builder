@@ -86,7 +86,7 @@ export interface StageContextPack {
   };
 }
 
-function clipUtf8(value: string, limit: number): string {
+export function clipUtf8(value: string, limit: number): string {
   if (limit <= 0) return '';
   if (Buffer.byteLength(value) <= limit) return value;
   let size = 0, out = '';
@@ -98,12 +98,17 @@ function clipUtf8(value: string, limit: number): string {
   return out;
 }
 
-function safePromptText(value: string, secrets: readonly string[], limit?: number): string {
+export function safePromptText(value: string, secrets: readonly string[], limit?: number): string {
   const redacted = redactText(value, secrets).replace(
-    /(?<![\w-])["']?[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*"\[REDACTED\]"/gi,
+    /(?<![\w-])["']?[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\])/gi,
     '[REDACTED]',
   );
-  return limit === undefined ? redacted : clipUtf8(redacted, limit);
+  const clipped = (limit === undefined ? redacted : clipUtf8(redacted, limit)).replace(/[:=]\s*$/, '');
+  const encoded = JSON.stringify(clipped);
+  if (redactText(encoded, secrets) === encoded) return clipped;
+  const fallback = limit === undefined ? '[REDACTED]' : clipUtf8('[REDACTED]', limit);
+  const safe = JSON.stringify(fallback);
+  return redactText(safe, secrets) === safe ? fallback : '';
 }
 
 async function readLocalMarkdown(path: string): Promise<string | undefined> {

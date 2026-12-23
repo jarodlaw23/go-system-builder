@@ -116,6 +116,13 @@ export function transition<T extends WorkflowState>(state: T, to: WorkflowStage,
       (from === 'PausedDesign' && (action !== 'resume' || !options.designApproved))) {
     throw new Error('Design approval required for this transition');
   }
+  if (from === 'PausedDesign' && to === 'ReadyForDev') {
+    next.productFixes = 0;
+    next.testFixes = 0;
+    next.selfFixes = 0;
+    delete next.qa;
+    delete next.passedQaSha;
+  }
   if (from === 'PausedRedline' && (action !== 'resume' || !options.redlineReviewed)) {
     throw new Error('Redline recovery requires an explicit human-reviewed resume');
   }

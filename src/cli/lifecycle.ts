@@ -11,7 +11,7 @@ import { assertDispatcherHost, errorCode, isSafeId, requestLeaseCancellation, re
 import { type DeliveryInput, type DeliveryState, runDelivery, runSnapshot, sessionSummary } from '../engine/runner-delivery.js';
 import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
 import { FileStateStore } from '../engine/store.js';
-import { assertCleanCandidate, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
+import { assertCleanCandidate, isAncestor, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
 import { GitLabHttpError, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertIsolatedWorktree, assertWorktreeCapability, recoverOwnedWorktree } from '../integrations/worktree.js';
 import { clearOrcaDraft, finalizeOrcaRun } from '../integrations/orca.js';
@@ -360,20 +360,39 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     if (command === 'submit' && (saved.recipe.reverify || config.gitlab && saved.recipe.verificationOnly)) {
       throw new Error('Verification-only run. Start a new QA request for a different candidate.');
     }
-    if (state.stage === 'PausedDesign' && resumeStage === 'ReadyForDev') {
-      const manifest = await store.readArtifact(runId, 'delivery-input.json');
-      if (saved.recipe.verificationOnly || (manifest && JSON.parse(manifest).task?.task_mode === 'test_only')) {
-        throw new Error('Verification-only design changed. Start a new QA run with a candidate bound to the revised approval.');
-      }
-    }
     const developer = state.developer ?? saved.recipe.developer ?? (command === 'submit'
       ? { actual_runtime: 'manual', actual_model: 'external', actual_host: hostname() } : undefined);
     const recipe = { ...saved.recipe, candidateSha: values.commit, developer };
-    const { input, actions, settleOrca } = await deliveryRecipe(repo, config, recipe);
     if (state.stage === 'PausedDesign' && resumeStage === 'ReadyForDev') {
-      if (state.specRevision === input.approval.specRevision) throw new Error('A revised approved design is required');
-      input.baseSha = input.approval.specRevision;
-      recipe.baseSha = input.baseSha;
+      const verificationOnly = 'Verification-only design changed. Start a new QA run with a candidate bound to the revised approval.';
+      if (recipe.verificationOnly) throw new Error(verificationOnly);
+      const manifest = await store.readArtifact(runId, 'delivery-input.json');
+      let priorMode: unknown;
+      try { priorMode = JSON.parse(manifest ?? 'null')?.task?.task_mode; } catch { /* Legacy manifest may be unreadable. */ }
+      if (priorMode === 'test_only') throw new Error(verificationOnly);
+      const approved = await backend.assertReady(recipe.planKey);
+      if (approved.task.task_mode === 'test_only') throw new Error(verificationOnly);
+      const newBase = approved.approval.specRevision;
+      if (state.specRevision === newBase) throw new Error('A revised approved design is required');
+
+      const { finalTargetBranch, targetBranch, baseSha, mrIid } = saved.recipe;
+      const stacked = finalTargetBranch && targetBranch && targetBranch !== finalTargetBranch;
+      if (stacked && (!baseSha || !await isAncestor(repo, baseSha, newBase))) {
+        throw new Error('The stack upstream must be merged before resuming a revised design. Merge the upstream branch first or start a new stacked delivery.');
+      }
+      const checks = deriveDeliveryRecipe(config, recipe.planKey, { task: approved.task });
+      recipe.fixedCheckCommands = [...new Set([...(recipe.fixedCheckCommands ?? []), ...(checks.fixedCheckCommands ?? [])])];
+      recipe.supplementCommands = [...new Set([...recipe.supplementCommands, ...checks.supplementCommands])];
+      recipe.baseSha = newBase;
+      if (stacked) {
+        if (backend instanceof GitLabTaskBackend && mrIid) await backend.retargetMergeRequest(mrIid, finalTargetBranch);
+        recipe.targetBranch = finalTargetBranch;
+        recipe.baseBranch = config.gitlab?.base_branch ?? finalTargetBranch;
+      }
+    }
+    const { input, actions, settleOrca } = await deliveryRecipe(repo, config, recipe);
+    if (state.stage === 'PausedDesign' && resumeStage === 'ReadyForDev' && input.approval.specRevision !== recipe.baseSha) {
+      throw new Error('Approved design changed during resume. Resume again with the current approval.');
     }
     const next = await runDelivery({ ...input, runId, resumeStage: resumeStage as DeliveryInput['resumeStage'],
       configHash: config_hash, recipe, redlineReviewed: values['redline-reviewed'] === true }, actions);

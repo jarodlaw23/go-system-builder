@@ -13,7 +13,7 @@ import { clearTaskOverrides } from '../config/overrides.js';
 import { probeQa } from './probe-qa.js';
 import { runDesign } from '../engine/runner-design.js';
 import { routeTest, loadEvidence, type EvidenceRef } from '../engine/router.js';
-import { assembleStageContext } from '../engine/prompt-builder.js';
+import { assembleStageContext, safePromptText } from '../engine/prompt-builder.js';
 import { deliveryClientId, developmentSnapshot, runDelivery, runSnapshot, type DeliveryActions, type DeliveryContext, type DeliveryInput, type DeliveryState } from '../engine/runner-delivery.js';
 import { cancelRemoteIntent, runRemoteIntent, type RemoteIntentRequest, type RemoteIntentTransport, type TestRequest } from '../engine/dispatcher.js';
 import { withLease } from '../engine/lease.js';
@@ -152,9 +152,7 @@ async function restoreOrcaDraft(cwd: string, store: FileStateStore, runId: strin
   await git(cwd, ['reset']);
   const status = await git(cwd, ['status', '--short']);
   const diff = await git(cwd, ['diff', '--stat=4096,4080', 'HEAD']);
-  return redactText(`${status}\n${diff}`, environmentSecrets())
-    .replace(/\b[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*"\[REDACTED\]"/gi, '[REDACTED]')
-    .replace(/[\r\n]+/g, ' ').trim().slice(0, 1024);
+  return safePromptText(`${status} ${diff}`.replace(/[\r\n]+/g, ' ').trim(), environmentSecrets(), 1024);
 }
 const telemetryQueue = new Map<string, Promise<void>>();
 async function recordTelemetry(store: FileStateStore, runId: string, mutate: (data: RunTelemetry) => void): Promise<void> {
@@ -697,7 +695,9 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       repo, cwd: ctx.cwd, stage, task: ctx.task, approval: ctx.approval, baseSha, candidateSha: ctx.candidateSha, runId: ctx.runId, store,
     });
     const secrets = environmentSecrets();
-    let stageDirectives = directives;
+    let stageDirectives = directives as {
+      design_resume?: { conflict_summary?: string }; worktree_wip_summary?: string; allowed_paths?: readonly string[];
+    };
     let previewPaths = allowedPaths;
     const buildJson = () => JSON.stringify({
       stage, task: ctx.task, approval: ctx.approval, request_id: ctx.requestId,
@@ -716,6 +716,24 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
         () => { delete contextPack.matched_references; },
         () => { delete contextPack.compound_solutions; },
         () => { delete contextPack.skill_guide; },
+        () => {
+          const designResume = stageDirectives.design_resume;
+          if (designResume?.conflict_summary) {
+            stageDirectives = { ...stageDirectives, design_resume: { ...designResume,
+              conflict_summary: safePromptText(designResume.conflict_summary, secrets, 500) } };
+          }
+        },
+        () => {
+          if (stageDirectives.design_resume?.conflict_summary !== undefined) {
+            const designResume = { ...stageDirectives.design_resume };
+            delete designResume.conflict_summary;
+            stageDirectives = { ...stageDirectives, design_resume: designResume };
+          }
+        },
+        () => {
+          stageDirectives = { ...stageDirectives };
+          delete stageDirectives.worktree_wip_summary;
+        },
         () => { if (contextPack.design_excerpt) { delete contextPack.design_excerpt; contextPack.design_truncated = true; } },
         () => { delete contextPack.failure_dossier; },
       ]) {
@@ -816,6 +834,20 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
       type: 'workflow', text: `[stage:${stage}] ${recipe.planKey} · ${modelTag}`,
       runtime: prof ? config.runtimes[prof.runtime]?.kind : undefined, model: prof?.model,
     });
+    const designResume = stage === 'develop' ? ctx.designResume : undefined;
+    if (designResume) {
+      const outcome = {
+        applied: '上一轮候选改动已继承',
+        none: '没有待继承的改动',
+        conflict: '继承冲突，已回退到干净的新基线',
+        skipped_design_touch: '旧候选触及设计文件，已使用干净的新基线',
+      }[designResume.status];
+      await store.appendTranscript(ctx.runId, { type: 'workflow', text: `[design-resume] ${outcome}` });
+      const draft = await readJsonArtifact<OrcaDraft>(store, ctx.runId, 'orca-draft.json');
+      if (draft?.baseSha && draft.baseSha !== ctx.candidateSha) {
+        await ctx.lease.fenced(() => clearOrcaDraft(repo, store, ctx.runId));
+      }
+    }
     const bridge = getOrca(ctx.runId);
     await bridge.onRunStart({ devLabel: modelTag, taskBranch: taskBranchForOrca(), baseSha: ctx.candidateSha, issueRef, mrRef: mrRef() });
     await bridge.onWorktreeActive(ctx.cwd, stage === 'fix' ? 'fix' : 'dev', modelTag, issueRef, mrRef());
@@ -830,11 +862,19 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     const { body, identity } = await invoke(ctx, profile, stage, {
       instructions: 'Modify only the allowed paths. Follow approval.designRef (Read full file if context_pack.design_truncated), context_pack.design_excerpt, skill_guide, matched_references, and compound_solutions. Never modify task.forbidden_paths.' +
         (stage === 'fix' ? ' Resolve every issue in context_pack.failure_dossier at root cause without weakening assertions.' : '') +
+        (designResume ? designResume.carriedOver
+          ? ' 工作区已继承上一轮候选的未提交改动。请对照最新批准的 approval.designRef 与 directives.design_resume.conflict_summary 做最小增量调整，保留仍符合新设计的代码。若继承文件已移出 allowed_paths 或进入 forbidden_paths，先将其还原至 HEAD。'
+          : ' 继承状态见 directives.design_resume.status。请参照最新批准的 approval.designRef 与 directives.design_resume.conflict_summary，从新基线草稿实现修订设计。' : '') +
         ' Return a JSON object with completed:true and optional handoff, an object with short natural Chinese fields: summary (include root cause for a fix), behavior, limitations and retest (steps and expected outcome). Distinguish simulated checks, real integrations and deployed tests. A legacy handoff string is also accepted. Exclude transcripts, credentials, local paths and GitLab commands. Do not commit or publish.',
       failure_kind: failureKind,
       ...(failureKind === 'test_defect' ? { constraint: 'Only authorized test files and fixtures. Never edit production code.' } : {}),
       allowed_paths: paths, forbidden_paths: ctx.task.forbidden_paths ?? [],
       human_interventions: ctx.humanInterventions, worktree_wip_summary: restoredSummary ?? ctx.worktreeWipSummary,
+      ...(designResume ? { design_resume: {
+        prior_candidate_sha: designResume.priorCandidateSha, prior_base_sha: designResume.priorBaseSha,
+        prior_spec_revision: designResume.priorSpecRevision, carried_over: designResume.carriedOver,
+        status: designResume.status, conflict_summary: designResume.conflictSummary,
+      } } : {}),
     }, paths);
     ctx.signal?.throwIfAborted();
     if (stage === 'fix' && body?.completed === false && typeof body.blocked_reason === 'string' && body.blocked_reason.trim()) {
@@ -854,7 +894,9 @@ export async function deliveryRecipe(repo: string, config: AgentConfig, recipe: 
     }
     const handoff = businessHandoff(body.handoff);
     // Even a legacy completed-only reply records which edit must be published on resume.
-    await ctx.lease.fenced(() => store.writeArtifact(ctx.runId, `edit-handoff-${sha}.json`, JSON.stringify({ candidateSha: sha, stage, previousSha: ctx.candidateSha, handoff })));
+    await ctx.lease.fenced(() => store.writeArtifact(ctx.runId, `edit-handoff-${sha}.json`, JSON.stringify({
+      candidateSha: sha, stage, previousSha: designResume?.priorCandidateSha ?? ctx.candidateSha, handoff,
+    })));
     if (sha !== ctx.candidateSha) await clearOrcaDraft(repo, store, ctx.runId);
     await bridge.syncWorktreeHead(sha);
     return identity;

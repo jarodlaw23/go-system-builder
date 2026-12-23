@@ -345,13 +345,19 @@ stateDiagram-v2
     AwaitingMerge --> StaticGating: 检测到 MR 新 Push（旧 QA 标 stale 失效）
     AwaitingMerge --> Done: 合前核对 HEAD==passed_qa_sha 后人工合并 MR
 
-    PausedDesign --> ReadyForDev: 设计修订重新 approve 更新基线后 resume
+    PausedDesign --> ReadyForDev: 修订审批后锁定新基线并重置返修预算
     PausedRedline --> StaticGating: 人工恢复测试或补设计归因后 resume
     Paused --> StaticGating: 人工接管 submit 注入新SHA续跑
     Paused --> SelfChecking: 仅当 paused_from==SelfChecking 且环境恢复后 resume
     Paused --> Testing: 仅当 paused_from==Testing 且环境恢复后 resume
     Paused --> Cancelled: cancel 释放资源
 ```
+
+设计冲突后的续跑仍使用原运行 ID。重新审批后，`resume` 以新设计提交为代码基线，合并新旧验收检查清单，并清除旧 QA 结论和三个返修计数。堆叠交付必须确认上游基线已进入新设计提交，再同步切换目标分支。验证专用交付须以绑定新版审批的候选发起新一轮 QA。
+
+执行层先保存旧候选和脱敏冲突摘要，再写入新基线配置和 `ReadyForDev` 状态。首次开发以该基线检出隔离工作树，通过 Git 三方合并或经预检的二进制补丁恢复旧候选差异。冲突时从干净的新基线继续，旧候选触及设计文件或 Git 子模块时也走干净基线。继承差异和冲突摘要随开发提示词交接，提交后的返修使用本轮上下文。
+
+静态门禁审查从新基线到新候选的完整差异，覆盖继承文件、设计文档、写入授权和测试红线。开发自测、候选差异审计和交接记录共用同一新基线，独立 QA 在单独工作树中核验新候选 SHA 和新版验收证据。GitLab 的 `StaticGating` 与 `SelfChecking` 恢复可用开发交接识别远端旧候选，修订后停在 `Developing` 或 `PausedRedline` 时仍受原有远端候选绑定约束。
 
 ---
 

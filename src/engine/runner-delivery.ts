@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { redactText, environmentSecrets } from '../adapters/process-tree.js';
 import { validateBuildChecks, validateContract } from '../contracts/validator.js';
 import { safeExecutionId, type BuildChecks, type ExecutionResult } from '../executors/interface.js';
-import { assertCleanCandidate, assertDescendant, git, gitDiffEntries, headSha, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
+import { assertCleanCandidate, assertDescendant, carryOverDeltaToWorktree, git, gitDiffEntries, headSha, isSha, pinCandidate, resolveCommit, type CarryOverResult } from '../integrations/git.js';
 import { LocalTaskBackend, type DesignApproval, type TaskSpec, type TaskBackend } from '../integrations/task-backend.js';
 import { recoverOwnedWorktree, withWorktree } from '../integrations/worktree.js';
 import {
@@ -13,11 +13,17 @@ import {
 } from './gates.js';
 import { FileStateStore } from './store.js';
 import { ManualPause, withCancellation, withLease, type Lease } from './lease.js';
+import { safePromptText } from './prompt-builder.js';
 import { isEditableStage, isPauseSource, transition, type PauseSource, type WorkflowStage } from './state-machine.js';
 
 export type FixKind = 'product_defect' | 'test_defect';
 export type DeliveryStage = WorkflowStage;
 export type AgentIdentity = { actual_runtime: string; actual_model: string; actual_host: string };
+type DesignResumeStatus = CarryOverResult['status'];
+type DesignResumeRecord = {
+  oldBaseSha?: string; oldCandidateSha: string; oldSpecRevision: string; newBaseSha: string;
+  conflictSummary?: string; status?: DesignResumeStatus;
+};
 export type DeliveryContext = {
   cwd: string; candidateSha: string; requestId: string; task: TaskSpec;
   approval: DesignApproval; signal?: AbortSignal;
@@ -25,6 +31,10 @@ export type DeliveryContext = {
   failureKind?: FixKind | 'self_check'; retryFromRequestId?: string;
   qaRepairAttempt?: number;
   humanInterventions?: string[]; worktreeWipSummary?: string;
+  designResume?: {
+    priorCandidateSha: string; priorBaseSha?: string; priorSpecRevision: string;
+    carriedOver: boolean; status: DesignResumeStatus; conflictSummary?: string;
+  };
   recordSession?(runtime: string, sessionId: string): Promise<void>;
 };
 type EvidenceProducer = 'ci_fixed' | 'qa_supplement';
@@ -202,6 +212,25 @@ function receiptOutput(result: ExecutionResult): string {
 
 function safeLine(value: string): string {
   return redactText(value, environmentSecrets()).replace(/[\r\n]+/g, ' ').slice(0, 1024);
+}
+
+function parseArtifact<T>(body: string | undefined): Partial<T> {
+  try {
+    const value = JSON.parse(body ?? '{}');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch { return {}; }
+}
+
+function readDesignResume(body: string | undefined): DesignResumeRecord | undefined {
+  const record = parseArtifact<DesignResumeRecord>(body);
+  const { oldBaseSha, oldCandidateSha, oldSpecRevision, newBaseSha, conflictSummary, status } = record;
+  if (!oldCandidateSha || !isSha(oldCandidateSha) || !oldSpecRevision || !isSha(oldSpecRevision) ||
+      !newBaseSha || !isSha(newBaseSha)) return undefined;
+  return {
+    oldBaseSha: oldBaseSha && isSha(oldBaseSha) ? oldBaseSha : undefined, oldCandidateSha, oldSpecRevision, newBaseSha,
+    conflictSummary: typeof conflictSummary === 'string' ? safePromptText(conflictSummary, environmentSecrets(), 2_000) : undefined,
+    status: status && ['applied', 'none', 'conflict', 'skipped_design_touch'].includes(status) ? status : undefined,
+  };
 }
 
 function reviewedManifestChange(old: string | undefined, manifest: string): boolean {
@@ -418,8 +447,8 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     state.scopeKind = kind;
     if (committed) {
       state.consumedInterventionIds = [...(state.consumedInterventionIds ?? []), ...pendingIds];
-      delete state.worktreePreserved;
     }
+    if (stage === 'StaticGating' || stage === 'PausedDesign') delete state.worktreePreserved;
     state.history.push(state.stage);
     await lease.fenced(async () => {
       if (storedCandidate !== state.candidateSha) {
@@ -440,12 +469,41 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   }
   const revisedDesign = previous?.stage === 'PausedDesign' && resume === 'ReadyForDev';
   const redlineResume = previous?.stage === 'PausedRedline' && resume === 'StaticGating' && input.candidateSha === undefined;
-  const reuseDraft = Boolean(previous?.worktreePreserved && input.candidateSha === undefined);
+  const reuseDraft = Boolean(previous?.worktreePreserved && input.candidateSha === undefined && !revisedDesign);
+  let designResume = resume === 'ReadyForDev' || resume === 'Developing'
+    ? readDesignResume(await store.readArtifact(runId, 'design-resume.json')) : undefined;
+  const persistManifest = async () => {
+    await artifact('delivery-input.json', manifest);
+    if (input.recipe) await artifact('local-recipe.json', JSON.stringify({ recipe: input.recipe, configHash: input.configHash }));
+  };
   if (previous) {
     const old = await store.readArtifact(runId, 'delivery-input.json');
-    if (revisedDesign && previous.specRevision === approval.specRevision) {
-      throw new Error('Resume from a design conflict requires a newly approved revision');
+    if (revisedDesign) {
+      const prior = parseArtifact<{ base: string; approval: DesignApproval; task: TaskSpec }>(old);
+      if (task.task_mode === 'test_only' || prior.task?.task_mode === 'test_only') {
+        throw new Error('Verification-only design changed. Start a new QA run with a candidate bound to the revised approval.');
+      }
+      if (!previous.specRevision || previous.specRevision === approval.specRevision || base !== approval.specRevision) {
+        throw new Error('Resume from a design conflict requires a newly approved revision as the base');
+      }
+      // On replay the manifest may already describe the revised design. Keep the journal
+      // tied to the old paused candidate and spec, including its original base.
+      if (designResume?.oldCandidateSha !== previous.candidateSha || designResume.oldSpecRevision !== previous.specRevision) {
+        const note = await store.readArtifact(runId, 'design-conflict.md');
+        const result = note === undefined
+          ? parseArtifact<QaResult>(await store.readArtifact(runId, 'result.json')) : undefined;
+        const summary = note ?? (result && 'failure_kind' in result && result.failure_kind === 'design_defect' &&
+          result.tested_commit === previous.candidateSha && (!previous.requestId || result.request_id === previous.requestId)
+          ? result.summary : undefined);
+        designResume = {
+          oldBaseSha: prior.base && isSha(prior.base) && prior.approval?.specRevision !== approval.specRevision ? prior.base : undefined,
+          oldCandidateSha: previous.candidateSha, oldSpecRevision: previous.specRevision, newBaseSha: base,
+          conflictSummary: typeof summary === 'string' ? safePromptText(summary, environmentSecrets(), 2_000) : undefined,
+        };
+      }
+      designResume = { ...designResume, newBaseSha: base, status: undefined };
     }
+    if (designResume?.newBaseSha !== base) designResume = undefined;
     const reviewedUpdate = old !== manifest && redlineResume && input.redlineReviewed === true &&
       reviewedManifestChange(old, manifest);
     if (old !== manifest && !revisedDesign && !reviewedUpdate) {
@@ -456,10 +514,18 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     }
     if (input.candidateSha !== undefined) await assertDescendant(repo, base, input.candidateSha);
     if (!reuseDraft) await recoverOwnedWorktree(repo, runId, previous.candidateSha,
-      previous.worktreePreserved ? { submittedSha: input.candidateSha } : undefined);
+      resume === 'ReadyForDev' && !revisedDesign ? { submittedSha: base }
+        : previous.worktreePreserved ? { submittedSha: input.candidateSha } : undefined);
     if (!reuseDraft) delete state.worktreePreserved;
     await recoverOwnedWorktree(repo, qaId, previous.candidateSha);
     if (reviewedUpdate) await artifact('delivery-input.json', manifest);
+    if (revisedDesign) {
+      gateBase = base;
+      kind = 'development';
+      editKind = undefined;
+      await artifact('design-resume.json', JSON.stringify(designResume));
+      await persistManifest();
+    }
     state.exitCode = 0;
     state.reason = undefined;
     state.pausedFrom = undefined;
@@ -493,10 +559,9 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         redlineReviewed: input.redlineReviewed === true });
     }
   }
-  if (!previous || revisedDesign) {
-    await artifact('delivery-input.json', manifest);
-    if (input.recipe) await artifact('local-recipe.json', JSON.stringify({ recipe: input.recipe, configHash: input.configHash }));
-    if (!previous && input.overrideSnapshot) await artifact('override.json', JSON.stringify(input.overrideSnapshot, null, 2) + '\n');
+  if (!previous) {
+    await persistManifest();
+    if (input.overrideSnapshot) await artifact('override.json', JSON.stringify(input.overrideSnapshot, null, 2) + '\n');
   }
   const pause = async (error: unknown, qa: 'blocked' | 'inconclusive' = 'blocked') => {
     if (!isPauseSource(state.stage)) throw error;
@@ -510,14 +575,20 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   const start = resume === 'ReadyForDev' ? base : input.candidateSha ?? previous?.candidateSha ?? base;
   await assertDescendant(repo, base, start);
   if (!previous && input.recoverUnstarted) await recoverOwnedWorktree(repo, runId, start);
+  let inheritedSummary: string | undefined;
   await withWorktree(repo, runId, start, async cwd => {
-    const editContext = async () => {
+    const editContext = async (worktreeWipSummary?: string) => {
       signal?.throwIfAborted();
       const notes = (await store.readInterventions(runId)).filter(note => !state.consumedInterventionIds?.includes(note.id));
       pendingIds = notes.map(note => note.id);
-      return { ...context(cwd), humanInterventions: notes.map(note => promptNote(note.message)),
-        worktreeWipSummary: state.worktreePreserved ? promptNote(safeLine((await git(cwd, ['status', '--short'])) +
-          '\n' + (await git(cwd, ['diff', '--stat=4096,4080', 'HEAD'])))) : undefined };
+      if (worktreeWipSummary === undefined && state.worktreePreserved) {
+        const status = await git(cwd, ['status', '--short']);
+        if (status) {
+          const diff = await git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--stat=4096,4080', 'HEAD']);
+          worktreeWipSummary = safePromptText(status + '\n' + diff, environmentSecrets(), 1024);
+        }
+      }
+      return { ...context(cwd), humanInterventions: notes.map(note => promptNote(note.message)), worktreeWipSummary };
     };
     const fix = async (failure: FixKind | 'self_check') => {
       if (!actions.fix) throw new Error('No authorized fix action');
@@ -535,7 +606,16 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       if (pendingSha === gateBase) throw new Error('Fix must produce a new candidate SHA');
     };
     const develop = async () => {
-      developer = await actions.develop(await editContext());
+      const ctx = await editContext(inheritedSummary);
+      if (designResume) {
+        const status = designResume.status ?? 'none';
+        ctx.designResume = {
+          priorCandidateSha: designResume.oldCandidateSha, priorBaseSha: designResume.oldBaseSha,
+          priorSpecRevision: designResume.oldSpecRevision, carriedOver: status === 'applied', status,
+          conflictSummary: designResume.conflictSummary,
+        };
+      }
+      developer = await actions.develop(ctx);
       pendingSha = await headSha(cwd);
     };
     if (!previous && input.candidateSha) {
@@ -543,6 +623,15 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       await mark('StaticGating', task.task_mode === 'test_only' && start === base
         ? { action: 'resume' } : { action: 'submit', candidateSha: start });
     } else if (!previous || resume === 'ReadyForDev') {
+      if (designResume) {
+        const result = designResume.oldBaseSha ? await carryOverDeltaToWorktree(repo, cwd, {
+          ...designResume, oldBaseSha: designResume.oldBaseSha, designFile: approval.designRef, signal,
+        }) : { status: 'none' as const };
+        designResume.status = result.status;
+        if (result.status === 'applied') inheritedSummary = safePromptText(result.summary, environmentSecrets(), 2_000);
+        await artifact('design-resume.json', JSON.stringify(designResume));
+        state.worktreePreserved = true;
+      }
       state.candidateSha = start;
       gateBase = base;
       kind = 'development';
@@ -564,6 +653,11 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       if (!resumingQa && continueAt !== 'SelfChecking') {
         if (state.history.at(-1) !== 'StaticGating' || pendingSha) await mark('StaticGating', { candidateSha: pendingSha });
         pendingSha = undefined;
+        if (designResume) {
+          designResume = undefined;
+          inheritedSummary = undefined;
+          await artifact('design-resume.json', '{}');
+        }
         signal?.throwIfAborted();
         try {
           await Promise.all([assertCleanCandidate(cwd, state.candidateSha),

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { environmentSecrets, processEnvironment, redactText } from '../adapters/process-tree.js';
@@ -6,6 +6,11 @@ import { environmentSecrets, processEnvironment, redactText } from '../adapters/
 const exec = promisify(execFile);
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
+const gitPrefix = [
+  '--no-pager', '-c', `core.hooksPath=${nullDevice}`, '-c', 'core.fsmonitor=false',
+  '-c', 'core.quotePath=false',
+];
+const maxGitOutput = 16 * 1024 * 1024;
 export const isSha = (value: string): boolean => /^[a-f0-9]{40}$/.test(value) && value.length === 40;
 
 function safeGitEnv(allowProtocol = ''): NodeJS.ProcessEnv {
@@ -24,28 +29,35 @@ function safeGitEnv(allowProtocol = ''): NodeJS.ProcessEnv {
   };
 }
 
-async function execGit(
-  repo: string, args: readonly string[], options?: { signal?: AbortSignal; allowProtocol?: string; timeoutMs?: number },
-): Promise<string> {
-  const prefix = [
-    '--no-pager', '-c', `core.hooksPath=${nullDevice}`, '-c', 'core.fsmonitor=false',
-    '-c', 'core.quotePath=false',
-  ];
-  let stdout: Buffer;
+type GitOptions = { signal?: AbortSignal; allowProtocol?: string; timeoutMs?: number };
+
+class GitCommandError extends Error {
+  constructor(operation: string, readonly code: number | string | undefined, details = '', signal?: string) {
+    const summary = redactText(details, environmentSecrets()).slice(0, 4096);
+    super(`Git ${operation} failed (${code ?? signal ?? 'unknown'})${summary ? ': ' + summary : ''}`);
+  }
+}
+
+async function execGitBuffer(repo: string, args: readonly string[], options?: GitOptions): Promise<Buffer> {
   try {
-    ({ stdout } = await exec('git', [...prefix, ...args], {
+    const { stdout } = await exec('git', [...gitPrefix, ...args], {
       cwd: repo, shell: false, env: safeGitEnv(options?.allowProtocol ?? ''), encoding: 'buffer',
-      windowsHide: true, timeout: options?.timeoutMs ?? 30_000, maxBuffer: 16 * 1024 * 1024, signal: options?.signal,
-    }));
+      windowsHide: true, timeout: options?.timeoutMs ?? 30_000, maxBuffer: maxGitOutput, signal: options?.signal,
+    });
+    return stdout;
   } catch (error) {
+    options?.signal?.throwIfAborted();
     const failure = error as { stdout?: Buffer; stderr?: Buffer; code?: number | string; signal?: string };
     // Porcelain puts the non-fast-forward status on stdout.
     const rejected = args[0] === 'push' &&
       /^!\t[^\r\n\t]+\t\[rejected\] \((non-fast-forward|fetch first)\)$/m.exec(failure.stdout?.toString('utf8') ?? '');
     const details = [failure.stderr?.toString('utf8').trim(), rejected && rejected[1]].filter(Boolean).join('\n');
-    const summary = redactText(details, environmentSecrets()).slice(0, 4096);
-    throw new Error(`Git ${args[0] ?? 'operation'} failed (${failure.code ?? failure.signal ?? 'unknown'})${summary ? ': ' + summary : ''}`);
+    throw new GitCommandError(args[0] ?? 'operation', failure.code, details, failure.signal);
   }
+}
+
+async function execGit(repo: string, args: readonly string[], options?: GitOptions): Promise<string> {
+  const stdout = await execGitBuffer(repo, args, options);
   try {
     return utf8.decode(stdout);
   } catch {
@@ -219,6 +231,21 @@ export async function assertDescendant(repo: string, base: string, head: string)
   await git(repo, ['merge-base', '--is-ancestor', from, to]);
 }
 
+const exitedWith = (error: unknown, code: number | string) => error instanceof GitCommandError && error.code === code;
+
+export async function isAncestor(repo: string, ancestor: string, descendant: string,
+  options?: { signal?: AbortSignal }): Promise<boolean> {
+  options?.signal?.throwIfAborted();
+  const [from, to] = await Promise.all([commitArg(repo, ancestor), commitArg(repo, descendant)]);
+  try {
+    await git(repo, ['merge-base', '--is-ancestor', from, to], options);
+    return true;
+  } catch (error) {
+    if (!options?.signal?.aborted && exitedWith(error, 1)) return false;
+    throw error;
+  }
+}
+
 export async function assertCleanWorktree(repo: string): Promise<void> {
   const status = await git(repo, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
   if (status !== '') throw new Error('Candidate worktree contains uncommitted changes');
@@ -241,10 +268,10 @@ async function commitArg(repo: string, ref: string): Promise<string> {
 
 export interface GitDiffEntry { status: string; path: string }
 
-export async function gitDiffEntries(repo: string, base: string, head: string): Promise<GitDiffEntry[]> {
+export async function gitDiffEntries(repo: string, base: string, head: string, options?: { signal?: AbortSignal }): Promise<GitDiffEntry[]> {
   const [from, to] = await Promise.all([commitArg(repo, base), commitArg(repo, head)]);
   const output = await git(repo, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames',
-    '--ignore-submodules=none', '--name-status', '-z', from, to, '--']);
+    '--ignore-submodules=none', '--no-relative', '--name-status', '-z', from, to, '--'], options);
   if (!output) return [];
   const parts = output.split('\0');
   if (parts.pop() !== '' || parts.length % 2 !== 0) throw new Error('Invalid Git name-status response');
@@ -262,6 +289,126 @@ function expectProjectPath(path: string): void {
   if (!path || /[\\\x00]/.test(path) || path.split('/').some(part => part === '' || part === '..' || part === '.')) {
     throw new Error('Expected a repository-relative path');
   }
+}
+
+function applyPatch(cwd: string, patch: Buffer, args: readonly string[], signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', [...gitPrefix, '-c', 'apply.ignoreWhitespace=no',
+      'apply', '--whitespace=nowarn', ...args, '-'], {
+      cwd, env: safeGitEnv(), stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, signal,
+    });
+    let failure: Error | undefined;
+    child.on('error', error => { failure = error; });
+    // A rejected patch may terminate the reader while the input is still being written.
+    child.stdin.on('error', () => {});
+    const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+    child.on('close', (code, killedBy) => {
+      clearTimeout(timer);
+      if (failure) reject(failure);
+      else if (code === 0) resolve();
+      else reject(new GitCommandError('apply', code ?? undefined, '', killedBy ?? undefined));
+    });
+    child.stdin.end(patch);
+  });
+}
+
+export type CarryOverResult =
+  | { status: 'none' | 'conflict' | 'skipped_design_touch' }
+  | { status: 'applied'; summary: string };
+
+export async function carryOverDeltaToWorktree(repo: string, cwd: string, {
+  oldBaseSha, oldCandidateSha, newBaseSha, designFile, signal,
+}: {
+  oldBaseSha: string; oldCandidateSha: string; newBaseSha: string; designFile?: string; signal?: AbortSignal;
+}): Promise<CarryOverResult> {
+  if (designFile !== undefined) {
+    designFile = designFile.split('#', 1)[0]!.replace(/^(?:\.\/)+/, '');
+    expectProjectPath(designFile);
+  }
+  const options = { signal };
+  if (![oldBaseSha, oldCandidateSha, newBaseSha].every(isSha) || oldBaseSha === oldCandidateSha ||
+      !await isAncestor(repo, oldBaseSha, oldCandidateSha, options)) return { status: 'none' };
+
+  const changes = await gitDiffEntries(repo, oldBaseSha, oldCandidateSha, options);
+  if (!changes.length) return { status: 'none' };
+  if (changes.some(({ path }) => path === designFile)) return { status: 'skipped_design_touch' };
+  const diff = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '--no-relative', '--no-color'];
+  const range = [oldBaseSha + '^{commit}', oldCandidateSha + '^{commit}', '--'];
+  const hasGitlink = async (revisions: readonly string[]) => {
+    const raw = await git(repo, [...diff, '--raw', '-z', ...revisions], options);
+    return raw.split('\0').some((field, index) => index % 2 === 0 && /^:(?:160000 \d{6}|\d{6} 160000) /.test(field));
+  };
+  if (await hasGitlink(range)) return { status: 'conflict' };
+  await assertCleanCandidate(cwd, newBaseSha);
+
+  let materialize: () => Promise<unknown>;
+  if (await isAncestor(repo, oldBaseSha, newBaseSha, options)) {
+    let output: string;
+    try {
+      output = await git(repo, ['merge-tree', '--write-tree', '--no-messages',
+        newBaseSha + '^{commit}', oldCandidateSha + '^{commit}'], options);
+    } catch (error) {
+      if (!signal?.aborted && exitedWith(error, 1)) return { status: 'conflict' };
+      throw error;
+    }
+    const tree = output.split('\n', 1)[0]!;
+    if (!isSha(tree)) throw new Error('Invalid merge-tree result');
+    if (await hasGitlink([newBaseSha + '^{tree}', tree, '--'])) return { status: 'conflict' };
+    materialize = async () => {
+      signal?.throwIfAborted();
+      await git(cwd, ['read-tree', '--reset', '-u', tree]);
+    };
+  } else {
+    let patch: Buffer;
+    try {
+      patch = await execGitBuffer(repo, ['-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false',
+        '-c', 'diff.relative=false', ...diff, '--binary', '--full-index', '--unified=3', '--inter-hunk-context=0',
+        '--src-prefix=a/', '--dst-prefix=b/', ...range], options);
+    } catch (error) {
+      if (!signal?.aborted && exitedWith(error, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')) return { status: 'conflict' };
+      throw error;
+    }
+    if (!patch.length) return { status: 'none' };
+    try {
+      await applyPatch(cwd, patch, ['--index', '--check'], signal);
+    } catch (error) {
+      if (signal?.aborted || !exitedWith(error, 1)) throw error;
+      try {
+        await applyPatch(cwd, patch, ['--index', '--check', '--reverse'], signal);
+        return { status: 'none' };
+      } catch (reverseError) {
+        if (!signal?.aborted && exitedWith(reverseError, 1)) return { status: 'conflict' };
+        throw reverseError;
+      }
+    }
+    materialize = () => applyPatch(cwd, patch, ['--index'], signal);
+  }
+
+  const rollback = async () => {
+    await git(cwd, ['reset', '--hard', newBaseSha]);
+    await git(cwd, ['clean', '-fd']);
+  };
+  try {
+    await materialize();
+    signal?.throwIfAborted();
+    if (await headSha(cwd) !== newBaseSha) throw new Error('Carryover changed the worktree HEAD');
+    // Leave the delta unstaged. Intent-to-add retains newly inherited files even
+    // when the revised baseline ignores their names.
+    await git(cwd, ['reset', '--mixed', '--intent-to-add']);
+    const status = ['status', '--porcelain=v1', '--untracked-files=all'];
+    if (!await git(cwd, [...status, '-z'], options)) return { status: 'none' };
+    if (!designFile || !await git(cwd, [...status, '--', `:(literal)${designFile}`], options)) {
+      const summary = (await git(cwd, ['status', '--short'], options)) +
+        '\n' + (await git(cwd, [...diff, '--stat=4096,4080', 'HEAD'], options));
+      return { status: 'applied', summary };
+    }
+  } catch (error) {
+    await rollback();
+    throw error;
+  }
+  await rollback();
+  return { status: 'conflict' };
 }
 
 export async function fileAt(repo: string, ref: string, path: string): Promise<string | undefined> {
