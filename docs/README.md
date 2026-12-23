@@ -9,7 +9,7 @@
 | `docs/guides/`（说明书与教程） | 新接入同事、项目维护人、日常使用者 | [5 分钟上手教程](guides/getting-started.md) · [Orca Bot 日常使用说明书](guides/orca-bot-playbook.md) · [老项目迁移手册](guides/migration-from-legacy.md) · [进阶与底层参考手册](guides/advanced-reference.md) |
 | `docs/architecture/`（现行架构） | 框架维护人、架构审查 | [通用多 Agent 框架架构蓝图](architecture/framework-blueprint.md) |
 | `docs/decisions/`（架构决策 ADR） | 框架维护人、设计追溯 | [ADR-001 核心决策](decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](decisions/ADR-002-ux-and-runtime-evolutions.md) |
-| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.22` 与 UI 专题版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
+| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.23` 与 UI 专题版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
 
 ---
 
@@ -17,6 +17,7 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
+| `fw-v0.4.20-rc.1` 增量（`FW-0423`，`c3c3cec`） | `PausedDesign` 修订设计后原地增量继承旧候选改动、统一 `newBaseSha` 闭包、重置返修预算与堆叠防分裂 | 沿用既有状态机与静态门禁，新增纯内存 `merge-tree` / 二进制补丁预检继承、`design-resume.json` 崩溃恢复日志与 `directives.design_resume` 透传 | [设计与验收](plans/fw-v0.4.23.md) · 本地候选 |
 | `fw-v0.4.20-rc.1` 增量（`FW-0422`，`b387c8b`） | QA 回执与请求 ID 轻微抄写容错、开发暂停后人工 `submit` 兜底、Orca 超时/闪断草稿快照抢救与阶段总耗时预算封顶 | 沿用既有状态机与验真门禁，新增 `refs/agent-workflow/drafts/<runId>` 与 `orca-draft.json` 草稿恢复及预算共享 | [设计与验收](plans/fw-v0.4.22.md) · 本地候选 |
 | `fw-v0.4.20-rc.1` 增量（`FW-UI-EXAMPLES`，`f67a93e`） | 中文绘制意图路由补全（画名册/画工作台等且排除架构图/时序图/数据流图）与项目已认可视觉样板/`docs/design/ui.md` 优先核查 | 扩展 Design Router 意图匹配与 UI 参考指引，保持原有上下文预算与零新增托管文件 | [设计与验收](plans/ui-design-patterns.md) · 本地候选 |
 | `fw-v0.4.20-rc.1` 增量（`FW-UI-CONTEXT`，`1ea2c0d`） | UI 视觉复验与组件复用指导纳入设计/开发/QA 分层预算，重要页面按批准验收复看桌面与窄屏渲染 | 扩展参考预算分配（UI 与风险共享 6,000 字节、单篇上限 2,500 字节），不改状态机与门禁 | [设计与验收](plans/ui-design-quality.md) · 本地候选 |
