@@ -266,7 +266,8 @@
                 "type": "string", "maxLength": 256,
                 "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$(?![\\s\\S])"
               },
-              "level": { "enum": [1, 2, 3] }
+              "level": { "enum": [1, 2, 3] },
+              "always_load": { "type": "boolean" }
             }
           }
         }

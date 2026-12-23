@@ -23,7 +23,7 @@ import { SSHExecutor } from '../executors/ssh.js';
 import { GitLabClient, type GitLabConfig } from '../integrations/gitlab.js';
 import { assertWorktreeCapability, hasGitMarker } from '../integrations/worktree.js';
 import type { FileOutResult, RuntimeSpec, WorkflowTask } from '../types/index.js';
-import { frameworkVersion, initProject, inspectProjectSources, setupGlobal, syncOrcaBotSoul } from './init.js';
+import { detectStackSuggestions, frameworkVersion, initProject, inspectProjectSources, setupGlobal, syncOrcaBotSoul } from './init.js';
 import { formatLegacyDoctorWarning, inspectLegacy, migrateCli } from './migrate.js';
 import { remoteCheck, runWorkflowCommand } from './workflows.js';
 import { gitlabCli } from './gitlab.js';
@@ -50,6 +50,7 @@ agent-workflow dispatch --once [--probe-qa] [--plan-key KEY | --recipe FILE] [--
 agent-workflow run test --request FILE [--plan-key KEY | --recipe FILE]
 agent-workflow status|resume|pause|cancel --run ID
 agent-workflow runs [--project DIR] [--limit N] [--json]
+agent-workflow gc [--project DIR] [--json]
 agent-workflow logs --run ID [-f|--follow] [--raw]
 agent-workflow steer --run ID (--message TEXT | --file PATH)
 agent-workflow run design|delivery [--probe-qa] [--request FILE | --plan-key KEY] [--project DIR]
@@ -420,7 +421,7 @@ async function main([command, ...argv]: string[]): Promise<number> {
     console.log(usage);
     return 0;
   }
-  if (['runs', 'logs', 'steer'].includes(command)) return ops(command, argv);
+  if (['runs', 'logs', 'steer', 'gc'].includes(command)) return ops(command, argv);
   if (command === 'role') return roleCli(argv);
   if (command === 'gitlab') return gitlabCli(argv);
   if (['approve', 'submit', 'dispatch', 'status', 'resume', 'pause', 'cancel', 'reverify'].includes(command)) {
@@ -476,6 +477,9 @@ async function main([command, ...argv]: string[]): Promise<number> {
       if (legacy.hasLegacy) {
         console.log(`Warning: detected legacy loop-harness remnants. Run: agent-workflow migrate --cleanup-legacy --project ${positionals[0]} --dry-run (review before --apply).`);
       }
+    }
+    if (command === 'init' && values.minimal) {
+      for (const suggestion of await detectStackSuggestions(positionals[0]!)) console.log(suggestion);
     }
     return 0;
   }

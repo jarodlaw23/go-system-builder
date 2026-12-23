@@ -33,7 +33,7 @@ async function ensureDirectory(path: string): Promise<void> {
   if (!(await lstat(path)).isDirectory()) throw new Error('Unsafe lease directory');
 }
 
-async function currentOwner(path: string): Promise<{ owner: Owner; file: string } | undefined> {
+async function currentOwner(path: string, strict = false): Promise<{ owner: Owner; file: string } | undefined> {
   try {
     if (!(await lstat(path)).isDirectory()) throw new Error('Unsafe lease path');
     const names = await readdir(path);
@@ -46,7 +46,8 @@ async function currentOwner(path: string): Promise<{ owner: Owner; file: string 
     try {
       const stat = await handle.stat();
       if (!stat.isFile() || stat.size > 4096) throw new Error('Invalid lease owner record');
-      const owner = JSON.parse(await handle.readFile('utf8')) as Owner;
+      const content = strict ? new TextDecoder('utf-8', { fatal: true }).decode(await handle.readFile()) : await handle.readFile('utf8');
+      const owner = JSON.parse(content) as Owner;
       if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0 || owner.pid > 2_147_483_647 ||
           !owner.host || owner.fencing_token !== match[1]) throw new Error('Invalid lease owner identity');
       return { owner, file };
@@ -60,6 +61,36 @@ async function currentOwner(path: string): Promise<{ owner: Owner; file: string 
 function ownerIsDead(owner: Owner): boolean {
   if (owner.host !== hostname()) return false;
   try { process.kill(owner.pid, 0); return false; } catch (error) { return code(error) === 'ESRCH'; }
+}
+
+export async function readLeaseOwner(repo: string, id: string): Promise<{
+  status: 'none' | 'live' | 'dead' | 'unknown_host' | 'invalid'; owner?: Owner;
+}> {
+  if (!isSafeId(id)) return { status: 'invalid' };
+  const runtime = join(repo, '.agent-runtime'), leases = join(runtime, 'leases'), path = join(leases, id);
+  for (const directory of [repo, runtime, leases, path]) {
+    try {
+      if (!(await lstat(directory)).isDirectory()) return { status: 'invalid' };
+    } catch (error) {
+      return { status: code(error) === 'ENOENT' ? 'none' : 'invalid' };
+    }
+  }
+  try {
+    const record = await currentOwner(path, true);
+    if (!record || typeof record.owner.host !== 'string' || !record.owner.host.trim() ||
+        /\p{Cc}/u.test(record.owner.host) ||
+        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(record.owner.fencing_token)) return { status: 'invalid' };
+    const { owner } = record;
+    if (owner.host !== hostname()) return { status: 'unknown_host', owner };
+    try { process.kill(owner.pid, 0); }
+    catch (error) {
+      if (code(error) === 'ESRCH') return { status: 'dead', owner };
+      if (code(error) !== 'EPERM') return { status: 'invalid' };
+    }
+    return { status: 'live', owner };
+  } catch {
+    return { status: 'invalid' };
+  }
 }
 const removeEmpty = (path: string) => rmdir(path).catch(error => { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(code(error) ?? '')) throw error; });
 const removeOwner = (file: string) => unlink(file).catch(error => { if (code(error) !== 'ENOENT') throw error; });

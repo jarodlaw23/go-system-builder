@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
+import { inspectRuntimeGc } from '../engine/gc.js';
 import { withLease } from '../engine/lease.js';
 import { FileStateStore } from '../engine/store.js';
 import type { DeliveryState } from '../engine/runner-delivery.js';
@@ -14,6 +15,11 @@ export async function ops(command: string, argv: string[]): Promise<number> {
     project: { type: 'string' }, run: { type: 'string' }, limit: { type: 'string' }, json: { type: 'boolean' },
     follow: { type: 'boolean', short: 'f' }, raw: { type: 'boolean' }, message: { type: 'string' }, file: { type: 'string' },
   } });
+  if (command === 'gc') {
+    const report = await inspectRuntimeGc(resolve(values.project ?? '.'));
+    console.log(JSON.stringify(report, null, values.json ? undefined : 2));
+    return 0;
+  }
   const repo = await realpath(resolve(values.project ?? '.'));
   const store = new FileStateStore(repo);
   if (command === 'runs') {

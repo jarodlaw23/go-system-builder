@@ -13,7 +13,7 @@ import { clearTaskOverrides } from '../config/overrides.js';
 import { probeQa } from './probe-qa.js';
 import { runDesign } from '../engine/runner-design.js';
 import { routeTest, loadEvidence, type EvidenceRef } from '../engine/router.js';
-import { assembleStageContext, safePromptText } from '../engine/prompt-builder.js';
+import { assembleStageContext, clipUtf8, safePromptText } from '../engine/prompt-builder.js';
 import { deliveryClientId, developmentSnapshot, runDelivery, runSnapshot, verifySealedPass, type DeliveryActions, type DeliveryContext, type DeliveryInput, type DeliveryState, type SealedPassCheck } from '../engine/runner-delivery.js';
 import { cancelRemoteIntent, runRemoteIntent, type RemoteIntentRequest, type RemoteIntentTransport, type TestRequest } from '../engine/dispatcher.js';
 import { withLease } from '../engine/lease.js';
@@ -365,6 +365,49 @@ function modelProse(raw: string): string {
 }
 const fixReason = (value: unknown) => typeof value === 'string'
   ? modelProse(value).replace(/\s+/gu, ' ').trim().slice(0, 300) : '';
+
+async function fixBlocked(
+  ctx: DeliveryContext, store: FileStateStore, failureKind: unknown,
+  reply: { blocked_reason: string; blocked_files?: unknown; evidence_ref?: unknown },
+): Promise<never> {
+  const reason = fixReason(reply.blocked_reason) || '[REDACTED]';
+  const secrets = environmentSecrets();
+  const unchanged = (value: string) => modelProse(value) === value && redactText(value, secrets) === value;
+  const files = new Set<string>();
+  for (const path of Array.isArray(reply.blocked_files) ? reply.blocked_files : []) {
+    if (typeof path !== 'string' || Buffer.byteLength(path) > 160 || /[:\\\p{Cc}]/u.test(path) ||
+        path.split('/').some(part => !part || part === '.' || part === '..') || !unchanged(path)) continue;
+    files.add(path);
+    if (files.size === 16) break;
+  }
+  const ref = reply.evidence_ref;
+  const evidenceRef = typeof ref === 'string' && /^[A-Za-z0-9][A-Za-z0-9_./-]{0,127}$/.exec(ref)?.[0] === ref &&
+    !ref.includes('..') && unchanged(ref) ? ref : undefined;
+  try {
+    await ctx.lease.fenced(async () => {
+      ctx.signal?.throwIfAborted();
+      const evidenceVerified = evidenceRef === undefined ? undefined :
+        await store.readArtifact(ctx.runId, evidenceRef).then(artifact => artifact !== undefined, () => false);
+      ctx.signal?.throwIfAborted();
+      await store.writeArtifact(ctx.runId, 'fix-blocked.json', JSON.stringify({
+        stage: 'fix', failure_kind: failureKind, candidate_sha: ctx.candidateSha, reason,
+        blocked_files: files.size ? [...files] : undefined,
+        evidence_ref: evidenceRef, evidence_verified: evidenceVerified, recorded_at: new Date().toISOString(),
+      }));
+    });
+  } catch (error) {
+    if (ctx.signal?.aborted || (!(error as NodeJS.ErrnoException)?.code && /lease|fencing/i.test(String(error)))) throw error;
+  }
+  ctx.signal?.throwIfAborted();
+  const message = `Fix blocked: ${reason}`;
+  let listed = '';
+  for (const path of files) {
+    const next = listed ? `${listed}, ${path}` : path;
+    if (`${message} [files: ${next}]`.length > 300) break;
+    listed = next;
+  }
+  throw new Error(message + (listed ? ` [files: ${listed}]` : ''));
+}
 const handoffLabels = { summary: '本轮摘要', behavior: '行为变化', limitations: '边界与限制', retest: '复测建议' };
 const handoffKeys = Object.keys(handoffLabels) as (keyof typeof handoffLabels)[];
 function businessHandoff(raw: unknown) {
@@ -761,8 +804,9 @@ export async function deliveryRecipe(
       design_resume?: { conflict_summary?: string }; worktree_wip_summary?: string; allowed_paths?: readonly string[];
     };
     let previewPaths = allowedPaths;
+    let promptTask = ctx.task;
     const buildJson = () => JSON.stringify({
-      stage, task: ctx.task, approval: ctx.approval, request_id: ctx.requestId,
+      stage, task: promptTask, approval: ctx.approval, request_id: ctx.requestId,
       candidate_sha: ctx.candidateSha, identity, directives: stageDirectives, context_pack: contextPack,
     });
     const buildPrompt = () => {
@@ -800,6 +844,12 @@ export async function deliveryRecipe(
         () => {
           stageDirectives = { ...stageDirectives };
           delete stageDirectives.worktree_wip_summary;
+        },
+        () => {
+          if (stage === 'test' && promptTask.description && Buffer.byteLength(promptTask.description) > 8192) {
+            promptTask = { ...promptTask, description: clipUtf8(promptTask.description, 8192) +
+              '\n[Task description truncated. Read the frozen approval.designRef at approval.specRevision.]' };
+          }
         },
         () => { if (contextPack.design_excerpt) { delete contextPack.design_excerpt; contextPack.design_truncated = true; } },
         () => {
@@ -938,7 +988,8 @@ export async function deliveryRecipe(
         (designResume ? designResume.carriedOver
           ? ' 工作区已继承上一轮候选的未提交改动。请对照最新批准的 approval.designRef 与 directives.design_resume.conflict_summary 做最小增量调整，保留仍符合新设计的代码。若继承文件已移出 allowed_paths 或进入 forbidden_paths，先将其还原至 HEAD。'
           : ' 继承状态见 directives.design_resume.status。请参照最新批准的 approval.designRef 与 directives.design_resume.conflict_summary，从新基线草稿实现修订设计。' : '') +
-        ' Return a JSON object with completed:true and optional handoff, an object with short natural Chinese fields: summary (include root cause for a fix), behavior, limitations and retest (steps and expected outcome). Distinguish simulated checks, real integrations and deployed tests. A legacy handoff string is also accepted. Exclude transcripts, credentials, local paths and GitLab commands. Do not commit or publish.',
+        ' Return a JSON object with completed:true and optional handoff, an object with short natural Chinese fields: summary (include root cause for a fix), behavior, limitations and retest (steps and expected outcome). Distinguish simulated checks, real integrations and deployed tests. A legacy handoff string is also accepted. Exclude transcripts, credentials, local paths and GitLab commands. Do not commit or publish.' +
+        (stage === 'fix' ? ' If the root cause is outside the allowed paths or the design or environment prevents repair, you may return { completed: false, blocked_reason, blocked_files?: string[], evidence_ref?: string }.' : ''),
       failure_kind: failureKind,
       ...(failureKind === 'test_defect' ? { constraint: 'Only authorized test files and fixtures. Never edit production code.' } : {}),
       allowed_paths: paths, forbidden_paths: ctx.task.forbidden_paths ?? [],
@@ -951,7 +1002,7 @@ export async function deliveryRecipe(
     }, paths);
     ctx.signal?.throwIfAborted();
     if (stage === 'fix' && body?.completed === false && typeof body.blocked_reason === 'string' && body.blocked_reason.trim()) {
-      throw new Error(`Fix blocked: ${fixReason(body.blocked_reason) || '[REDACTED]'}`);
+      await fixBlocked(ctx, store, failureKind, body);
     }
     if (body?.completed !== true) throw new Error('No completed edit receipt');
     if (await headSha(ctx.cwd) !== ctx.candidateSha) throw new Error('Only the workflow may commit in this worktree');
@@ -1147,24 +1198,58 @@ export async function deliveryRecipe(
         ? '; expected_ref_sha is not pinned, so pipeline/job commit SHA and expected receipt build_id were not enforced.' : '.';
       const report = async (proofs: readonly { evidence_ref: string }[], allowSupplement: boolean) => {
         const refs: EvidenceRef[] = proofs.map(proof => ({ level: 1, path: proof.evidence_ref }));
+        const requiredArtifactNotes = new Set<string>();
         const scratch: string[] = [];
         const maxLevel = route.evidenceLevel === 2 ? 2 : 3;
         const evidence = await (async () => {
+          const budget = 12_288;
+          let remaining = budget;
+          const alwaysLoaded: Awaited<ReturnType<typeof loadEvidence>> = [];
           if (qaTarget.kind === 'gitlab-ci' && qaExecutor instanceof GitLabCIExecutor && qaTarget.artifact_paths.length) {
+            const required = qaTarget.artifact_paths.filter(ref => ref.always_load === true);
+            const normal = qaTarget.artifact_paths.filter(ref => ref.always_load !== true && ref.level <= maxLevel);
             const jobs = new Set((await Promise.all(proofs.map(async proof =>
               JSON.parse(await store.readArtifact(ctx.runId, proof.evidence_ref) ?? 'null')?.jobId)))
               .filter((id): id is string => typeof id === 'string' && /^[1-9][0-9]*$/.test(id)));
-            for (const job of jobs) {
+            const warn = (path: string, reason: string) =>
+              requiredArtifactNotes.add(`${redactText(path, environmentSecrets())}: ${reason}`);
+            const download = async (job: string, selected: typeof required) => {
+              if (!selected.length) return [];
               const dir = await mkdtemp(resolve(ctx.evidenceRoot, '.ci-evidence-'));
               scratch.push(dir);
-              const selected = qaTarget.artifact_paths.filter(ref => ref.level <= maxLevel).slice(0, 64 - refs.length);
-              for (const ref of await qaExecutor.downloadArtifacts(job, dir, maxLevel, selected, ctx.signal)) {
-                refs.push({ ...ref, path: `${basename(dir)}/${ref.path}` });
+              return (await qaExecutor.downloadArtifacts(job, dir, maxLevel, selected, ctx.signal))
+                .map(ref => ({ ...ref, evidencePath: `${basename(dir)}/${ref.path}` }));
+            };
+            // Keep up to 4 KiB for sealed command receipt bodies, using only the space they actually need.
+            const receipts = required.length ? await loadEvidence(ctx.evidenceRoot, refs, route.evidenceLevel, 4096) : [];
+            const reserve = receipts.reduce((bytes, item) => bytes + Buffer.byteLength(item.text), 0);
+            let slots = Math.max(0, 64 - refs.length);
+            if (!jobs.size) for (const ref of required) warn(ref.path, 'no verification job');
+            for (const job of jobs) {
+              const selected = required.slice(0, slots);
+              for (const ref of required.slice(slots)) warn(ref.path, 'download reference limit');
+              slots -= selected.length;
+              const downloaded = new Map((await download(job, selected)).map(ref => [ref.path, ref.evidencePath]));
+              for (const ref of selected) {
+                const path = downloaded.get(ref.path);
+                const [item] = path ? await loadEvidence(ctx.evidenceRoot, [{ path, level: 1 }], 1, 65_536)
+                  .catch(() => []) : [];
+                if (!item) { warn(ref.path, 'missing, unreadable, oversized or non-text'); continue; }
+                const bytes = Buffer.byteLength(item.text);
+                if (bytes > remaining - reserve) { warn(ref.path, 'text byte budget exceeded'); continue; }
+                alwaysLoaded.push(item);
+                remaining -= bytes;
               }
-              if (refs.length >= 64) break;
+            }
+            for (const job of jobs) {
+              if (!slots) break;
+              for (const ref of await download(job, normal.slice(0, slots))) {
+                refs.push({ level: ref.level, path: ref.evidencePath });
+                slots--;
+              }
             }
           }
-          return loadEvidence(ctx.evidenceRoot, refs, route.evidenceLevel, 12_288);
+          return [...alwaysLoaded, ...await loadEvidence(ctx.evidenceRoot, refs, route.evidenceLevel, remaining)];
         })().finally(() => Promise.all(scratch.map(path => rm(path, { recursive: true, force: true }))));
         return invoke(ctx, recipe.testProfile, 'test', {
           instructions: 'Perform an independent adversarial QA audit without modifying any files: ' +
@@ -1172,6 +1257,8 @@ export async function deliveryRecipe(
             '(2) Audit context_pack.candidate_audit for scope, forbidden_paths and behavior against approval.designRef (Read full file if context_pack.design_truncated). ' +
             'If changed_files_truncated === true, diff_truncated === true, or diff_error is present, seek missing changes with read-only tools. Deleted files or old lines need baseline evidence. Keep status="inconclusive" if required baseline diff evidence is unavailable; ' +
             '(3) Check added or changed tests for genuine behavioral assertions. Report status="failed" with failure_kind="test_defect" for inadequate tests or "product_defect" for an implementation defect. ' +
+            `Step 1 (all risk levels, mandatory; current risk_level=${route.riskLevel}): Complete (1)–(3). Audit sealed receipts, required AC coverage, write boundaries, and behavior against the frozen approval.designRef and context_pack.design_excerpt. Verify that added or changed tests contain genuine behavioral assertions. Review any directives.required_artifact_warnings for evidence gaps. ` +
+            'Step 2 (bounded expansion): Expand workspace reads with Read/Glob/Grep whenever route.riskLevel === "high" (risk_level=high), changed_files_truncated === true, diff_truncated === true, diff_error is present, design_truncated === true, context_pack.design_excerpt is missing or empty, or Step 1 reveals anomalies or integration boundaries. When the design excerpt is truncated, missing or empty, read the frozen approval.designRef at approval.specRevision. Limit expansion to relevant files and evidence. With risk_level=low, complete context, no errors and a clean Step 1, converge to the final JSON verdict without scanning unrelated directories. ' +
             'Probe counterexamples at real integration boundaries where relevant. Write summary in natural Chinese. Do not open summary by restating agreement among candidate_sha, build_id, and expected_ref_sha. Use this order: ① 阻断缺陷（含文件:行号与复现/反例；通过时省略）→ ② 覆盖缺口与人工实测项 → ③ 结论. Explicitly distinguish simulated checks, real integrations and deployed tests where relevant. Never infer deployment from a passing mock. Do not repeat evidence filenames. ' +
             'Reply with a single raw JSON object matching result.schema.json and only the keys in directives.required_result_shape. Replace placeholders with real values. In headless mode emit JSON alone; in Orca chat end with the requested single ```json fence. ' +
             'For each passing AC copy producer and evidence_ref verbatim from its receipt. Omit failure_kind on a pass. ' +
@@ -1197,6 +1284,7 @@ export async function deliveryRecipe(
             }],
           },
           route, build_id: ctx.buildId, session_id: ctx.sessionId, evidence: [...proofs, ...evidence],
+          ...(requiredArtifactNotes.size ? { required_artifact_warnings: [...requiredArtifactNotes] } : {}),
         }, []);
       };
       const supplementProofs = new Map<string, Awaited<ReturnType<typeof ctx.supplement>>>();

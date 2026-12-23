@@ -231,22 +231,25 @@ export class GitLabCIExecutor implements ExecutionAdapter {
     const id = gitlabId(jobId);
     if (![1, 2, 3].includes(maxLevel) || artifactPaths.length > 32) throw new Error('Invalid GitLab artifact scope');
     const paths = new Set<string>();
-    for (const { path, level } of artifactPaths) {
+    for (const { path, level, always_load } of artifactPaths) {
       requireArtifactPath(path);
       if (this.client.redact(path) !== path || paths.has(path) ||
-          !this.target.artifact_paths.some(ref => ref.path === path && ref.level === level)) throw new Error('Artifact is not allowlisted');
+          !this.target.artifact_paths.some(ref => ref.path === path && ref.level === level &&
+            Boolean(ref.always_load) === Boolean(always_load))) throw new Error('Artifact is not allowlisted');
       paths.add(path);
     }
     if (!(await lstat(targetDir)).isDirectory()) throw new Error('Invalid GitLab artifact directory');
     const base = await realpath(targetDir);
     const written: Artifact[] = [];
-    for (const ref of artifactPaths.filter(ref => ref.level <= maxLevel).sort((a, b) => a.level - b.level)) {
+    for (const ref of artifactPaths.filter(ref => ref.level <= maxLevel || ref.always_load === true)
+      .sort((a, b) => Number(b.always_load === true) - Number(a.always_load === true) || a.level - b.level)) {
       const maxBytes = ref.level === 3 ? 65_536 : 4096;
       let body: string;
       try {
         body = await this.client.text('jobs/' + id + '/artifacts/' + ref.path, { maxBytes, signal });
       } catch (error) {
-        if (error instanceof GitLabHttpError && [404, 413, 415].includes(error.status)) continue;
+        if (error instanceof GitLabHttpError && ([404, 413, 415].includes(error.status) ||
+            (ref.always_load === true && [401, 403].includes(error.status)))) continue;
         throw error;
       }
       if (Buffer.byteLength(body) > maxBytes) continue;

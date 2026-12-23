@@ -145,6 +145,34 @@ async function minimalProject(root: string): Promise<Buffer> {
 `);
 }
 
+export async function detectStackSuggestions(root: string): Promise<string[]> {
+  const usable = async (dir: string) => (await lstat(dir)).isDirectory() &&
+    await access(dir, constants.R_OK | constants.X_OK).then(() => true, () => false);
+  const known = [
+    ['pyproject.toml', '[python, -m, pytest]'],
+    ['Cargo.toml', '[cargo, test]'],
+    ['Makefile', '[make, test]'],
+    ['go.mod', '[go, test, ./...]'],
+    ['package.json', '[npm, test]'],
+  ] as const;
+  const suggestions: string[] = [];
+  for (const subdir of ['', 'server', 'web', 'backend', 'frontend']) {
+    const directory = join(root, subdir);
+    if (!await usable(directory).catch(() => false)) {
+      if (!subdir) return [];
+      continue;
+    }
+    const manifests = (await Promise.all(known.map(async ([name, command]) =>
+      (await lstat(join(directory, name)).catch(() => undefined))?.isFile() ? { name, command } : undefined)))
+      .filter(entry => entry !== undefined);
+    for (const { name, command } of manifests) {
+      if (!subdir && manifests.length === 1 && (name === 'go.mod' || name === 'package.json')) continue;
+      suggestions.push(`Suggested checks: ${subdir ? subdir + '/' : ''}${name} → ${command}`);
+    }
+  }
+  return suggestions;
+}
+
 async function operations(root: string, { mode, minimal }: InitOptions): Promise<Operation[]> {
   const result: Operation[] = [];
   for (const path of await syncPaths()) {

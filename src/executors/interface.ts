@@ -34,7 +34,7 @@ export interface GitLabCiTarget extends GitLabConfig {
   screenshot_checks?: readonly string[];
   job_name: string;
   parallel_checks?: readonly string[];
-  artifact_paths: { path: string; level: 1 | 2 | 3 }[];
+  artifact_paths: { path: string; level: 1 | 2 | 3; always_load?: boolean }[];
 }
 
 export type BuildChecks = Readonly<Record<string, readonly string[]>>;
