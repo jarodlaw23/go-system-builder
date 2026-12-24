@@ -350,8 +350,8 @@ async function fixBlocked(
     if (files.size === 16) break;
   }
   const ref = reply.evidence_ref;
-  const evidenceRef = typeof ref === 'string' && /^[A-Za-z0-9][A-Za-z0-9_./-]{0,127}$/.exec(ref)?.[0] === ref &&
-    !ref.includes('..') && unchanged(ref) ? ref : undefined;
+  const evidenceRef = typeof ref === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.exec(ref)?.[0] === ref &&
+    !ref.endsWith('.') && !ref.includes('..') && unchanged(ref) ? ref : undefined;
   await ctx.lease.fenced(async () => {
     ctx.signal?.throwIfAborted();
     const evidenceVerified = evidenceRef === undefined ? undefined :
@@ -1118,22 +1118,24 @@ export async function deliveryRecipe(
             // Keep up to 4 KiB for sealed command receipt bodies, using only the space they actually need.
             const receipts = required.length ? await loadEvidence(ctx.evidenceRoot, refs, route.evidenceLevel, 4096) : [];
             const reserve = receipts.reduce((bytes, item) => bytes + Buffer.byteLength(item.text), 0);
+            type Candidate = { item: (typeof alwaysLoaded)[number]; bytes: number };
+            const requiredByPath = new Map(required.map(ref => [ref.path, {
+              copies: [] as Candidate[], first: undefined as Candidate | undefined, readFailed: false, slotLimited: false,
+            }]));
             let slots = Math.max(0, 64 - refs.length);
             if (!jobs.size) for (const ref of required) warn(ref.path, 'no verification job');
             for (const job of jobs) {
               const selected = required.slice(0, slots);
-              for (const ref of required.slice(slots)) warn(ref.path, 'download reference limit');
+              for (const ref of required.slice(slots)) requiredByPath.get(ref.path)!.slotLimited = true;
               slots -= selected.length;
               const downloaded = new Map((await download(job, selected)).map(ref => [ref.path, ref.evidencePath]));
               for (const ref of selected) {
+                const entry = requiredByPath.get(ref.path)!;
                 const path = downloaded.get(ref.path);
                 const [item] = path ? await loadEvidence(ctx.evidenceRoot, [{ path, level: 1 }], 1, 65_536)
                   .catch(() => []) : [];
-                if (!item) { warn(ref.path, 'missing, unreadable, oversized or non-text'); continue; }
-                const bytes = Buffer.byteLength(item.text);
-                if (bytes > remaining - reserve) { warn(ref.path, 'text byte budget exceeded'); continue; }
-                alwaysLoaded.push(item);
-                remaining -= bytes;
+                if (item) entry.copies.push({ item, bytes: Buffer.byteLength(item.text) });
+                else entry.readFailed = true;
               }
             }
             for (const job of jobs) {
@@ -1141,6 +1143,38 @@ export async function deliveryRecipe(
               for (const ref of await download(job, normal.slice(0, slots))) {
                 refs.push({ level: ref.level, path: ref.evidencePath });
                 slots--;
+              }
+            }
+            const admit = ({ item, bytes }: Candidate) => {
+              alwaysLoaded.push(item);
+              remaining -= bytes;
+            };
+            // Prefer later receipts and give each path a chance to load one copy before adding extras.
+            for (const entry of requiredByPath.values()) {
+              entry.copies.reverse();
+              entry.first = entry.copies.find(copy => copy.bytes <= remaining - reserve);
+              if (entry.first) admit(entry.first);
+            }
+            for (const [path, { copies, first, readFailed, slotLimited }] of requiredByPath) {
+              const seen = new Set(first ? [first.item.text] : []);
+              let loadedCount = first ? 1 : 0;
+              let budgetExceeded = false;
+              for (const copy of copies) {
+                if (seen.has(copy.item.text)) continue;
+                seen.add(copy.item.text);
+                if (copy.bytes > remaining - reserve) {
+                  budgetExceeded = true;
+                  continue;
+                }
+                admit(copy);
+                loadedCount++;
+              }
+              if (loadedCount === 0) {
+                if (budgetExceeded) warn(path, 'text byte budget exceeded');
+                if (readFailed) warn(path, 'missing, unreadable, oversized or non-text');
+                if (slotLimited) warn(path, 'download reference limit');
+              } else if (budgetExceeded) {
+                warn(path, 'text byte budget exceeded (additional job copy omitted)');
               }
             }
           }

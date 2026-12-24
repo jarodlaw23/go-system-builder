@@ -18,7 +18,7 @@ export async function ops(command: string, argv: string[]): Promise<number> {
   if (command === 'gc') {
     const report = await inspectRuntimeGc(resolve(values.project ?? '.'));
     console.log(JSON.stringify(report, null, values.json ? undefined : 2));
-    return 0;
+    return report.skippedEntries.some(entry => entry.path === '.') ? 1 : 0;
   }
   const repo = await realpath(resolve(values.project ?? '.'));
   const store = new FileStateStore(repo);

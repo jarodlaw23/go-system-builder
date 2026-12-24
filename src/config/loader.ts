@@ -232,17 +232,20 @@ export async function loadGitLabDispatchConfig(options: ConfigOptions) {
   return { gitlab, actors: triggerActors(raw), authorityHost: dispatcherHost(authorityHost) };
 }
 
-const designConfigKeys = ['gitlab', 'allowed_trigger_users', 'dispatcher_host', 'keep_skills'];
+const designConfigKeys = ['gitlab', 'allowed_trigger_users', 'dispatcher_host', 'keep_skills', 'min_free_disk_mb'];
 
-export async function loadMinFreeDiskMb(options: ConfigOptions, { diagnosticsOnly = false } = {}): Promise<number | undefined> {
-  const { raw } = await readEffectiveConfig(options);
-  if (diagnosticsOnly && Object.keys(raw).some(key => key !== 'min_free_disk_mb' && !designConfigKeys.includes(key))) return undefined;
-  const threshold = raw.min_free_disk_mb;
+function validateMinFreeDiskMb(threshold: unknown): number | undefined {
   if (threshold === undefined) return undefined;
   if (typeof threshold !== 'number' || !Number.isSafeInteger(threshold) || threshold < 1 || threshold > 1048576) {
     throw new Error('Invalid agent-config: min_free_disk_mb must be an integer between 1 and 1048576');
   }
   return threshold;
+}
+
+export async function loadMinFreeDiskMb(options: ConfigOptions, { diagnosticsOnly = false } = {}): Promise<number | undefined> {
+  const { raw } = await readEffectiveConfig(options);
+  if (diagnosticsOnly && Object.keys(raw).some(key => !designConfigKeys.includes(key))) return undefined;
+  return validateMinFreeDiskMb(raw.min_free_disk_mb);
 }
 
 export function localEnvironment(buildId: string): EnvironmentTarget {
@@ -448,6 +451,7 @@ async function readDeliveryConfig(options: ConfigOptions) {
 export async function loadOptionalApproveConfig(options: ConfigOptions) {
   const snapshot = await readDeliveryConfig(options);
   if (Object.keys(snapshot.raw).some(key => !designConfigKeys.includes(key))) return resolveDeliveryConfig(options, snapshot);
+  validateMinFreeDiskMb(snapshot.raw.min_free_disk_mb);
   return undefined;
 }
 

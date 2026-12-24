@@ -9,7 +9,7 @@ import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
-const version = 'fw-v0.5.0';
+const version = 'fw-v0.5.1';
 const fakeKey = 'local-fixture-value-123';
 const projectYaml = `# Preserve this comment
 dev:
@@ -304,7 +304,7 @@ test('unbound config does not invoke Git and project sources and Bot state are r
   assert.deepEqual(report.businessEntries.slice(0, 2), [
     { path: 'AGENTS.md', status: 'preserved' }, { path: 'CLAUDE.md', status: 'in-repo-drifted' },
   ]);
-  assert.match(f.selected(['doctor']).stdout, /fw-v0\.5\.0.*差异或软链遮蔽 1/);
+  assert.match(f.selected(['doctor']).stdout, /fw-v0\.5\.1.*差异或软链遮蔽 1/);
   assert.deepEqual(await snapshot(f.repo), beforeRepo);
   assert.deepEqual(await snapshot(f.home), beforeHome);
   await writeFile(bot, current.replace('<!-- agent-workflow:orca-bot:end -->', 'Previous framework instructions\n<!-- agent-workflow:orca-bot:end -->'));

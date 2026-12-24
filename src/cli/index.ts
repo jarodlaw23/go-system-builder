@@ -196,6 +196,7 @@ async function doctor(argv: string[]): Promise<number> {
     console.log('Git 项目交付条件未验证。');
   }
   let rolesValid = true;
+  let diskIssue: string | undefined;
   let selectedRuntimes = new Set<string>();
   let runtimes: Record<string, RuntimeSpec>, keepSkills: string[] | undefined, loadedConfig: AgentConfig | undefined;
   let projectSource: ProjectSource | undefined;
@@ -245,10 +246,10 @@ async function doctor(argv: string[]): Promise<number> {
     if (workspace.mib === undefined || temporary.mib === undefined) {
       console.log(formatDiagnostic('AW_DISK_CHECK_UNAVAILABLE',
         [workspace.reason, temporary.reason].filter(Boolean).join(' · '), '检查目录类型与读取权限'));
-      rolesValid = false;
+      diskIssue = '磁盘空间不可读取，未发起请求。';
     } else if (workspace.mib < threshold || temporary.mib < threshold) {
       console.log(formatDiagnostic('AW_LOW_DISK_SPACE', `${diskSummary} · min_free_disk_mb=${threshold} MiB`, '释放相应卷的磁盘空间'));
-      rolesValid = false;
+      diskIssue = '磁盘可用空间低于阈值，未发起请求。';
     }
   }
   if ([...selectedRuntimes].some(name => runtimes[name]?.kind === 'mock')) {
@@ -257,7 +258,8 @@ async function doctor(argv: string[]): Promise<number> {
   console.log(`Node ${process.version} (${process.platform}/${process.arch})`);
   if (values['probe-qa'] && loadedConfig) {
     console.log('QA 只读客户端探测可能消耗模型额度，仅使用临时合成文件，不代表项目验收。');
-    const result = rolesValid ? await probeQa(loadedConfig, cwd) : { ok: false, detail: '角色配置无效，未发起请求。' };
+    const issue = !rolesValid ? '角色配置无效，未发起请求。' : diskIssue;
+    const result = issue ? { ok: false, detail: issue } : await probeQa(loadedConfig, cwd);
     console.log(`QA probe: ${result.ok ? 'OK' : 'FAIL'} (${result.detail})`);
     if (!result.ok) return 1;
   } else {
@@ -276,7 +278,7 @@ async function doctor(argv: string[]): Promise<number> {
     const legacy = await inspectLegacy(cwd, { keepSkills, globalPath: values.global });
     for (const line of formatLegacyDoctorWarning(legacy, values.project)) console.log(line);
   }
-  if (!rolesValid) return 1;
+  if (!rolesValid || diskIssue) return 1;
   if (values['check-remote'] && loadedConfig) {
     const remote = await probeRemoteTargets(loadedConfig, cwd);
     for (const line of remote.lines) console.log(redactText(line, environmentSecrets()));

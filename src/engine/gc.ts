@@ -3,12 +3,13 @@ import { constants } from 'node:fs';
 import { lstat, open, opendir, readdir, realpath } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import { git } from '../integrations/git.js';
+import type { RemoteIntent } from './dispatcher.js';
 import { errorCode, isSafeId, readLeaseOwner } from './lease.js';
 import type { WorkflowStage } from './state-machine.js';
 
 type RunClassification = 'active_lease' | 'unknown_owner_host' | 'paused_retained' | 'non_terminal_unleased' |
-  'terminal_clean' | 'terminal_orphan_worktree' | 'terminal_orphan_draft_ref' | 'unknown_state';
-type StateKind = 'terminal' | 'paused' | 'non_terminal';
+  'terminal_clean' | 'terminal_orphan_worktree' | 'terminal_orphan_draft_ref' | 'metadata_ledger' | 'unknown_state';
+type StateKind = 'terminal' | 'paused' | 'non_terminal' | 'metadata_ledger';
 type Size = { logicalBytes: string; sizeIncomplete: boolean; sizeIssues: string[] };
 type Resource = Size & { type: 'worktree' | 'draft_ref'; name: string };
 type GcRun = Size & {
@@ -33,7 +34,12 @@ const workflowStates: Record<WorkflowStage, StateKind> = {
   FixingProduct: 'non_terminal', FixingTest: 'non_terminal', AwaitingMerge: 'non_terminal',
 };
 const genericStates: Record<string, StateKind> = { running: 'non_terminal', completed: 'terminal', failed: 'terminal' };
+const remoteIntentStates: Record<RemoteIntent['status'], StateKind> = {
+  completed: 'terminal', paused: 'paused', dispatching: 'non_terminal', running: 'non_terminal',
+};
 const draftPrefix = 'refs/agent-workflow/drafts/';
+const legacyRemoteIntent = /^remote-[a-f0-9]{64}$/;
+const metadataLedger = /^(?:gitlab-(?:adoption|approval|delivery|binding)|test-claims)-[a-f0-9]{64}$/;
 const dispatchLedger = /^test-claims-[a-f0-9]{64}$/;
 const dispatchTree = /^qa-[a-f0-9]{64}$/;
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -86,7 +92,12 @@ async function readStateFile(path: string): Promise<Record<string, unknown> | un
   }
 }
 
-function readRunStage(state: Record<string, unknown> | undefined): { value: string; kind: StateKind } | undefined {
+function readRunStage(id: string, state: Record<string, unknown> | undefined): { value: string; kind: StateKind } | undefined {
+  if (legacyRemoteIntent.test(id) && typeof state?.status === 'string' &&
+      typeof state.clientRequestId === 'string' && typeof state.commandId === 'string') {
+    const value = state.status as RemoteIntent['status'];
+    return Object.hasOwn(remoteIntentStates, value) ? { value, kind: remoteIntentStates[value] } : undefined;
+  }
   const value = state?.stage === undefined ? state?.status : state.stage;
   const states: Record<string, StateKind> = state?.stage === undefined ? genericStates : workflowStates;
   if (typeof value === 'string' && Object.hasOwn(states, value)) return { value, kind: states[value]! };
@@ -140,6 +151,10 @@ function classifyRun(
   if (lease === 'invalid' || state === undefined) return 'unknown_state';
   if (state === 'paused') return 'paused_retained';
   if (state === 'non_terminal') return 'non_terminal_unleased';
+  if (state === 'metadata_ledger') {
+    if (worktree || draft) return 'non_terminal_unleased';
+    return inventoryComplete ? 'metadata_ledger' : 'unknown_state';
+  }
   if (worktree) return 'terminal_orphan_worktree';
   if (draft) return 'terminal_orphan_draft_ref';
   return inventoryComplete ? 'terminal_clean' : 'unknown_state';
@@ -151,7 +166,7 @@ export async function inspectRuntimeGc(projectRoot: string): Promise<GcReport> {
   try {
     repo = await realpath(resolve(projectRoot));
   } catch (error) {
-    if (errorCode(error) !== 'ENOENT') report.skippedEntries.push({ path: '.', reason: errorCode(error) ?? 'read_error' });
+    report.skippedEntries.push({ path: '.', reason: errorCode(error) ?? 'read_error' });
     return report;
   }
   const runtime = join(repo, '.agent-runtime');
@@ -187,6 +202,7 @@ export async function inspectRuntimeGc(projectRoot: string): Promise<GcReport> {
   const dispatcherTreeOwners = new Map<string, string>();
   const resourcesByRun = new Map<string, Resource[]>();
   const statesByRun = new Map<string, ReturnType<typeof readRunStage>>();
+  const validLedgers = new Set<string>();
   const uncertainRuns = new Set<string>();
   const uncertainTrees = new Set<string>();
   let runsComplete = runtimeStatus !== 'error';
@@ -222,15 +238,18 @@ export async function inspectRuntimeGc(projectRoot: string): Promise<GcReport> {
       }
       resourcesByRun.set(id, []);
       const state = await readStateFile(join(path, 'state.json'));
-      statesByRun.set(id, readRunStage(state));
+      statesByRun.set(id, readRunStage(id, state));
       if (dispatchLedger.test(id)) {
+        dispatcherRuns.add(id);
         const names = dispatcherWorktrees(id, state);
-        if (!names) {
+        if (names === undefined) {
           dispatcherClaimsComplete = false;
           skip(join(path, 'state.json'), 'invalid dispatcher claims');
+          continue;
         }
-        for (const name of names ?? []) dispatcherTreeOwners.set(name, id);
+        for (const name of names) dispatcherTreeOwners.set(name, id);
       }
+      if (state && metadataLedger.test(id)) validLedgers.add(id);
     }
     for (const id of (await entries(leasesRoot)).names) {
       const path = join(leasesRoot, id);
@@ -257,7 +276,6 @@ export async function inspectRuntimeGc(projectRoot: string): Promise<GcReport> {
       const dispatcherOwner = dispatcherTreeOwners.get(name);
       const owner = dispatcherOwner ?? treeOwners.get(name) ?? name;
       if (await directory(path) !== 'ok') { uncertainTrees.add(owner); continue; }
-      if (dispatcherOwner) dispatcherRuns.add(dispatcherOwner);
       attach(owner, { type: 'worktree', name, ...await logicalSize(path, skip) });
     }
   }
@@ -271,9 +289,10 @@ export async function inspectRuntimeGc(projectRoot: string): Promise<GcReport> {
     const state = statesByRun.get(runId);
     const worktree = resources.some(resource => resource.type === 'worktree');
     const draft = resources.some(resource => resource.type === 'draft_ref');
-    const classification = classifyRun(
-      leaseStatus, state?.kind, worktree, draft, treesComplete && !uncertainTrees.has(runId) && drafts.absenceKnown,
-    );
+    const isLedger = metadataLedger.test(runId);
+    const inventoryComplete = treesComplete && !uncertainTrees.has(runId) && drafts.absenceKnown;
+    const classification = isLedger && !validLedgers.has(runId) ? 'unknown_state' :
+      classifyRun(leaseStatus, isLedger ? 'metadata_ledger' : state?.kind, worktree, draft, inventoryComplete);
     const flags: GcRun['flags'] = [];
     if (classification.startsWith('terminal_orphan')) {
       if (worktree) flags.push('hasOrphanWorktree');
