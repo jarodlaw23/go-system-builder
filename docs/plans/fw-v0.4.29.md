@@ -97,3 +97,18 @@
   - **P2-2**：显式补充 `doctor` 对仅含 `min_free_disk_mb` 的回退诊断与 `--probe-qa` 无效配置提前报错测试要求；
   - **P2-3**：明确 `README.md:34` 等当前版本文档指针在合入后纯文档提交中同步。
 - **首轮试跑（`2a462f13`，已取消）回填修订**：Codex 开发沙箱物理限制 `.agents/` 为只读，且检出 `required-31.txt` 在 `readFailed && slotLimited` 同时命中时压制 `'download reference limit'` 与 `tests/qa-convergence-gc-and-init.test.ts:575-582` 冲突。本修订将两份 `.agents/skills/*.md` 移至合入后纯文档/Layer A 提交，并将 `loadedCount === 0` 改为逐项输出所有实际命中的失败原因；另注明 Codex 沙箱禁止回环端口监听（43 项替身测试属沙箱预期限制），开发期只需跑 `npm run build` 及非网络单测即可提交，完整 `fixed-e2e` 由引擎在沙箱外执行。
+
+---
+
+## 六、实施与验收记录
+
+- **交接快照**　任务 FW-0429 · 运行 a85ab692-87b7-4135-8bbb-72778bd7599b · 本地 · MR 未绑定 · 候选 031e6e4a35d303eca7db05a92186f8fd9ad65ffb · 独立 QA 通过 · 请求 c0f384f9-2ac5-4afd-8554-59ba390015a0 · 证据 result.json、result-seal.json · 首份回执 fixed-client-59987fa7edae5b4926696ae58c5d77df.json
+- 2026-12-24，本地开发分支 `codex/workflow-lightweight`，设计基线 `a598281a678a634caf6afcfc105f50cb940e43b7`。
+- **完整审计轨迹**：
+  - `2a462f13`（已取消）：开发期检出 `.agents/` 沙箱只读及 `required-31.txt` 告警冲突，修订计划后重发；
+  - `5f31a955`（保留 `Paused / inconclusive`）：Codex `gpt-6.2-sol (high)` 0 返修产出 `031e6e4a35d303eca7db05a92186f8fd9ad65ffb`，42 份测试 357 通过 / 0 失败 / 1 默认跳过；独立 GLM-5.4 报告“阻断缺陷：未发现”，但因 `candidate_audit.diff` 在 14 KB 处截断（无 `git` 读取剩余 4 文件基线差异）严格判 `inconclusive`；
+  - `c9914b10`（已取消）：首次官方 `reverify` 因并发跑 `hkbcs` `CRM-CLEAN-04A` 且缓冲输出而在 25m 超时；
+  - `a85ab692`（正式 `reverify`，**`Done / passed`**）：`check-reverify.cjs` 改为文件描述符实时直写 `tests.stdout`（超时调至 30m），将 4 个被截断文件的精确零上下文基线 diff 随封存回执无截断送达 QA（`stdoutTruncated: false`），GLM-5.4（`high`）判 `passed`、`SEAL_OK: true`、`BUILD` 与 `REGRESSION_AND_V051_FIXES` 均 `exit_code: 0`；42 份测试文件 **357 通过 / 0 失败 / 0 取消 / 1 默认跳过**（`output/fw0429/validation-vX9duv/tests.stdout`）。
+- 合前人工确认与收尾：快进合入 `031e6e4`，重建 `--version` 输出 `fw-v0.5.1`，`gc --project . --json` 确认 `a85ab692` 为 `terminal_clean`、零孤立工作树；合后纯文档/Layer A 提交同步 `.agents/skills/project-ops/SKILL.md`、`.agents/skills/project-orchestrator/SKILL.md`、`README.md`、`docs/README.md` 与 `docs/architecture/framework-blueprint.md`，打本地标签 `fw-v0.5.1`（未推送）。
+- **实测与边界**：macOS 离线回归通过；真实 GitLab 多作业 `always_load` 流水线、真实低磁盘/不可读卷、Linux 容器/Windows/WSL 2/远端主机及 `real-cli-smoke` 仍未执行或默认跳过。
+- **犬粮复盘建议**：本次 `5f31a955` 实证 `fw-v0.5.0` 的 `diff_truncated: true` 守卫有效拦截了盲目放行，但也暴露当候选 diff 超过 14,000 B 且 QA 仅限 `["Read","Glob","Grep"]`（无 `git`）时容易触发 `inconclusive`。后续可单独评估 `FW-0430`（在隔离 QA 工作树外/受控只读通道提供完整基线 diff 分片证据）。

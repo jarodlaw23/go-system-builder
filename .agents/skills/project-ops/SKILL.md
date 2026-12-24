@@ -14,6 +14,7 @@ description: 显式调用以用自然语言查询已登记的工作流运行，�
 | 用户意图 | 命令 |
 | --- | --- |
 | 列出运行、查看状态 | `agent-workflow runs --limit 10` 或 `agent-workflow status --run ID` |
+| 只读盘点运行残留、工作树与草稿引用 | `agent-workflow gc [--project DIR] [--json]`（严格只读，零删除） |
 | 查看过程日志 | `agent-workflow logs --run ID -f` |
 | 审批设计并拆单 | `agent-workflow approve --request FILE` |
 | 暂停运行 | `agent-workflow pause --run ID` |
@@ -23,6 +24,6 @@ description: 显式调用以用自然语言查询已登记的工作流运行，�
 | 取消运行 | `agent-workflow cancel --run ID` |
 | 合前核对 | `agent-workflow approve --merge --run ID` |
 
-运行中需要插话时，先按确认流程暂停，待 `status` 显示已暂停后再确认并提交纠偏。纠偏仅在下一次开发或修复执行时生效，仍经过静态门禁和独立 QA。追踪日志时可按 Ctrl+C 停止查看。
+运行中需要插话时，先按确认流程暂停，待 `status` 显示已暂停后再确认并提交纠偏。纠偏仅在下一次开发或修复执行时生效，仍经过静态门禁和独立 QA。遇到 `Fix blocked:` 暂停时，查看对应运行目录的 `fix-blocked.json`，核对阻塞原因、涉及文件与证据验证状态。追踪日志时可按 Ctrl+C 停止查看。
 
 严禁手动编辑 `.agent-runtime/`，严禁擅自合并 MR。纠偏内容应省略凭据。仅汇报 CLI 已确认的实际状态、候选 SHA 和错误。

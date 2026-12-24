@@ -73,7 +73,7 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
    - 获确认后登记 `depth: "bug_fix"` 的 `.workflow/design.json`（无需另写 `delivery.json`），执行 `agent-workflow approve` 与 `agent-workflow run delivery --plan-key <KEY>` 完成隔离修复与独立复验并汇报。
 3. **异步派单与运行介入**：
    - 通过 GitLab Issue `/agent test` 异步触发独立验收时，直接执行 `agent-workflow dispatch --once --plan-key <KEY>`（免手写 `delivery.json`）；用户点名的会议需求先按编号核对原文、范围与验收，按[原单接入说明](../../references/gitlab-and-remote-ci.md)处理。同一份已确认设计拆为多个关联切片时，默认按本次批准的 `plan_key` 依赖顺序连续调用 `run delivery --plan-key <KEY>` 堆叠交付（前序切片通过 QA 达 `AwaitingMerge` 后直接续跑本组下一切片，中途不催合 MR；仅当某切片受阻暂停，或本组全部切片均达 `AwaitingMerge` 时才集中汇报整组 MR 并按分级授权处理），且不得触碰看板中其他无关待办工单。仅在获得全队列授权、按看板排序自动领单时，才使用 `agent-workflow gitlab next [--role dev|qa] [--run [--drain]]`（默认支持基于上游 `stage:ready-merge` 分支连续交付堆叠 MR，合前由 `approve --merge` 强制按上游到下游顺序校验合并与自动 retarget，需要禁止叠单时可在 `gitlab` 下设 `stack_on_ready_merge: false`）；
-   - 用户询问进度、要求暂停、插话改思路、续跑或取消时，转译调用 `agent-workflow runs` / `status` / `logs -f` / `pause` / `steer` / `resume` / `cancel`（参照 [运行操作](../project-ops/SKILL.md)，变更状态前先一句话确认）。
+   - 用户询问进度、要求暂停、插话改思路、续跑或取消时，转译调用 `agent-workflow runs` / `gc [--project DIR] [--json]`（只读盘点运行残留、工作树与草稿引用）/ `status` / `logs -f` / `pause` / `steer` / `resume` / `cancel`（参照 [运行操作](../project-ops/SKILL.md)，变更状态前先一句话确认）。遇到 `Fix blocked:` 暂停时，查看对应运行目录的 `fix-blocked.json`，核对阻塞原因、涉及文件与证据验证状态。
 4. **合前确认与收尾**：
    - 只读核对 `status`、`run-summary.md` 与 `git diff --stat`。跨工作区只摘录“交接快照”一行。接手时按原计划、MR 和 Issue 回复核对实际运行状态、最新候选与独立 QA。当前仓未查到时说明查询范围，不能推断从未运行。未绑定的本地记录不能代替 GitLab 合前确认。
    - 绿灯 MR 按上文规则执行合并。走人工合入流程时，获用户明确同意后执行 `agent-workflow approve --merge --run ID`，在 GitLab 网页合入后再执行同一命令收尾。可用 `gitlab branches` 只读盘点短分支。

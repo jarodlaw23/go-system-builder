@@ -55,6 +55,8 @@ Orca 开发或返修超时、异常退出时先保存工作树快照，再回滚
 
 [`fw-v0.5.0`（`FW-0425`～`FW-0428`，`ADR-003`）](../decisions/ADR-003-v05-architecture-and-governance.md) 汇总了 v0.5 四批确定性加固与正式签核：`FW-0425`（`6f92b64`）统一 `gitlab next --run/--drain` 的 `dispatcher_host` 校验与跨轮后端重建、全入口检查命令闭合及远端可选 `known_commands`、`doctor` 只读磁盘诊断（`min_free_disk_mb`）与 `[AW_...]` 短错误码；`FW-0426`（`0f09c97`）分离 `SelfChecking` 开发与 QA 环境、统一 `verifySealedPass` 封印守卫（覆盖 `publishDelivery` 与 `approve --merge`）、持久化生效超时、显式标记 `candidate_audit` 完整度并动态披露 QA 认证边界；`FW-0427`（`006ff38`）引入 QA 两段式收敛指令、`fix-blocked.json` 阻塞诊断（不退预算）、严格只读 `gc` 运行态盘点、`artifact_paths` 可选 `always_load` 两层优先、通用参考校验脚本与 `init --minimal` 多栈只读建议；`FW-0428`（`4432cf3`）立 `ADR-003` 取代旧 8,000 行上限，从 `workflows.ts` 无损抽离 `src/cli/report-format.ts`（119 行，`workflows.ts` 1,394 行），显式补齐 `directives.receipt_bodies_omitted === true` 扩查触发，并正式升号 `0.5.0`（macOS 350/0/1 全量通过，其余平台矩阵见[FW-0428 验收](../plans/fw-v0.4.28.md)）。
 
+[`fw-v0.5.1`（`FW-0429`，`031e6e4`）](../plans/fw-v0.4.29.md) 完成复审缺陷收口：`gc` 新增 `metadata_ledger` 并按 `RemoteIntent` 状态识别历史 `remote-<64hex>`（覆盖无 worktree 时的共享 `test-dispatch` 租约窗口与盘点完整度检查，不存在项目目录退出 `1`）；`always_load` 多作业改为两轮准入、相同正文静默去重与准确逐项告警；`fixBlocked` 的 `evidence_ref` 与存储层命名规则对齐并严格禁 `/`；`doctor --probe-qa` 将磁盘状态拆离 `rolesValid`；`loadOptionalApproveConfig` 放行纯设计仓合法 `min_free_disk_mb` 并继续拒绝非法值；同步补齐 Layer A 的 `gc` 与 `fix-blocked.json` 排查指引（macOS 42 份测试 357/0/1 经官方 `reverify` 无截断复验通过）。
+
 ## v3.0 及 ADR-002 历史基线
 
 > **当前架构演进增补（相对下方 v3.0 终审基线，详见 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)）**：
