@@ -275,5 +275,5 @@ qa: { runtime: review, model: review-model, effort: medium }
 ## 7. 延伸文档索引（按分类查阅）
 
 - **快速上手与说明书（`docs/guides/`）**：[新项目与同事 5 分钟上手教程](docs/guides/getting-started.md) · [Orca Bot 日常使用说明书](docs/guides/orca-bot-playbook.md) · [老项目清理旧框架与迁移手册](docs/guides/migration-from-legacy.md) · [进阶与底层参考手册](docs/guides/advanced-reference.md)
-- **架构与决策（`docs/architecture/` · `docs/decisions/`）**：[框架架构蓝图](docs/architecture/framework-blueprint.md) · [ADR-001 核心决策](docs/decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](docs/decisions/ADR-002-ux-and-runtime-evolutions.md)
+- **架构与决策（`docs/architecture/` · `docs/decisions/`）**：[框架架构蓝图](docs/architecture/framework-blueprint.md) · [ADR-001 核心决策](docs/decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](docs/decisions/ADR-002-ux-and-runtime-evolutions.md) · [ADR-003 v0.5.0 架构治理](docs/decisions/ADR-003-v05-architecture-and-governance.md)
 - **版本计划与历史归档（`docs/plans/`）**：[版本与架构总索引](docs/README.md) · [早期能力与联调实测归档](docs/plans/archive/capability-matrix.md)

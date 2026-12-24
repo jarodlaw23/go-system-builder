@@ -1,6 +1,6 @@
 # 通用多 Agent 框架架构蓝图
 
-从[版本索引](../README.md)查当前候选、发布点和验证结果。下方 v3.0 正文保留原始设计和目标目录，部分目标跨越多个里程碑。历史取舍见 [ADR-001](../decisions/ADR-001-core-decisions.md) 与 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)，历史范围见 [V0 执行计划](../plans/archive/active-v0-execution-plan.md)和 [v3.0 签字版](../plans/archive/2026-12-06-final-execution-plan-v3.md)。
+从[版本索引](../README.md)查当前候选、发布点和验证结果。下方 v3.0 正文保留原始设计和目标目录，部分目标跨越多个里程碑。历史取舍见 [ADR-001](../decisions/ADR-001-core-decisions.md)、[ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md) 与 [ADR-003](../decisions/ADR-003-v05-architecture-and-governance.md)，历史范围见 [V0 执行计划](../plans/archive/active-v0-execution-plan.md)和 [v3.0 签字版](../plans/archive/2026-12-06-final-execution-plan-v3.md)。
 
 ## 当前实现与候选增量
 
@@ -64,7 +64,7 @@ Orca 开发或返修超时、异常退出时先保存工作树快照，再回滚
 > 2. **两层极简配置与零胶水交付**：支持 `agent-workflow setup --dev --qa --auto-fix` 全局默认与项目 10 行简写语法糖（`dev`/`qa`/`fix`/`checks`），内存展开后仍 100% 过六维 Schema 与 `qa-readonly`（默认 `['Read', 'Glob', 'Grep']` 只读审计工具）校验；支持 `execution_targets.*.commands.preflight` 前置体检与 `run delivery --plan-key <KEY>` 零胶水直跑（免手写 `delivery.json`）。
 > 3. **运行透明化、上下文装配与对抗式 QA**：增加 `runs` / `logs -f` 脱敏流式日志、`pause` 保留草稿与独立 `steer` 纠偏、`persist_session` 开发可选与 QA 双层硬禁；`assembleStageContext` 为各阶段自动注入规范引导、风险参考、`docs/solutions/` 复利文档、锁定设计切片、`fix` 失败卷宗（`failure_dossier`）与 QA 候选审计 Diff（`candidate_audit`），并强制执行 `forbidden_paths` 物理红线（`exit 2` 转 `PausedRedline`）。
 > 4. **GitLab 标准 SSOT、看板队列与表格回执**：Issue 正文采用标准 YAML `---` Frontmatter + 四段式中文结构（任务目标/范围与约束/执行与测试环境/`- [ ]`→`- [x]` 验收清单），支持跨机白名单作者验真 SSOT、`prio:*`/`type:*` 分类标签、`gitlab next` 优先级领单（`rework > ready-test > ready-dev`，`p0..p3`），以及含环境拓扑与检查命令/AC 证据矩阵表的中文交付报告；支持 RFC1918 私网 HTTP 显式开关与 `ready_to_merge` / `merged` 双态合前门禁。
-> 5. **Orca 原生深度集成、旧框架迁移防线、远端体检与体量护栏**：在运行起点直接于 Orca 中创建唯一规范任务分支子 Worktree（如 `bugfix/<iid>-<slug>`）及内部 `Workflow · <planKey>` 实时终端，并在同一子 Worktree 中拉起可见的 `Codex`/`Claude` 原生 Chat 会话（`orca agent launch --surface chat`，`git write-tree`/`read-tree` 确定性同步改动；不可用时自动降级 headless 沙盒），同时抑制内网 GitLab MR 徽标导致的桌面端无限转圈；新增 `doctor` 旧框架（`loop-harness`）混装硬检查、`--check-remote` 只读远端连通自检与 `migrate --cleanup-legacy` 安全迁移清理（默认 `--dry-run`、白名单保护与定制资产抢救识别），`init` 缺失时生成不覆盖的 `docs/README.md` 导航，`docs/solutions/` 支持平铺与 1 级分类子目录自动检索。随 `fw-v0.5.0` 增量演进，当前 `src/` 非测试 TS 代码实测 `12,610` 行（按 [ADR-003](../decisions/ADR-003-v05-architecture-and-governance.md) 实行模块级治理），运行期依赖仍维持 `ajv`、`ajv-formats`、`yaml` 三项不变。
+> 5. **Orca 原生深度集成、旧框架迁移防线、远端体检与体量护栏**：在运行起点直接于 Orca 中创建唯一规范任务分支子 Worktree（如 `bugfix/<iid>-<slug>`）及内部 `Workflow · <planKey>` 实时终端，并在同一子 Worktree 中拉起可见的 `Codex`/`Claude` 原生 Chat 会话（`orca agent launch --surface chat`，`git write-tree`/`read-tree` 确定性同步改动；不可用时自动降级 headless 沙盒），同时抑制内网 GitLab MR 徽标导致的桌面端无限转圈；新增 `doctor` 旧框架（`loop-harness`）混装硬检查、`--check-remote` 只读远端连通自检与 `migrate --cleanup-legacy` 安全迁移清理（默认 `--dry-run`、白名单保护与定制资产抢救识别），`init` 缺失时生成不覆盖的 `docs/README.md` 导航，`docs/solutions/` 支持平铺与 1 级分类子目录自动检索。随 `fw-v0.5.1` 增量演进，当前 `src/` 非测试 TS 代码实测 `12,669` 行（按 [ADR-003](../decisions/ADR-003-v05-architecture-and-governance.md) 实行模块级治理），运行期依赖仍维持 `ajv`、`ajv-formats`、`yaml` 三项不变。
 
 ## 一、顶层架构定位与核心设计定稿
 
@@ -138,7 +138,7 @@ flowchart TD
     end
 
     subgraph LAYER_A["底层承载 A：任意业务项目轻量化接入区（agent-workflow init/sync 接入，零引擎源码污染）"]
-        PROJ_FILES[".agents/skills（5+1入口）+ .agents/references（9份短参考）+ .workflow/（模型与环境配置）+ docs/ + tests/"]
+        PROJ_FILES[".agents/skills（8入口）+ .agents/references（11份短参考）+ .workflow/（模型与环境配置）+ docs/ + tests/"]
     end
 
     WH --> AD_POOL
@@ -549,7 +549,7 @@ go-system-builder/
 │
 ├── contracts/                                   # 【6 份标准 JSON Schema】
 │   ├── task.schema.json                         # plan_key, depth, risks[], depends_on[], write_paths[], forbidden_paths[]
-│   ├── agent-config.schema.json                 # 六维配置、config_dir、build_checks、parallel_checks 等契约校验
+│   ├── agent-config.schema.json                 # 六维配置、config_dir、build_checks、parallel_checks、known_commands、min_free_disk_mb、always_load 等契约校验
 │   ├── workflow.schema.json                     # 阶段路由、paused_from_stage 与预算定义
 │   ├── handoff.schema.json                      # request_id, commit_sha, spec_revision, 实际执行身份与流水线快照
 │   ├── environment.schema.json                  # 4步隔离环境生命周期与 expected_build_id
@@ -582,6 +582,8 @@ go-system-builder/
 │   │   ├── prompt-builder.ts                    # 上下文信封、设计切片、复利经验检索、失败卷宗与 QA 审计包组装
 │   │   ├── gates.ts                             # 设计锁 SHA、删测 exit 2 红线、写边界、AC 归属与 MR 合前门禁
 │   │   ├── policy.ts                            # protected-commands.json 拦截器
+│   │   ├── recipe-checks.ts                     # [AW_...] 短错误码与全入口检查配方闭合校验
+│   │   ├── gc.ts                                # 严格只读运行态盘点、租约窗口核对与 metadata_ledger
 │   │   ├── state-machine.ts                     # 唯一合法状态转换器与持久化预算计数
 │   │   ├── runner-design.ts                     # 设计层执行流、approve 与原单复用
 │   │   ├── runner-delivery.ts                   # 交付主循环、build_checks、QA 密封补测与 run-summary.md
@@ -601,17 +603,20 @@ go-system-builder/
 │       ├── probe-qa.ts                          # doctor [--check-remote] [--probe-qa]
 │       ├── workflows.ts                         # run design|delivery / approve / dispatch / reverify
 │       ├── lifecycle.ts                         # submit / resume / cancel / approve --merge
-│       ├── ops.ts                               # runs / status / logs / pause / steer
+│       ├── ops.ts                               # runs / status / logs / pause / steer / gc
+│       ├── report-format.ts                     # 纯报告与拓扑格式化辅助，从 workflows.ts 无损抽离
 │       ├── gitlab.ts                            # gitlab bootstrap / branches / next [--run [--drain]] / close
 │       └── migrate.ts                           # migrate --cleanup-legacy 旧框架安全迁移与资产抢救
 │
-├── tests/                                       # 35 份框架自动化测试套件（node:test，覆盖契约、门禁、容错与集成）
-├── examples/demo-receipt-app/                   # 隔离虚构收款核销演示项目（零业务隐私数据）
+├── tests/                                       # 40 份框架自动化测试套件（连同 examples/demo-receipt-app/ 共 42 份 node:test，覆盖契约、门禁、容错与集成）
+├── examples/
+│   ├── artifact-checks/                         # check-doc-body.mjs / check-ui-summary.mjs 通用产物参考校验脚本
+│   └── demo-receipt-app/                        # 隔离虚构收款核销演示项目（零业务隐私数据）
 └── docs/                                        # 【四区规范化框架文档】
     ├── README.md                                # 文档总导航与版本变更索引
     ├── guides/                                  # 说明书与实操教程（5分钟上手 / Orca Bot 说明书 / 迁移手册 / 进阶参考）
     ├── architecture/framework-blueprint.md      # 唯一现行架构蓝图（本文档）
-    ├── decisions/                               # ADR-001 / ADR-002 长期架构决策记录
+    ├── decisions/                               # ADR-001 / ADR-002 / ADR-003 长期架构决策记录
     └── plans/                                   # fw-v0.4.* 版本实施单与 archive/ 历史基线归档
 ```
 

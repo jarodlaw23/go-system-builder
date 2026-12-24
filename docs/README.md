@@ -92,6 +92,6 @@
 
 ## 查阅与维护约定
 
-- 使用与接入教程统一放在 `docs/guides/`；现行架构只维护 [架构蓝图](architecture/framework-blueprint.md)；长期设计取舍写入 [ADR-001](decisions/ADR-001-core-decisions.md) 与 [ADR-002](decisions/ADR-002-ux-and-runtime-evolutions.md)。
+- 使用与接入教程统一放在 `docs/guides/`；现行架构只维护 [架构蓝图](architecture/framework-blueprint.md)；长期设计取舍写入 [ADR-001](decisions/ADR-001-core-decisions.md)、[ADR-002](decisions/ADR-002-ux-and-runtime-evolutions.md) 与 [ADR-003](decisions/ADR-003-v05-architecture-and-governance.md)。
 - [历史实施基线](plans/archive/active-v0-execution-plan.md)覆盖 V0.0 至 V0.4b，[早期能力矩阵](plans/archive/capability-matrix.md)记载当时实测环境，均已归入 `docs/plans/archive/`。
 - 每轮新版本只维护一份 `docs/plans/fw-v*.md`（参照[实施计划模板](../templates/implementation-plan.md)），登记起点、变更原因、架构有无变化、对外兼容、验收证据和回退方法；里程碑结束后将过时草稿移入 `docs/plans/archive/`。
