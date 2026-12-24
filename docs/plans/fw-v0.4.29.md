@@ -21,7 +21,7 @@
    - 全部作业下载完成后采用**两轮准入**（每路径候选均按**回执倒序**遍历；注：并行检查保留声明顺序，故此处不承诺墙钟时间最新，仅优先末尾回执副本），并按 `ref.path` 对相同 `item.text` 静默去重：
      - **第一轮（保底覆盖）**：按 `required` 声明顺序，为每个 `ref.path` 最多准入 **1 份**可放入 `remaining - reserve` 的副本，防止单路径多份不同副本挤占其他必需路径的首份预算；
      - **第二轮（补充不同副本）**：按 `required` 声明顺序，为各路径遍历其余**内容不同**的副本，能放入 `remaining - reserve` 则追加进 `alwaysLoaded`；若仍超预算且该路径已载入（`loadedCount > 0`），追加 `'text byte budget exceeded (additional job copy omitted)'`；
-   - 当某路径 **`loadedCount === 0`** 时，按确定性优先级输出既有精确文案（任一副本因字节预算未载入 → `'text byte budget exceeded'`；否则任一副本下载/读取/超限/非文本失败 → `'missing, unreadable, oversized or non-text'`；否则因名额跳过 → `'download reference limit'`）；当 `loadedCount > 0` 时，绝不再输出 `'missing, unreadable, oversized or non-text'` 或 `'download reference limit'` 误报。
+   - 当某路径 **`loadedCount === 0`** 时，对该路径**逐项输出所有实际命中的失败原因**（`budgetExceeded` → `'text byte budget exceeded'`；`readFailed` → `'missing, unreadable, oversized or non-text'`；`slotLimited` → `'download reference limit'`），完整保留既有 `tests/qa-convergence-gc-and-init.test.ts:569-582` 全部断言（包括 `required-31.txt: download reference limit`）且不隐瞒同路径多作业的真实失败；当 `loadedCount > 0` 时，绝不再输出 `'missing, unreadable, oversized or non-text'` 或 `'download reference limit'` 误报，仅在存在不同额外副本超预算时追加 `'text byte budget exceeded (additional job copy omitted)'`。
 3. **【P2-3】`fixBlocked` 的 `evidence_ref` 与存储层命名规则对齐**（`src/cli/workflows.ts`）：
    - 与 `FileStateStore.assertArtifactName`（`src/engine/store.ts:86-88`）对齐并保留更严格的 `..` 禁令：将正则改为 `/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/`，禁止 `/`、结尾 `.` 与 `..`，同时保持 `unchanged(ref)` 脱敏一致性校验。
 4. **【P2-4】`doctor --probe-qa` 区分磁盘问题与角色配置问题**（`src/cli/index.ts`）：
@@ -34,7 +34,7 @@
    - 在 `loadOptionalApproveConfig` 无非设计键返回 `undefined` 前调用 `validateMinFreeDiskMb(snapshot.raw.min_free_disk_mb)`（保留 `tests/dispatch-and-recipe-preflight.test.ts:488` 对 `min_free_disk_mb: 0` 的拒绝，同时放行合法值）；
    - `loadMinFreeDiskMb` 复用 `validateMinFreeDiskMb`；保持 `doctor` 对仅含 `min_free_disk_mb`（含 `--global`）的回退诊断不变，且 `--probe-qa` / `--check-remote` 遇到无效配置时仍先于磁盘检查抛错退出。
 6. **Layer A 入口补齐 + `0.5.1` 升号 + 回归测试**：
-   - 在 `.agents/skills/project-ops/SKILL.md`、`.agents/skills/project-orchestrator/SKILL.md` 与 `templates/orca/bot-soul.md` 简洁补齐 `agent-workflow gc [--project DIR] [--json]`（严格只读盘点残留）与 `Fix blocked:` 暂停时查看运行目录 `fix-blocked.json` 诊断的指引（不改既有规则与 `tests/contracts-and-init.test.ts` 全部断言）；
+   - 在 `templates/orca/bot-soul.md`（交付单内修改）简洁补齐 `agent-workflow gc [--project DIR] [--json]`（严格只读盘点残留）与 `Fix blocked:` 暂停时查看运行目录 `fix-blocked.json` 诊断的指引（不改既有规则与 `tests/contracts-and-init.test.ts` 全部断言）；`.agents/skills/project-ops/SKILL.md` 与 `.agents/skills/project-orchestrator/SKILL.md` 因 Codex `workspace-write` 沙箱将 `.agents/` 设为物理只读，移至合入后纯文档/Layer A 收尾提交中同步补齐（随 `README.md`/`docs/` 一并复跑契约测试核验）；
    - 仅将 `package.json:3` 与 `package-lock.json:3,9` 的 `"version"` 从 `"0.5.0"` 升至 `"0.5.1"`（零依赖、零脚本改动）；
    - 更新仓库内全部硬编码 `0.5.0` 的测试字面量：`tests/external-project-binding.test.ts:12,307` 与 `tests/report-format-and-release.test.ts:15,18,19,20`（配锚定设计基线 SHA 的 `test_diff_justification`）；`README.md:34`、`docs/README.md` 与 `docs/architecture/framework-blueprint.md` 等文档指向留待合入后纯文档提交同步（隔离交付期间 `docs/` 与 `README.md` 保持禁改）；
    - 新增 `tests/v051-gc-artifacts-and-doctor.test.ts`（总计 42 份测试文件），完整覆盖上述 6 项修复与边界反例。
@@ -57,14 +57,12 @@
   - `src/cli/workflows.ts`
   - `src/cli/index.ts`
   - `src/config/loader.ts`
-  - `.agents/skills/project-ops/SKILL.md`
-  - `.agents/skills/project-orchestrator/SKILL.md`
   - `templates/orca/bot-soul.md`
   - `tests/external-project-binding.test.ts`（仅第 12、307 行版本字面量，附 `test_diff_justification`）
   - `tests/report-format-and-release.test.ts`（仅第 15、18、19、20 行版本字面量，附 `test_diff_justification`）
   - `tests/v051-gc-artifacts-and-doctor.test.ts`（新增）
 - **`forbidden_paths`**：
-  - `docs/`、`README.md`、`contracts/`、`.claude/`、`.agent-runtime/`、`.workflow/`、`examples/`
+  - `docs/`、`README.md`、`contracts/`、`.agents/`、`.claude/`、`.agent-runtime/`、`.workflow/`、`examples/`
   - `src/engine/state-machine.ts`、`src/engine/runner-delivery.ts`、`src/engine/runner-design.ts`、`src/engine/gates.ts`、`src/engine/recipe-checks.ts`、`src/engine/router.ts`、`src/engine/prompt-builder.ts`、`src/engine/store.ts`、`src/engine/lease.ts`、`src/engine/dispatcher.ts`
   - `src/integrations/`、`src/executors/`、`src/adapters/`、`src/contracts/`
   - `src/cli/gitlab.ts`、`src/cli/lifecycle.ts`、`src/cli/init.ts`、`src/cli/role.ts`、`src/cli/migrate.ts`、`src/cli/probe-qa.ts`、`src/cli/report-format.ts`
@@ -76,7 +74,7 @@
 | AC | 必测 | 检查命令 | 验收标准（Given / When / Then） |
 | --- | :---: | --- | --- |
 | **AC-1** | 是 | `self-check` | Given 更新后的源码与版本文件，When 执行 `self-check`（`npm run build`、`--version === fw-v0.5.1`、运行依赖检查），Then 零错误编译、CLI 输出 `fw-v0.5.1`、运行依赖仍仅为 `ajv`、`ajv-formats`、`yaml`。 |
-| **AC-2** | 是 | `fixed-e2e` | Given 全部 42 份测试文件（41 份既有 + 新增 `tests/v051-gc-artifacts-and-doctor.test.ts`），When 执行 `fixed-e2e` 全量回归，Then 全部用例零失败、仅保留既有 1 条 `real-cli-smoke` 默认跳过，且两份既有测试仅更新 `0.5.0` → `0.5.1` 版本字面量；同时 `tests/v051-gc-artifacts-and-doctor.test.ts` 完整证实：① `gc` 正确将历史 `remote-<64hex>`（含 `stage: Testing` + `status: completed/paused/running`）按 `RemoteIntent` 状态分类、将盘点完整且无资源无活跃租约的合法 `gitlab-{adoption,approval,delivery,binding}-<64hex>` 与 `test-claims-<64hex>` 归类为 `metadata_ledger`（损坏/缺失或盘点不完整保持 `unknown_state`，`test-claims-*` 在尚无 worktree 但共享 `test-dispatch` 租约存活时仍报 `active_lease`，无租约有资源归为 `non_terminal_unleased`）、对不存在 `--project` 目录记录 `skippedEntries: [{ path: '.', reason: 'ENOENT' }]` 并退出码 `1`；② `always_load: true` 多作业场景下，仅后续作业存在的产物不产生 `missing` 误报、跨作业相同正文静默去重、两轮准入保障多路径首份不被单路径多份副本饿死（回执倒序优先末尾副本）、仅在 `loadedCount === 0` 时报缺失/超限（存在不同额外副本超预算时仅追加 `(additional job copy omitted)`），并保留 `!jobs.size` 时的 `'no verification job'`；③ `fixBlocked` 拒绝含 `/` 或结尾 `.` 的 `evidence_ref` 且继续接受合法 artifact 名；④ `doctor --probe-qa` 在有效角色配置 + 低磁盘/不可读磁盘下返回对应磁盘诊断文案且不发起探测、不误报“角色配置无效”，同时普通 `doctor` 仍诊断仅含 `min_free_disk_mb` 的配置且 `--probe-qa` 仍对无效配置提前报错；⑤ `loadOptionalApproveConfig` 放行纯设计仓合法 `min_free_disk_mb` 且继续拒绝非法值（如 `0`）；⑥ `project-ops/SKILL.md`、`project-orchestrator/SKILL.md` 与 `templates/orca/bot-soul.md` 均包含 `gc` 只读盘点与 `fix-blocked.json` 诊断指引且零私有地址/路径泄漏。 |
+| **AC-2** | 是 | `fixed-e2e` | Given 全部 42 份测试文件（41 份既有 + 新增 `tests/v051-gc-artifacts-and-doctor.test.ts`），When 执行 `fixed-e2e` 全量回归，Then 全部用例零失败、仅保留既有 1 条 `real-cli-smoke` 默认跳过，且两份既有测试仅更新 `0.5.0` → `0.5.1` 版本字面量；同时 `tests/v051-gc-artifacts-and-doctor.test.ts` 完整证实：① `gc` 正确将历史 `remote-<64hex>`（含 `stage: Testing` + `status: completed/paused/running`）按 `RemoteIntent` 状态分类、将盘点完整且无资源无活跃租约的合法 `gitlab-{adoption,approval,delivery,binding}-<64hex>` 与 `test-claims-<64hex>` 归类为 `metadata_ledger`（损坏/缺失或盘点不完整保持 `unknown_state`，`test-claims-*` 在尚无 worktree 但共享 `test-dispatch` 租约存活时仍报 `active_lease`，无租约有资源归为 `non_terminal_unleased`）、对不存在 `--project` 目录记录 `skippedEntries: [{ path: '.', reason: 'ENOENT' }]` 并退出码 `1`；② `always_load: true` 多作业场景下，仅后续作业存在的产物不产生 `missing` 误报、跨作业相同正文静默去重、两轮准入保障多路径首份不被单路径多份副本饿死（回执倒序优先末尾副本）、在 `loadedCount === 0` 时逐项输出所有实际命中的失败原因（含 `required-31.txt: download reference limit`，存在不同额外副本超预算时仅追加 `(additional job copy omitted)`），并保留 `!jobs.size` 时的 `'no verification job'`；③ `fixBlocked` 拒绝含 `/` 或结尾 `.` 的 `evidence_ref` 且继续接受合法 artifact 名；④ `doctor --probe-qa` 在有效角色配置 + 低磁盘/不可读磁盘下返回对应磁盘诊断文案且不发起探测、不误报“角色配置无效”，同时普通 `doctor` 仍诊断仅含 `min_free_disk_mb` 的配置且 `--probe-qa` 仍对无效配置提前报错；⑤ `loadOptionalApproveConfig` 放行纯设计仓合法 `min_free_disk_mb` 且继续拒绝非法值（如 `0`）；⑥ `templates/orca/bot-soul.md` 包含 `gc` 只读盘点与 `fix-blocked.json` 诊断指引且零私有地址/路径泄漏（`.agents/skills/` 两份指南在合入后纯文档/Layer A 提交中同步补齐并复跑契约测试）。 |
 
 ---
 
@@ -98,3 +96,4 @@
   - **P2-1**：明确保留 `'no verification job'` 与 `loadedCount === 0` 混合失败下的确定性告警优先级；
   - **P2-2**：显式补充 `doctor` 对仅含 `min_free_disk_mb` 的回退诊断与 `--probe-qa` 无效配置提前报错测试要求；
   - **P2-3**：明确 `README.md:34` 等当前版本文档指针在合入后纯文档提交中同步。
+- **首轮试跑（`2a462f13`，已取消）回填修订**：Codex 开发沙箱物理限制 `.agents/` 为只读，且检出 `required-31.txt` 在 `readFailed && slotLimited` 同时命中时压制 `'download reference limit'` 与 `tests/qa-convergence-gc-and-init.test.ts:575-582` 冲突。本修订将两份 `.agents/skills/*.md` 移至合入后纯文档/Layer A 提交，并将 `loadedCount === 0` 改为逐项输出所有实际命中的失败原因；另注明 Codex 沙箱禁止回环端口监听（43 项替身测试属沙箱预期限制），开发期只需跑 `npm run build` 及非网络单测即可提交，完整 `fixed-e2e` 由引擎在沙箱外执行。
