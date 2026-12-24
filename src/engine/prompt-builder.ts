@@ -1,7 +1,7 @@
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { environmentSecrets, redactText } from '../adapters/process-tree.js';
+import { environmentSecrets, isSensitiveKey, redactText } from '../adapters/process-tree.js';
 import { git, gitDiffEntries, isSha, readBlob } from '../integrations/git.js';
 import type { TaskSpec } from '../integrations/task-backend.js';
 import type { WorkflowTask } from '../types/index.js';
@@ -103,11 +103,15 @@ export function clipUtf8(value: string, limit: number): string {
   return out;
 }
 
-export function safePromptText(value: string, secrets: readonly string[], limit?: number): string {
-  const redacted = redactText(value, secrets).replace(
-    /(?<![\w-])["']?[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\])/gi,
-    '[REDACTED]',
+export function stripRedactedKeyPrefixes(text: string): string {
+  return text.replace(
+    /(?<![\w-])["']?([\w-]+)["']?\s*[:=]\s*(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\])/g,
+    (match, key: string) => isSensitiveKey(key) ? '[REDACTED]' : match,
   );
+}
+
+export function safePromptText(value: string, secrets: readonly string[], limit?: number): string {
+  const redacted = stripRedactedKeyPrefixes(redactText(value, secrets));
   const clipped = (limit === undefined ? redacted : clipUtf8(redacted, limit)).replace(/[:=]\s*$/, '');
   const encoded = JSON.stringify(clipped);
   if (redactText(encoded, secrets) === encoded) return clipped;
@@ -277,14 +281,6 @@ function clipMarked(value: string, limit: number, note: string): { text: string;
 function fitBudget(pack: StageContextPack, maxBytes: number, designNote: string, secrets: readonly string[]): StageContextPack {
   const bytes = () => Buffer.byteLength(JSON.stringify(pack));
   if (bytes() <= maxBytes) return pack;
-  if (pack.candidate_audit?.diff) {
-    const previousBytes = Buffer.byteLength(pack.candidate_audit.diff);
-    const target = Math.max(0, previousBytes - (bytes() - maxBytes) - 64);
-    if (target < previousBytes) {
-      pack.candidate_audit.diff = clipUtf8(pack.candidate_audit.diff, target);
-      pack.candidate_audit.diff_truncated = true;
-    }
-  }
   if (bytes() > maxBytes && pack.matched_references?.length) {
     pack.matched_references = pack.matched_references.slice(0, 1).map(ref => ({ ...ref, content: clipUtf8(ref.content, 1_500) }));
   }
@@ -292,6 +288,12 @@ function fitBudget(pack: StageContextPack, maxBytes: number, designNote: string,
   if (bytes() > maxBytes) delete pack.compound_solutions;
   if (bytes() > maxBytes && pack.skill_guide) pack.skill_guide = clipUtf8(pack.skill_guide, 1_500);
   if (bytes() > maxBytes) delete pack.skill_guide;
+  if (bytes() > maxBytes && pack.candidate_audit?.diff) {
+    const previousBytes = Buffer.byteLength(pack.candidate_audit.diff);
+    const target = Math.max(0, previousBytes - (bytes() - maxBytes) - 64);
+    pack.candidate_audit.diff = safePromptText(pack.candidate_audit.diff, secrets, target);
+    pack.candidate_audit.diff_truncated = true;
+  }
   const previous = pack.failure_dossier?.previous_result;
   if (bytes() > maxBytes && previous?.summary && Buffer.byteLength(previous.summary) > 1_500) {
     previous.summary = safePromptText(previous.summary, secrets, 1_500);

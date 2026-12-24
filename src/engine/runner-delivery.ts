@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { redactText, environmentSecrets } from '../adapters/process-tree.js';
+import { redactText, environmentSecrets, isSensitiveKey } from '../adapters/process-tree.js';
 import { validateBuildChecks, validateContract } from '../contracts/validator.js';
 import { safeExecutionId, type BuildChecks, type ExecutionResult } from '../executors/interface.js';
 import { assertCleanCandidate, assertDescendant, carryOverDeltaToWorktree, git, gitDiffEntries, headSha, isSha, pinCandidate, resolveCommit, type CarryOverResult } from '../integrations/git.js';
@@ -13,7 +13,7 @@ import {
 } from './gates.js';
 import { FileStateStore } from './store.js';
 import { ManualPause, withCancellation, withLease, type Lease } from './lease.js';
-import { clipUtf8, safePromptText } from './prompt-builder.js';
+import { clipUtf8, safePromptText, stripRedactedKeyPrefixes } from './prompt-builder.js';
 import { isEditableStage, isPauseSource, transition, type PauseSource, type WorkflowStage } from './state-machine.js';
 
 export type FixKind = 'product_defect' | 'test_defect';
@@ -198,7 +198,7 @@ function redactEvidence(value: unknown, secrets = environmentSecrets()): unknown
   if (Array.isArray(value)) return value.map(entry => redactEvidence(entry, secrets));
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([key, entry]) => [
-      key, typeof entry === 'string' && /api[_-]?key|token|password|passwd|secret|credential|authorization/i.test(key)
+      key, typeof entry === 'string' && isSensitiveKey(key)
         ? '[REDACTED]' : redactEvidence(entry, secrets),
     ]));
   }
@@ -276,7 +276,7 @@ function reviewedManifestChange(old: string | undefined, manifest: string): bool
     (!isDeepStrictEqual(oldReason, newReason) || expanded.size > new Set(oldPaths).size);
 }
 // Nested JSON escapes quotes in masked values. Keep the placeholder without its credential label.
-const promptNote = (text: string) => text.replace(/\b[\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*["']?\s*[:=]\s*"\[REDACTED\]"/gi, '[REDACTED]');
+const promptNote = stripRedactedKeyPrefixes;
 
 export function designConflict(designRef: string, summary: string): string {
   return [

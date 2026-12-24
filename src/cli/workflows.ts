@@ -711,15 +711,15 @@ export async function deliveryRecipe(
         prompt = buildJson();
       }
       for (const trim of [
+        () => { delete contextPack.matched_references; },
+        () => { delete contextPack.compound_solutions; },
+        () => { delete contextPack.skill_guide; },
         () => {
           if (contextPack.candidate_audit?.diff) {
             contextPack.candidate_audit.diff = '';
             contextPack.candidate_audit.diff_truncated = true;
           }
         },
-        () => { delete contextPack.matched_references; },
-        () => { delete contextPack.compound_solutions; },
-        () => { delete contextPack.skill_guide; },
         () => {
           const designResume = stageDirectives.design_resume;
           if (designResume?.conflict_summary) {

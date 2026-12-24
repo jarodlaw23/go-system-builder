@@ -414,7 +414,13 @@ test('candidate audit distinguishes zero changes, a complete diff, redaction, an
   assert.equal(complete.changed_files_total, 1);
   assert.equal(complete.diff_truncated, false);
   assert.match(complete.diff, /\+verified/);
-  const clipped = (await pack(f.candidateSha, Buffer.byteLength(JSON.stringify(fullPack)) - 1_200)).candidate_audit!;
+  const fullPackBytes = Buffer.byteLength(JSON.stringify(fullPack));
+  const relieved = await pack(f.candidateSha, fullPackBytes - 1_200);
+  assert(Buffer.byteLength(JSON.stringify(relieved.matched_references ?? [])) <
+    Buffer.byteLength(JSON.stringify(fullPack.matched_references)));
+  assert.deepEqual(relieved.candidate_audit, complete);
+  const { matched_references, compound_solutions, skill_guide, ...essential } = fullPack;
+  const clipped = (await pack(f.candidateSha, Buffer.byteLength(JSON.stringify(essential)) - 600)).candidate_audit!;
   assert.equal(clipped.diff_truncated, true);
   assert(complete.diff.startsWith(clipped.diff));
   assert(clipped.diff.length > 0 && clipped.diff.length < complete.diff.length);

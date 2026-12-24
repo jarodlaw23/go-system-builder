@@ -27,9 +27,21 @@ export function processEnvironment(env = process.env): NodeJS.ProcessEnv {
   return protectedEnv.size ? Object.fromEntries(Object.entries(env).filter(([name]) => !protectedName(name))) : env;
 }
 
+export function isSensitiveKey(key: string): boolean {
+  const words = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z])(?=[A-Z][a-z])/g, '$1 ')
+    .toLowerCase()
+    .replace(/([a-z])([0-9])/g, '$1 $2')
+    .replace(/([0-9])([a-z])/g, '$1 $2')
+    .split(/[^a-z0-9]+/).filter(Boolean);
+  return words.some((word, i) => /(?:(?:api|secret)keys?|tokens?|passwords?|passwd|secrets?|credentials?|authorizations?)$/.test(word) ||
+    (word.endsWith('api') && /^keys?$/.test(words[i + 1] ?? '')));
+}
+
 export function environmentSecrets(env: NodeJS.ProcessEnv = process.env): string[] {
   return Object.entries(env).flatMap(([key, value]) =>
-    value && (protectedName(key) || (value.length >= 8 && /token|password|passwd|secret|api_?key|credential|authorization/i.test(key)
+    value && (protectedName(key) || (value.length >= 8 && isSensitiveKey(key)
       && !/(?:^|_)(?:enabled(?:_|$)|mode$|flag$)/i.test(key)
       && !/^(?:true|false|yes|no|on|off|null|none|enabled|disabled|undefined)$/i.test(value.trim())))
       ? [value]
@@ -40,21 +52,65 @@ export function environmentSecrets(env: NodeJS.ProcessEnv = process.env): string
 const usageKeys = new Set([
   'input_tokens', 'output_tokens', 'cached_input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens',
   'total_tokens', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheReadTokens', 'totalTokens',
+  'thinking_tokens', 'ephemeral_1h_input_tokens', 'ephemeral_5m_input_tokens', 'cacheReadInputTokens',
+  'cacheCreationInputTokens', 'maxOutputTokens', 'thinkingTokens', 'cacheCreationEphemeral5mInputTokens',
+  'cacheCreationEphemeral1hInputTokens', 'reasoning_tokens', 'reasoningTokens', 'cached_tokens', 'cachedTokens',
+  'max_output_tokens', 'prompt_tokens', 'completion_tokens', 'promptTokens', 'completionTokens',
 ]);
+const usageContainerKeys = new Set([
+  'output_tokens_details', 'input_tokens_details', 'prompt_tokens_details', 'completion_tokens_details',
+  'outputTokensDetails', 'inputTokensDetails', 'promptTokensDetails', 'completionTokensDetails',
+]);
+const stripAnsi = (value: string) => value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
 
 export function redactText(value: string, secretValues: readonly string[] = []): string {
-  let text = value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  let text = stripAnsi(value);
   for (const secret of [...new Set(secretValues)].sort((a, b) => b.length - a.length)) {
     if (secret) text = text.split(secret).join(REDACTED);
   }
-  return text
+  text = text
     .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g, REDACTED)
     .replace(/\b(Bearer|Basic)\s+[a-zA-Z0-9._~+/=-]+/gi, `$1 ${REDACTED}`)
     .replace(/:\/\/[^\s\/@:]+:[^\s\/@]+@/g, `://${REDACTED}@`)
-    .replace(/\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|AKIA[A-Z0-9]{16})\b/g, REDACTED)
-    .replace(/(?<![\w-])(["']?([\w-]*(?:api[_-]?key|token|password|passwd|secret|credential|authorization)[\w-]*)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;[\]{}]+)/gi,
-      (match: string, prefix: string, key: string) => usageKeys.has(key) && /^(?:0|[1-9][0-9]*|null)$/u.test(match.slice(prefix.length))
-        ? match : prefix + '"' + REDACTED + '"');
+    .replace(/\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|AKIA[A-Z0-9]{16})\b/g, REDACTED);
+
+  const prefixRe = /(?<![\w-])["']?([\w-]+)["']?\s*[:=]\s*/g;
+  const valueRe = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;[\]{}]+/y;
+  const parts: string[] = [];
+  let copied = 0;
+  for (let prefix = prefixRe.exec(text); prefix; prefix = prefixRe.exec(text)) {
+    const key = prefix[1]!;
+    if (!isSensitiveKey(key)) continue;
+    const start = prefixRe.lastIndex;
+    valueRe.lastIndex = start;
+    const entry = valueRe.exec(text);
+    if (!entry) continue;
+    prefixRe.lastIndex = valueRe.lastIndex;
+    if (usageKeys.has(key) && /^(?:0|[1-9][0-9]*|null)$/u.test(entry[0])) continue;
+    parts.push(text.slice(copied, start), '"' + REDACTED + '"');
+    copied = prefixRe.lastIndex;
+  }
+  parts.push(text.slice(copied));
+  return parts.join('');
+}
+
+const isJsonObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+export function redactJsonValue(value: unknown, secrets: readonly string[], depth = 0): unknown {
+  if (depth > 64) return REDACTED;
+  if (typeof value === 'string') return redactText(value, secrets);
+  if (Array.isArray(value)) return value.map(entry => redactJsonValue(entry, secrets, depth + 1));
+  if (!isJsonObject(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, entry]) => {
+    const safeKey = redactText(key, secrets);
+    if (!isSensitiveKey(key) || (usageContainerKeys.has(key) && isJsonObject(entry))) {
+      return [safeKey, redactJsonValue(entry, secrets, depth + 1)];
+    }
+    const usageCount = entry === null || (typeof entry === 'number' && Number.isSafeInteger(entry) && entry >= 0);
+    return [safeKey, depth < 64 && usageKeys.has(key) && usageCount &&
+      redactText(String(entry), secrets) === String(entry) ? entry : REDACTED];
+  }));
 }
 
 class Capture {
@@ -93,7 +149,7 @@ class Lines {
   private inPrivateKey = false;
   private sensitiveLine = false;
   private suffix = '';
-  constructor(private limit: number, private secrets: string[], private emit: (line: string) => void) {}
+  constructor(private limit: number, private secrets: readonly string[], private emit: (line: string) => void) {}
 
   add(chunk: Buffer): void {
     for (let start = 0; start < chunk.length;) {
@@ -120,9 +176,23 @@ class Lines {
     const text = oversized ? '' : Buffer.concat(this.parts).toString('utf8').replace(/\r$/, '');
     this.parts = [];
     this.size = 0;
-    this.emit(oversized ? TRUNCATED_LINE : this.sensitiveLine ? REDACTED : redactText(text, this.secrets));
+    this.emit(oversized ? TRUNCATED_LINE : this.sensitiveLine ? REDACTED : this.safeLine(text));
     this.sensitiveLine = this.inPrivateKey;
     this.suffix = '';
+  }
+
+  private safeLine(text: string): string {
+    const cleaned = stripAnsi(text).trim();
+    if (cleaned.startsWith('{') && cleaned.endsWith('}')) {
+      try {
+        const parsed: unknown = JSON.parse(cleaned);
+        if (isJsonObject(parsed)) {
+          const output = JSON.stringify(redactJsonValue(parsed, this.secrets));
+          if (!this.secrets.some(secret => secret && output.includes(secret))) return output;
+        }
+      } catch { /* Fall back to text redaction for malformed JSON. */ }
+    }
+    return redactText(text, this.secrets);
   }
 
   flush(): void { if (this.size) this.finish(); }
@@ -223,6 +293,7 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
     let observerFailed = false;
     let closed = false;
     const lineSecrets = secretValues.flatMap(secret => [JSON.stringify(secret).slice(1, -1), ...secret.split(/\r?\n/)]);
+    const streamSecrets = [...secretValues, ...lineSecrets];
     let tap = false;
     let tapBudget = Math.min(logLimit, 1200);
     const tapFailures: string[] = [];
@@ -242,11 +313,11 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
     const observers = (['stdout', 'stderr'] as const).map(stream => {
       const capture = stream === 'stdout' ? stdout : stderr;
       const onLine = options.onLine;
-      const lines = onLine ? new Lines(lineLimit, lineSecrets, line => {
+      const lines = onLine ? new Lines(lineLimit, streamSecrets, line => {
         if (observerFailed) return;
         try { onLine(stream, line); }
         catch { observerFailed = true; if (!closed) stop('abort'); }
-      }) : stream === 'stdout' ? new Lines(Math.min(lineLimit, 1024), lineSecrets, observeTap) : undefined;
+      }) : stream === 'stdout' ? new Lines(Math.min(lineLimit, 1024), streamSecrets, observeTap) : undefined;
       child[stream].on('data', (chunk: Buffer) => { capture.add(chunk); lines?.add(chunk); });
       return lines;
     });

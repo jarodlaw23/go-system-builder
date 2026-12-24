@@ -6,7 +6,7 @@ import { assertIsolatedWorktree } from '../integrations/worktree.js';
 import type { RuntimeSpec } from '../types/index.js';
 import type { AgentRequest, AgentResult, AgentUsage, TranscriptEntry } from './interface.js';
 import { optionError, runtimeAdvice, runtimeFailure, withoutRuntimeWarnings, type RuntimeFailure } from './options.js';
-import { environmentSecrets, LOG_LIMIT_BYTES, REDACTED, TRUNCATED_LINE, redactText, runProcess } from './process-tree.js';
+import { environmentSecrets, LOG_LIMIT_BYTES, REDACTED, TRUNCATED_LINE, redactJsonValue, redactText, runProcess } from './process-tree.js';
 
 const FILE_OUT_LIMIT_BYTES = 65_536;
 
@@ -100,8 +100,15 @@ interface NativeInvocation { args: string[]; stdin?: string; env?: NodeJS.Proces
 
 function safeFileOut(value: string, secrets = environmentSecrets()): string | undefined {
   const trimmed = value.trim();
-  const sanitized = redactText(trimmed, secrets);
-  if (!trimmed || sanitized !== trimmed || trimmed.includes(REDACTED)) return undefined;
+  if (!trimmed || trimmed.includes(REDACTED) || redactText(trimmed, secrets) !== trimmed) return undefined;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(trimmed); }
+    catch { return trimmed; }
+    try {
+      if (JSON.stringify(redactJsonValue(parsed, secrets)) !== JSON.stringify(parsed)) return undefined;
+    } catch { return undefined; }
+  }
   return trimmed;
 }
 

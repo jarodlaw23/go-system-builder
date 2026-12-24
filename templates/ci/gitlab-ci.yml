@@ -10,10 +10,16 @@ workflow:
 workflow-verify:
   tags: [workflow-isolated]
   variables:
+    GIT_STRATEGY: fetch
+    # Keep full history so pinned candidates remain available for verification.
     GIT_DEPTH: "0"
+    # Do not override this with "none" in project CI/CD variables.
+    GIT_CLEAN_FLAGS: "-ffdx"
+    GIT_FETCH_EXTRA_FLAGS: "--prune --quiet --no-tags"
   script:
     - |
       set -eu
+      rm -rf -- workflow
       # Register each project's check IDs here AND in the protected shared script.
       case "${VERIFY_COMMAND_ID:-}" in
         verify|self-check|fixed-e2e|ci-verify) ;;
