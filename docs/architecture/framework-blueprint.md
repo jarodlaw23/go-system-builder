@@ -83,7 +83,7 @@ Orca 开发或返修超时、异常退出时先保存工作树快照，再回滚
    - **Compound 复利层**（可选入口：`project-compound`）：将典型跨层坑提炼为 ≤1 页的 `docs/solutions/<topic>.md`，供后续所有模型检索复用。
 3. **底层物理承载（双层分离，支持跨任意项目复用）**：
    - **Layer A（纯文本共享规范与契约层，按项目轻接入）**：通过 `agent-workflow init` 装入任意业务仓库，零运行时依赖，脱离后台引擎也可在 IDE 中直接工作。
-   - **Layer B（模式 C 确定性编排层，开发机全局单次安装）**：Node.js ≥22 + TypeScript（≤5,000 行非测试代码，运行时仅依赖纯 JS 的 `ajv`、`ajv-formats`、`yaml`，零 C++ 编译依赖、零 Python 混编），全局暴露 `agent-workflow` CLI，绝不污染业务仓库源码树。
+   - **Layer B（模式 C 确定性编排层，开发机全局单次安装）**：Node.js ≥22 + TypeScript（v3.0 原始目标 ≤5,000 行；现行按 [ADR-003](../decisions/ADR-003-v05-architecture-and-governance.md) 实行模块级治理，仍仅依赖纯 JS 的 `ajv`、`ajv-formats`、`yaml`，零 C++ 编译依赖、零 Python 混编），全局暴露 `agent-workflow` CLI，绝不污染业务仓库源码树。
 
 ### 1.2 已锁定的 12 条核心架构铁律
 
@@ -103,6 +103,17 @@ Orca 开发或返修超时、异常退出时先保存工作树快照，再回滚
 | **12** | **自描述黑盒规范 + `plan_key` 幂等拆单 + `init/sync` 双模式** | 测试按 `tests/e2e/<模块>/<对象>-<能力>.spec.ts` 与 `tests/api/<模块>/<对象>_<能力>_test.*` 同名成对内聚，禁文件名带 `issue-xx`/`bug-xx`/日期；大功能按稳定 `plan_key` 幂等同步 Issue；`init` 首次接入按“同步区强写、业务区仅缺失时创建”执行，`sync` 升级仅更新同步区绝不覆盖业务配置。 |
 
 > **明确不引入的四项重负担（防回重红线）**：① 不引入 ZCode `.dwf.ts` 专有动态工作流编译与锁死；② 不引入 Python + TS 双语言混合脚本；③ 不引入重型 W3C DTCG UI Token 编译器；④ 不单独维护 `ASSETS.md` 台账脚本；⑤ 不在首版引入分布式锁服务或中心队列数据库。
+
+### 1.3 v0.5 现行架构增补（6 条运行期确定性防线）
+
+| 增补项 | 现行架构规则（`fw-v0.5.0` ～ `fw-v0.5.2`） |
+| --- | --- |
+| **1. 模块级治理替代全仓行数上限（`ADR-003`）** | 取消旧 `≤ 8,000` 行僵化上限，新独立模块目标 `≤ 450` 行、存量 `> 900` 行热点渐进拆解（如 `src/cli/report-format.ts`）；继续死守 `ajv`、`ajv-formats`、`yaml` 三项纯 JS 运行依赖与零守护进程。 |
+| **2. 全入口配方闭合与派单归属防线** | `approve` / `deriveDeliveryRecipe` / 显式配方 / `gitlab next --run/--drain` 统一核验权威 `dispatcher_host` 与命令白名单（远端可选 `known_commands`），输出紧凑 `[AW_...]` 短诊断码；`doctor` 提供只读磁盘阈值诊断（`min_free_disk_mb`，不入 `config_hash`）。 |
+| **3. 开发/QA 双环境分离与统一封印守卫** | `SelfChecking` 与 `Testing` 独立绑定环境与 `expected_build_id`，持久化生效超时防漂移；`publishDelivery` 与 `approve --merge` 统一先验 `verifySealedPass`（`result-seal.json`）再写任何 PASS 或合并。 |
+| **4. 词段边界脱敏、JSON 安全流式脱敏与 QA Diff 预算保护** | 全仓敏感键判定收口至词段边界 `isSensitiveKey()`（避免 `secretary_*` 等业务词误判）；`redactText()` 两步 O(N) 防绕过扫描并扩展显式 `usageKeys` 遥测白名单；`Lines.finish()` 对单行 JSON 结构化脱敏不破坏 `stream-json` 且仅白名单容器递归；`fitBudget()` 与 64 KiB `buildPrompt()` 均先释放可重读参考/经验/指南以保住 `candidate_audit.diff`。 |
+| **5. 单次 QA 两段式收敛与 L3 必需产物直达** | 显式披露 `candidate_audit` 完整度/截断/错误与认证强度；低风险且 Step 1 无异常时快速收敛，高风险或截断/缺证触发有界扩查；`artifact_paths[].always_load: true` 两轮准入与去重保障关键摘要必达。 |
+| **6. 非破坏性运维、阻塞诊断与通用校验样例** | 严格只读 `agent-workflow gc` 盘点运行态与 `metadata_ledger`（不误删 `Paused` 或外机租约）；`fix` 阻塞结构化写入 `fix-blocked.json`（不退预算）；通用参考脚本 `examples/artifact-checks/` 与显式 `GIT_STRATEGY: fetch` + `GIT_DEPTH: "0"` CI 模板开箱即用。 |
 
 ---
 

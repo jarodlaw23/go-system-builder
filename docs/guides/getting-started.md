@@ -95,7 +95,8 @@ agent-workflow doctor --project /path/to/your-project
 ### 这一步自动帮你做了什么？
 - 写入双宿主总控入口 `AGENTS.md` / `CLAUDE.md`、8 套标准技能（`.agents/skills/` 与 `.claude/skills/`）、11 份按需参考、文档导航 `docs/README.md` 与实施计划模板；
 - 在 `.gitignore` 自动追加 `/.agent-runtime/`（运行态证据与临时覆盖不污染 Git）；
-- 根据根目录的 `package.json` 或 `go.mod` 自动生成极简 `.workflow/project.yaml`（若已有同名业务配置则原样保留，绝不覆盖）。
+- 根据根目录的 `package.json` 或 `go.mod` 自动生成极简 `.workflow/project.yaml`（若已有同名业务配置则原样保留，绝不覆盖）；检测到 Python（`pyproject.toml`/`requirements.txt`）、Rust（`Cargo.toml`）、`Makefile` 或多栈 Monorepo 时会给出只读配置建议，供按需核对填写。
+- 尚未初始化 Git 的纯设计新项目也可以直接运行 `init --minimal` 开展设计与原型协作；进入隔离工作树正式交付前，请先补齐 `.gitignore`、完成 `git init` 与首次基线提交，并将 `checks` 替换为真实命令。
 
 UI 任务可先对照项目规范制作草稿，再把真实接口、权限和状态映射写回批准的设计。交付重要页面时，在授权范围查看桌面和窄屏渲染并记录缺证项。已有项目可核对 `project show` 报告的 36 项受管资产和旧副本来源，再用 `sync` 更新框架资产。[原型接缝](../../.agents/references/ui-prototype-seam.md) · [视觉复验](../../.agents/references/ui-design-quality.md) · [组件复用](../../.agents/references/ui-component-reuse.md)
 
@@ -116,6 +117,13 @@ checks:
 ```
 
 配好后直接在 Orca / T3 Code / Codex / Claude Code 打开该项目对话，或绑定专属 Orca Bot（见 [Orca Bot 日常使用说明书](orca-bot-playbook.md)），即可开始正式开发。
+
+### v0.5 常用加固项速览（按需选配）
+
+- **`known_commands`**：在 `gitlab-ci` / `ssh` 目标列出允许命令白名单，审批与派发前提前拦截漏绑或未登记命令；
+- **`min_free_disk_mb`**：顶层可选磁盘阈值（不入 `config_hash`），供 `doctor --project` 做只读可用空间诊断；
+- **`artifact_paths[].always_load: true` + 通用校验样例**：保障低风险路由下关键 L3 产物摘要必达；导出文档与 UI 摘要检查可参考框架仓 `examples/artifact-checks/`（`check-doc-body.mjs` / `check-ui-summary.mjs`）；
+- **CI 模板开箱默认 `fetch`**：新项目复制 `templates/ci/gitlab-ci.yml` 即默认 `GIT_STRATEGY: fetch`、`GIT_DEPTH: "0"`、`GIT_CLEAN_FLAGS: "-ffdx"` 与脚本开头 `rm -rf -- workflow`（并发检查前提详见 [进阶参考](advanced-reference.md#parallel-checks)）。
 
 ---
 
@@ -155,4 +163,7 @@ agent-workflow sync /path/to/your-project
 
 # 3. 若使用了 Orca Bot，刷新 Bot 的通用托管操作区块
 agent-workflow setup --orca-bot <你的bot名>
+
+# 4. 可选：只读盘点运行残留、孤立工作树与草稿引用（零写入、零删除）
+agent-workflow gc --project /path/to/your-project --json
 ```

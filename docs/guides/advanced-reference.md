@@ -108,7 +108,8 @@ agent-workflow cancel --run RUN_ID
 ```
 
 - `logs` 默认输出脱敏日志，`--raw` 输出 JSONL（单次运行上限 2 MiB）。
-- `gc` 严格只读盘点 `.agent-runtime/` 与草稿引用（零写入、零加锁、零删除），映射开发与 QA 哈希 worktree，外机租约不做 PID 探测，明确区分 `active_lease`、`paused_retained`、`terminal_clean`、`terminal_orphan_worktree`、`terminal_orphan_draft_ref`、`unknown_state` 与 `unowned_resource`。
+- `gc` 严格只读盘点 `.agent-runtime/` 与草稿引用（零写入、零加锁、零删除），映射开发与 QA 哈希 worktree，外机租约不做 PID 探测，明确区分 `active_lease`、`paused_retained`、`terminal_clean`、`terminal_orphan_worktree`、`terminal_orphan_draft_ref`、`metadata_ledger`、`non_terminal_unleased`、`unknown_owner_host`、`unknown_state` 与 `unowned_resource`；不存在项目目录时记录 `{ path: '.', reason }` 并退出码 `1`。
+- `fix-blocked.json` 与通用校验样例：当自动返修因写域外根因或缺失证据阻塞暂停时，运行目录会生成脱敏的 `fix-blocked.json`（保留原阻塞原因、涉及文件与证据状态，不退预算）；文档正文解包与 UI 摘要结构检查可复用仓库自带参考脚本 `examples/artifact-checks/check-doc-body.mjs` 与 `check-ui-summary.mjs`（异常返回非零退出码）。
 - `pause` 保留开发/修复 worktree 中的未提交改动；待 `status` 确认已暂停后，可用 `steer` 追加一条不超过 8 KiB 的纠偏指令并在 `resume` 时注入提示词。`ReadyForTest`、`Testing` 与从 `Testing` 暂停的运行禁止插话。
 - 人工接管提交新 commit 后用 `submit --run ID --commit SHA`，仍强制从 `StaticGating` 重过删测红线（`exit 2`）与写边界校验。
 

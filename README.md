@@ -103,7 +103,7 @@ checks:
   test: [npm, test]
 ```
 
-Go 对应 `test: [go, test, ./...]`。先确认命令在本项目可用。其他技术栈请替换占位命令。本地默认校验 Git 候选，临时库和服务由项目自己隔离。
+Go 对应 `test: [go, test, ./...]`。Python / Rust / `Makefile` / Monorepo 项目在 `init --minimal` 时会输出只读配置建议，请核对后替换为本项目真实命令。本地默认校验 Git 候选，临时库和服务由项目自己隔离；需要校验导出文档正文或 UI 摘要结构时，可参考 [examples/artifact-checks/](examples/artifact-checks/)（`check-doc-body.mjs`、`check-ui-summary.mjs`）。
 
 需要显式定义角色时，可沿用全局运行时，把 `.workflow/project.yaml` 控制在约 15–25 行。完整 `profiles` 也可直接引用内置 `developer`、`dev-write`、`qa-readonly`、`no-tools` 和本地 `isolated-project`。同名显式定义优先。[精简项目示例](config/project.example.yaml)
 
@@ -251,6 +251,7 @@ qa: { runtime: review, model: review-model, effort: medium }
 | 新项目接入 / 框架升级同步 / Bot 同步 | `agent-workflow init . --minimal` / `agent-workflow sync .` / `agent-workflow setup --orca-bot <bot名>` |
 | 仓外绑定 / 来源与资产核验 | `agent-workflow project bind --project . [--apply]` / `project show --project . [--orca-bot <bot名>]` / `project list` / `project unbind --project . --apply` |
 | 项目体检 / 远端连通自检 / QA 只读通道预检 | `agent-workflow doctor --project . [--check-remote] [--probe-qa]` |
+| 只读盘点运行态、孤立工作树与草稿引用 | `agent-workflow gc --project . --json` |
 | 旧框架只读预览与迁移清理 | `agent-workflow migrate --cleanup-legacy --project . --dry-run`（确认后加 `--apply`） |
 | 查询 / 单次切换 / 恢复 / 修改默认角色模型 | `agent-workflow role show` / `role set --plan-key KEY --role <dev\|qa\|fix> ...` / `role clear` / `role default [--apply]` |
 | 查看最近运行列表与状态 | `agent-workflow runs --limit 10` / `agent-workflow status --run RUN_ID` |
