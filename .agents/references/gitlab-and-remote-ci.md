@@ -22,7 +22,7 @@
 - L3 按 AC 查验指定产物。GitLab CI 的截图入口跟随实际出图作业。模型默认只收脱敏文本，看到链接不等于已查看图片。
 - L4 证据仍不足时核查相关上下文，并可对同一候选 SHA 发起约定白名单补测，记录 `producer=qa_supplement`。
 - V0.4a SSH 与 V0.4b GitLab Runner 共用业务仓库的 `scripts/ci/remote-verify.sh`。按项目环境契约准备、核对身份、重置隔离数据和清理。
-- GitLab CI 目标可用 `parallel_checks` 列出已隔离命令，仅相邻固定项可两路并发。AI 推理位于获准模型访问的宿主，候选报告记录实际运行环境。
+- GitLab CI 模板默认显式声明 `GIT_STRATEGY: fetch`、`GIT_DEPTH: "0"`（保留完整历史以供检出候选提交和基线比对，禁改 `1`）、`GIT_CLEAN_FLAGS: "-ffdx"`（禁在项目 CI/CD 变量覆为 `none`）、`GIT_FETCH_EXTRA_FLAGS: "--prune --quiet --no-tags"`，并在脚本开头立即 `rm -rf -- workflow` 防旧产物残留。目标可用 `parallel_checks` 列出已隔离命令（避开共享浏览器/数据库的重型任务），仅相邻固定项最多两路并发，且须确认对应 Runner `concurrent >= 2` 与内存余量充足。AI 推理位于获准模型访问的宿主，候选报告记录实际运行环境。
 - 远程调用前持久化 `client_request_id`。已有结果则复用，运行中继续等，查询不明暂停；仅明确不存在且符合预算才考虑重试。
 
 ## 设计冲突回报

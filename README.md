@@ -31,7 +31,7 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。当前本地正式标签为 `fw-v0.5.1`（[FW-0429 验收与复盘](docs/plans/fw-v0.4.29.md) · [ADR-003 架构治理](docs/decisions/ADR-003-v05-architecture-and-governance.md) · [FW-0428 验收与平台边界](docs/plans/fw-v0.4.28.md)）。Orca 开发与返修会话在超时、异常降级或运行暂停时先将未提交改动快照保存至 `refs/agent-workflow/drafts/<runId>` 再回滚工作树并清理复用记录，无头回退与 Orca 共用同一阶段超时预算。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。当前本地正式标签为 `fw-v0.5.2`（[FW-0430 验收与复盘](docs/plans/fw-v0.4.30.md) · [FW-0429 验收](docs/plans/fw-v0.4.29.md) · [ADR-003 架构治理](docs/decisions/ADR-003-v05-architecture-and-governance.md) · [FW-0428 验收与平台边界](docs/plans/fw-v0.4.28.md)）。Orca 开发与返修会话在超时、异常降级或运行暂停时先将未提交改动快照保存至 `refs/agent-workflow/drafts/<runId>` 再回滚工作树并清理复用记录，无头回退与 Orca 共用同一阶段超时预算。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
 
 ```bash
 which agent-workflow

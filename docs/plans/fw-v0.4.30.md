@@ -126,3 +126,18 @@
   - **P1-2**：`rm -rf -- workflow` 置于 `set -eu` 之后脚本最开头，并显式写入 `GIT_CLEAN_FLAGS: "-ffdx"`；
   - **P1-3**：`fitBudget` 裁剪 `candidate_audit.diff` 改用 `safePromptText` 防切在敏感键分隔符后触发信封错误；
   - **P2-1 / P2-2**：补充 Codex/OpenAI 常用 `usageKeys`；`promptNote` 与 `safePromptText` 匹配规则对齐；`fitBudget` 同步在裁剪 Diff 前释放 `skill_guide`；`GIT_FETCH_EXTRA_FLAGS` 保留 `--quiet`。
+
+---
+
+## 六、实施与验收记录
+
+- **交接快照**　任务 FW-0430 · 运行 906369e1-dcb5-49a6-86f1-a59486daf2cc · 本地 · MR 未绑定 · 候选 a458e2bf05ffa1d5582630e6897f6f8332a13548 · 独立 QA 通过 · 请求 74383e0d-87a9-435a-a948-67f7d9ba5281 · 证据 result.json、result-seal.json · 首份回执 fixed-client-599800268dccaee3675756704b7c899c.json
+- 2026-12-24，本地开发分支 `codex/workflow-lightweight`，设计基线 `48e59df3ad01053882abd3d1b1f6410ea185628d`。
+- **完整审计轨迹**：
+  - 原单 `b453def3-6992-4051-b653-f0a95c92f189` 首轮候选 `2976055`（Codex `gpt-6.2-sol high`）在 `fixed-e2e` 中检出 3 项既有 `qa-convergence-gc-and-init.test.ts` 用例失败（新 `safeFileOut` 解码 JSON 后因可选 `blocked_files` 含敏感诊断路径整包拒收）；GLM-5.4 判 `failed` / `product_defect` 后进入 `FixingProduct`，Codex 产出修复候选 `a458e2bf05ffa1d5582630e6897f6f8332a13548`（在 `src/adapters/native.ts` 仅针对私有 `fix` File-Out 丢弃不安全的 `blocked_files` 条目后继续执行 `redactJsonValue` 校验，保留 `blocked_reason`、非 `fix` 阶段与 `stdout` 路径严格 fail-closed，并同步 `tests/external-project-binding.test.ts:307` 版本匹配正则）；第 2 轮 `fixed-e2e` 实测 43 份套件 **365 通过 / 0 失败 / 0 取消 / 1 默认跳过**（`output/fw0430/validation-Olrzsq/tests.stdout`）；但第 2 轮 GLM-5.4 在旧版宿主 CLI `fw-v0.5.0` 下遭遇 `test runtime failed`（旧版脱敏/JSON 污染缺陷），原单原样保留；
+  - 官方 `reverify` 运行 `906369e1-dcb5-49a6-86f1-a59486daf2cc`（`claude-glm:glm-5.4 high`，`output/fw0430/check-reverify.cjs` 在 `< 3.4 KiB` 合并回执预算内附带 3 份改动测试的精确 `-U0` 基线 diff 与旧版宿主兼容说明）：`self-check`（`exit 0`）与 `fixed-e2e`（`exit 0`，43 份套件 **365 通过 / 0 失败 / 0 取消 / 1 默认跳过**，`output/fw0430/validation-FYyRWO/tests.stdout`）均未截断，独立 QA 判 `passed`，`SEAL_MATCH: true`、`REQUEST_MATCH: true`、`SHA_MATCH: true`。
+- **补记设计外细节核对**：① `src/adapters/native.ts:110-122` 新增私有 `fix` 阻断回执丢弃不安全 `blocked_files` 的挽救逻辑，与 `src/cli/workflows.ts` 既有过滤口径一致，未放宽 `blocked_reason`、非 `fix` 阶段或 `stdout` 安全边界；② `tests/external-project-binding.test.ts:307` 同步更新 `doctor` 输出中的 `fw-v0.5.2` 版本正则，未弱化断言。
+- **真实业务场景只读复放（基于合入后新编 `dist/`）**：
+  - `hkbcs` `f4aa85e1` 第 288 行模式（`secretary_corp_registered_address` 单引号中文值 + 9 项新版 Claude 遥测整数字段 + `output_tokens_details`）：`redactText`、`redactJsonValue` 与 `runProcess` 流式往返全部 `PASS`（保留业务字段与遥测数字，JSON 结构零损坏）；
+  - `hkbcs` `600aa0fb` `assembleStageContext` 紧预算复放：`matched_references` 被优先移除，`candidate_audit.diff` 完整保留（`13,322` 字符未截断）。
+- **收尾与未验证边界**：经 `approve --merge` 收尾 `Done` 并快进合入 `a458e2bf`，重编 `--version` 输出 `fw-v0.5.2`，`gc --project . --json` 确认零孤立工作树。后续纯文档/Layer A 提交同步 `.agents/references/gitlab-and-remote-ci.md`、`docs/guides/advanced-reference.md`、`README.md`、`docs/README.md`、`docs/architecture/framework-blueprint.md` 并打本地标签 `fw-v0.5.2`（未推送）。真实 Claude CLI 联调（`real-cli-smoke` 默认跳过）、真实 GitLab Runner 上的 `fetch` 与 `parallel_checks`、Linux 容器、Windows 原生与 WSL 2 仍未复测。

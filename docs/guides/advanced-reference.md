@@ -293,7 +293,7 @@ environment_targets:
 parallel_checks: [web-build, go-build]
 ```
 
-列出 2～32 个互不重复的命令 ID。先确认作业互不依赖，工作目录、端口、数据与产物已隔离，Runner 有余量。运行 `agent-workflow doctor --project .` 核对目标和列表。
+列出 2～32 个互不重复的命令 ID。先确认作业互不依赖，工作目录、端口、数据与产物已隔离（勿将共享浏览器或真实数据库的重型任务放入），且对应 Runner 已配置 `concurrent >= 2` 与充足内存余量。推荐配合 `GIT_STRATEGY: fetch`、`GIT_DEPTH: "0"`（必须保留完整历史以供拉取候选和计算基线）、`GIT_CLEAN_FLAGS: "-ffdx"`、`GIT_FETCH_EXTRA_FLAGS: "--prune --quiet --no-tags"` 与脚本开头 `rm -rf -- workflow` 使用，避免并发冷克隆放大 GitLab 压力。运行 `agent-workflow doctor --project .` 核对目标和列表。
 
 这一项只改变本次已选固定检查的调度。相邻且都在列表内的命令可两路同时发出，按原序收证。示例中若只命中前端构建，就只运行前端构建与原有必检。未配置时顺序执行，本机、SSH、补测及任务领取方式保持原样。新任务移除该字段即可恢复顺序，在途任务沿用原配置。
 

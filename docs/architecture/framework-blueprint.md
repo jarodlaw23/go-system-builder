@@ -57,6 +57,8 @@ Orca 开发或返修超时、异常退出时先保存工作树快照，再回滚
 
 [`fw-v0.5.1`（`FW-0429`，`031e6e4`）](../plans/fw-v0.4.29.md) 完成复审缺陷收口：`gc` 新增 `metadata_ledger` 并按 `RemoteIntent` 状态识别历史 `remote-<64hex>`（覆盖无 worktree 时的共享 `test-dispatch` 租约窗口与盘点完整度检查，不存在项目目录退出 `1`）；`always_load` 多作业改为两轮准入、相同正文静默去重与准确逐项告警；`fixBlocked` 的 `evidence_ref` 与存储层命名规则对齐并严格禁 `/`；`doctor --probe-qa` 将磁盘状态拆离 `rolesValid`；`loadOptionalApproveConfig` 放行纯设计仓合法 `min_free_disk_mb` 并继续拒绝非法值；同步补齐 Layer A 的 `gc` 与 `fix-blocked.json` 排查指引（macOS 42 份测试 357/0/1 经官方 `reverify` 无截断复验通过）。
 
+[`fw-v0.5.2`（`FW-0430`，`a458e2b`）](../plans/fw-v0.4.30.md) 根治 `hkbcs` 实跑暴露的两处缺陷并加固通用 CI 模板：导出词段边界 `isSensitiveKey()` 统一全仓敏感键判定，将 `redactText()` 改为两步 O(N) 防绕过扫描器并扩展 Claude/Codex 遥测白名单；`Lines.finish()` 对单行 JSON 改用深度上限 64、仅白名单容器递归的 `redactJsonValue()`，杜绝普通字段触发未转义引号破坏 `stream-json`（私有 `fix` File-Out 可丢弃不安全 `blocked_files` 诊断路径，其余路径与阶段保持 fail-closed）；`fitBudget()`（改用 `safePromptText` 裁 diff）与 64 KiB `buildPrompt()` 均先释放可重读参考/经验/指南以保住 `candidate_audit.diff`；`templates/ci/gitlab-ci.yml` 显式声明 `GIT_STRATEGY: fetch`、`GIT_DEPTH: "0"`、`GIT_CLEAN_FLAGS: "-ffdx"`、`GIT_FETCH_EXTRA_FLAGS: "--prune --quiet --no-tags"` 与开头 `rm -rf -- workflow`（macOS 43 份测试 365/0/1 经官方 `reverify` 通过）。
+
 ## v3.0 及 ADR-002 历史基线
 
 > **当前架构演进增补（相对下方 v3.0 终审基线，详见 [ADR-002](../decisions/ADR-002-ux-and-runtime-evolutions.md)）**：
@@ -64,7 +66,7 @@ Orca 开发或返修超时、异常退出时先保存工作树快照，再回滚
 > 2. **两层极简配置与零胶水交付**：支持 `agent-workflow setup --dev --qa --auto-fix` 全局默认与项目 10 行简写语法糖（`dev`/`qa`/`fix`/`checks`），内存展开后仍 100% 过六维 Schema 与 `qa-readonly`（默认 `['Read', 'Glob', 'Grep']` 只读审计工具）校验；支持 `execution_targets.*.commands.preflight` 前置体检与 `run delivery --plan-key <KEY>` 零胶水直跑（免手写 `delivery.json`）。
 > 3. **运行透明化、上下文装配与对抗式 QA**：增加 `runs` / `logs -f` 脱敏流式日志、`pause` 保留草稿与独立 `steer` 纠偏、`persist_session` 开发可选与 QA 双层硬禁；`assembleStageContext` 为各阶段自动注入规范引导、风险参考、`docs/solutions/` 复利文档、锁定设计切片、`fix` 失败卷宗（`failure_dossier`）与 QA 候选审计 Diff（`candidate_audit`），并强制执行 `forbidden_paths` 物理红线（`exit 2` 转 `PausedRedline`）。
 > 4. **GitLab 标准 SSOT、看板队列与表格回执**：Issue 正文采用标准 YAML `---` Frontmatter + 四段式中文结构（任务目标/范围与约束/执行与测试环境/`- [ ]`→`- [x]` 验收清单），支持跨机白名单作者验真 SSOT、`prio:*`/`type:*` 分类标签、`gitlab next` 优先级领单（`rework > ready-test > ready-dev`，`p0..p3`），以及含环境拓扑与检查命令/AC 证据矩阵表的中文交付报告；支持 RFC1918 私网 HTTP 显式开关与 `ready_to_merge` / `merged` 双态合前门禁。
-> 5. **Orca 原生深度集成、旧框架迁移防线、远端体检与体量护栏**：在运行起点直接于 Orca 中创建唯一规范任务分支子 Worktree（如 `bugfix/<iid>-<slug>`）及内部 `Workflow · <planKey>` 实时终端，并在同一子 Worktree 中拉起可见的 `Codex`/`Claude` 原生 Chat 会话（`orca agent launch --surface chat`，`git write-tree`/`read-tree` 确定性同步改动；不可用时自动降级 headless 沙盒），同时抑制内网 GitLab MR 徽标导致的桌面端无限转圈；新增 `doctor` 旧框架（`loop-harness`）混装硬检查、`--check-remote` 只读远端连通自检与 `migrate --cleanup-legacy` 安全迁移清理（默认 `--dry-run`、白名单保护与定制资产抢救识别），`init` 缺失时生成不覆盖的 `docs/README.md` 导航，`docs/solutions/` 支持平铺与 1 级分类子目录自动检索。随 `fw-v0.5.1` 增量演进，当前 `src/` 非测试 TS 代码实测 `12,669` 行（按 [ADR-003](../decisions/ADR-003-v05-architecture-and-governance.md) 实行模块级治理），运行期依赖仍维持 `ajv`、`ajv-formats`、`yaml` 三项不变。
+> 5. **Orca 原生深度集成、旧框架迁移防线、远端体检与体量护栏**：在运行起点直接于 Orca 中创建唯一规范任务分支子 Worktree（如 `bugfix/<iid>-<slug>`）及内部 `Workflow · <planKey>` 实时终端，并在同一子 Worktree 中拉起可见的 `Codex`/`Claude` 原生 Chat 会话（`orca agent launch --surface chat`，`git write-tree`/`read-tree` 确定性同步改动；不可用时自动降级 headless 沙盒），同时抑制内网 GitLab MR 徽标导致的桌面端无限转圈；新增 `doctor` 旧框架（`loop-harness`）混装硬检查、`--check-remote` 只读远端连通自检与 `migrate --cleanup-legacy` 安全迁移清理（默认 `--dry-run`、白名单保护与定制资产抢救识别），`init` 缺失时生成不覆盖的 `docs/README.md` 导航，`docs/solutions/` 支持平铺与 1 级分类子目录自动检索。随 `fw-v0.5.2` 增量演进，当前 `src/` 非测试 TS 代码实测 `12,766` 行（按 [ADR-003](../decisions/ADR-003-v05-architecture-and-governance.md) 实行模块级治理），运行期依赖仍维持 `ajv`、`ajv-formats`、`yaml` 三项不变。
 
 ## 一、顶层架构定位与核心设计定稿
 
@@ -608,7 +610,7 @@ go-system-builder/
 │       ├── gitlab.ts                            # gitlab bootstrap / branches / next [--run [--drain]] / close
 │       └── migrate.ts                           # migrate --cleanup-legacy 旧框架安全迁移与资产抢救
 │
-├── tests/                                       # 40 份框架自动化测试套件（连同 examples/demo-receipt-app/ 共 42 份 node:test，覆盖契约、门禁、容错与集成）
+├── tests/                                       # 41 份框架自动化测试套件（连同 examples/demo-receipt-app/ 共 43 份 node:test，覆盖契约、门禁、容错与集成）
 ├── examples/
 │   ├── artifact-checks/                         # check-doc-body.mjs / check-ui-summary.mjs 通用产物参考校验脚本
 │   └── demo-receipt-app/                        # 隔离虚构收款核销演示项目（零业务隐私数据）

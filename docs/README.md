@@ -9,7 +9,7 @@
 | `docs/guides/`（说明书与教程） | 新接入同事、项目维护人、日常使用者 | [5 分钟上手教程](guides/getting-started.md) · [Orca Bot 日常使用说明书](guides/orca-bot-playbook.md) · [老项目迁移手册](guides/migration-from-legacy.md) · [进阶与底层参考手册](guides/advanced-reference.md) |
 | `docs/architecture/`（现行架构） | 框架维护人、架构审查 | [通用多 Agent 框架架构蓝图](architecture/framework-blueprint.md) |
 | `docs/decisions/`（架构决策 ADR） | 框架维护人、设计追溯 | [ADR-001 核心决策](decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](decisions/ADR-002-ux-and-runtime-evolutions.md) · [ADR-003 `v0.5.0` 架构治理与跨平台边界](decisions/ADR-003-v05-architecture-and-governance.md) |
-| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.29`、`fw-v0.5-roadmap.md` 与 UI 专题版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
+| `docs/plans/`（版本计划与归档） | 版本发布、验收审计与历史回溯 | 当前 `fw-v0.4.6` ～ `fw-v0.4.30`、`fw-v0.5-roadmap.md` 与 UI 专题版本单（见下表） · `plans/archive/`（[V0 历史实施基线](plans/archive/active-v0-execution-plan.md) · [V0 能力与联调记录](plans/archive/capability-matrix.md) · [早期设计归档](plans/archive/)） |
 
 ---
 
@@ -17,6 +17,7 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
+| `fw-v0.5.2`（`FW-0430`，`a458e2b`） | 根治 `secretary` 误脱敏炸 JSON：统一词段边界 `isSensitiveKey`、两步 O(N) 防绕过 `redactText`、Claude/Codex 遥测白名单、JSON 安全流式脱敏（敏感容器整块脱敏 + 深度 64 + 私有 `fix` 丢弃不安全 `blocked_files`）；`fitBudget`/`buildPrompt` 优先保留 `candidate_audit.diff`；CI 模板显式 `fetch`、`GIT_DEPTH: "0"`、`GIT_CLEAN_FLAGS: "-ffdx"` 与前置 `rm -rf -- workflow` | 严格保留 3 项纯 JS 运行依赖与模式 C 门禁；`FW-0430` 经官方 `reverify` 通过（43 份套件 365/0/1）并复放验证 `hkbcs` `f4aa85e1` 与 `600aa0fb` | [设计与验收](plans/fw-v0.4.30.md) · 本地正式标签（未推送） |
 | `fw-v0.5.1`（`FW-0429`，`031e6e4`） | `fw-v0.5.0` 复审缺陷收口：`gc` 准确分类历史 `remote-<64hex>` 与完整盘点 `metadata_ledger`（`test-claims-*` 覆盖无 worktree 共享租约窗口、不存在目录退出 1）；`always_load` 多作业两轮准入、相同正文去重与准确逐项告警；`fixBlocked` 禁 `/` 与结尾 `.`；`doctor --probe-qa` 区分磁盘与角色报错；`loadOptionalApproveConfig` 放行合法 `min_free_disk_mb`；补齐 Layer A 的 `gc` 与 `fix-blocked.json` 指引 | 严格保留 3 项纯 JS 运行依赖与模式 C 门禁；`FW-0429` 实证 `diff_truncated: true` 守卫有效并经官方 `reverify` 无截断复验通过（357/0/1） | [设计与验收](plans/fw-v0.4.29.md) · 本地正式标签（未推送） |
 | `fw-v0.5.0`（`FW-0428`，`4432cf3`） | 架构债清偿（`ADR-003` 取代旧 8,000 行上限，立模块级预算与诚实平台矩阵）、无损抽离 `src/cli/report-format.ts`、显式写入 `directives.receipt_bodies_omitted === true` 扩查触发、清除 `clipUtf8` 死导入、正式升号 `0.5.0` | `src/cli/report-format.ts` 119 行（12 项导出），`workflows.ts` 降至 1,394 行（重导出 3 项兼容），运行依赖严格为 `ajv`、`ajv-formats`、`yaml` | [ADR-003](decisions/ADR-003-v05-architecture-and-governance.md) · [设计与验收](plans/fw-v0.4.28.md) · 本地正式标签（未推送） |
 | `fw-v0.4.20-rc.1` 增量（`FW-0427`，`006ff38`） | QA 两段式收敛指令、结构化 `fix` 阻塞诊断（`fix-blocked.json`、不退预算）、只读 `gc` 运行态盘点、`artifact_paths` 可选 `always_load` 两层优先、通用产物样例脚本与 `init --minimal` 多栈只读建议 | 新增 `src/engine/gc.ts`、`examples/artifact-checks/`；`lease.ts` 导出只读 `readLeaseOwner`；保持零删除与零新增运行依赖 | [设计与验收](plans/fw-v0.4.27.md) · 本地候选 |
