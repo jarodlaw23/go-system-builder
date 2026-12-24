@@ -7,9 +7,10 @@ import test, { type TestContext } from 'node:test';
 import YAML from 'yaml';
 import { createAgentAdapter } from '../dist/adapters/index.js';
 import { environmentSecrets, isSensitiveKey, REDACTED, redactText, runProcess } from '../dist/adapters/process-tree.js';
-import { beginDelivery, type DeliveryRecipe } from '../dist/cli/workflows.js';
+import { deliveryRecipe, type DeliveryRecipe } from '../dist/cli/workflows.js';
 import type { AgentConfig } from '../dist/config/loader.js';
 import { assembleStageContext, safePromptText, stripRedactedKeyPrefixes } from '../dist/engine/prompt-builder.js';
+import { runDelivery } from '../dist/engine/runner-delivery.js';
 import { FileStateStore } from '../dist/engine/store.js';
 import { git, headSha } from '../dist/integrations/git.js';
 import { LocalTaskBackend, type TaskSpec } from '../dist/integrations/task-backend.js';
@@ -164,6 +165,39 @@ test('Claude stream JSON preserves ordinary file output and rejects redacted or 
   }
 });
 
+test('private fix File-Out discards unsafe diagnostic paths and protects the rest of the receipt', async t => {
+  const cwd = await scratch(t);
+  const script = join(cwd, 'private-fixture.mjs');
+  const previous = process.env.FIXTURE_PRIVATE_SECRET;
+  process.env.FIXTURE_PRIVATE_SECRET = 'fixture-private-path-material';
+  t.after(() => {
+    if (previous === undefined) delete process.env.FIXTURE_PRIVATE_SECRET;
+    else process.env.FIXTURE_PRIVATE_SECRET = previous;
+  });
+  await writeFile(script, `
+    import { writeFileSync } from 'node:fs';
+    const [, , mode, output] = process.argv;
+    const material = process.env.FIXTURE_PRIVATE_SECRET;
+    const reply = { completed: false, blocked_reason: mode === 'reason' ? material : 'Needs another file.',
+      blocked_files: ['src/allowed.ts', 'src/' + material] };
+    const encoded = JSON.stringify(reply).replaceAll(material, String.fromCharCode(92) + 'u0066' + material.slice(1));
+    writeFileSync(output, encoded);
+  `);
+  const adapter = createAgentAdapter('zcode');
+  const run = (stage: 'fix' | 'test', model: string) => adapter.run({
+    cwd, stage, model, prompt: 'Return a diagnostic receipt.', timeoutMs: 5000, outputPath: join(cwd, 'unused.json'),
+    runtime: { kind: 'zcode', node_script_path: script, args: ['{{model}}', '{{output_path}}'] },
+    toolProfile: { allowed_tools: [] },
+  });
+  const fix = await run('fix', 'path');
+  assert.equal(fix.exitCode, 0);
+  assert.deepEqual(JSON.parse(fix.fileOut!), {
+    completed: false, blocked_reason: 'Needs another file.', blocked_files: ['src/allowed.ts'],
+  });
+  assert.equal((await run('fix', 'reason')).fileOut, undefined);
+  assert.equal((await run('test', 'path')).fileOut, undefined);
+});
+
 test('context and 64 KiB QA envelope shed replaceable text before the diff', async t => {
   const repo = await scratch(t);
   const capture = join(repo, 'prompt.json');
@@ -250,7 +284,14 @@ test('context and 64 KiB QA envelope shed replaceable text before the diff', asy
     developer: { actual_runtime: 'fixture', actual_model: 'developer', actual_host: 'fixture-host' },
     selfCheckCommand: 'verify', fixedCheckCommands: ['verify'], supplementCommands: [],
   };
-  const state = await beginDelivery(repo, config, 'fixture-config', recipe, { runId: 'v052' });
+  const { input, actions } = await deliveryRecipe(repo, config, recipe, true);
+  const state = await runDelivery({ ...input, runId: 'v052' }, {
+    ...actions,
+    async check(...args) {
+      const receipt = await actions.check(...args);
+      return { ...receipt, secretary_corp_registered_address: 'Company Office', SECRET2: 'fixture receipt material' };
+    },
+  });
   assert.equal(state.stage, 'AwaitingMerge', state.reason);
   const prompt = await readFile(capture, 'utf8');
   const envelope = JSON.parse(prompt);
@@ -259,6 +300,10 @@ test('context and 64 KiB QA envelope shed replaceable text before the diff', asy
   assert.equal(envelope.context_pack.matched_references, undefined);
   assert.equal(envelope.context_pack.candidate_audit.diff_truncated, false);
   assert.equal(envelope.context_pack.candidate_audit.diff === audit.diff, true);
+  const { evidence_ref } = envelope.directives.evidence.find((entry: object) => Object.hasOwn(entry, 'exit_code'));
+  const receipt = JSON.parse((await options.store.readArtifact(state.runId, evidence_ref))!);
+  assert.equal(receipt.secretary_corp_registered_address, 'Company Office');
+  assert.equal(receipt.SECRET2, REDACTED);
 });
 
 test('GitLab template fixes fetch settings and clears stale artifacts before invalid parameters exit', async t => {

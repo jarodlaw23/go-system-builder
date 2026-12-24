@@ -98,7 +98,7 @@ export async function probeRuntime(runtime: RuntimeSpec, cwd: string): Promise<{
 
 interface NativeInvocation { args: string[]; stdin?: string; env?: NodeJS.ProcessEnv; from: 'file' | 'stdout' }
 
-function safeFileOut(value: string, secrets = environmentSecrets()): string | undefined {
+function safeFileOut(value: string, secrets: readonly string[], privateStage?: AgentRequest['stage']): string | undefined {
   const trimmed = value.trim();
   if (!trimmed || trimmed.includes(REDACTED) || redactText(trimmed, secrets) !== trimmed) return undefined;
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
@@ -106,13 +106,30 @@ function safeFileOut(value: string, secrets = environmentSecrets()): string | un
     try { parsed = JSON.parse(trimmed); }
     catch { return trimmed; }
     try {
-      if (JSON.stringify(redactJsonValue(parsed, secrets)) !== JSON.stringify(parsed)) return undefined;
+      let output = trimmed;
+      if (privateStage === 'fix' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const reply = parsed as Record<string, unknown>;
+        if (reply.completed === false && typeof reply.blocked_reason === 'string' && reply.blocked_reason.trim() &&
+            Array.isArray(reply.blocked_files)) {
+          // Optional diagnostic paths can be discarded before returning the blocked receipt.
+          const files = reply.blocked_files.filter(path => typeof path === 'string' &&
+            !path.includes(REDACTED) && redactText(path, secrets) === path);
+          if (files.length !== reply.blocked_files.length) {
+            reply.blocked_files = files;
+            output = JSON.stringify(reply);
+          }
+        }
+      }
+      const decoded = JSON.stringify(parsed);
+      if (decoded.includes(REDACTED) || JSON.stringify(redactJsonValue(parsed, secrets)) !== decoded ||
+          (output !== trimmed && redactText(output, secrets) !== output)) return undefined;
+      return output;
     } catch { return undefined; }
   }
   return trimmed;
 }
 
-async function readFileOut(path: string, secrets = environmentSecrets()): Promise<string | undefined> {
+async function readFileOut(path: string, secrets: readonly string[], stage: AgentRequest['stage']): Promise<string | undefined> {
   try {
     if (!(await lstat(path)).isFile()) return undefined;
     const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -121,7 +138,7 @@ async function readFileOut(path: string, secrets = environmentSecrets()): Promis
       const buffer = Buffer.alloc(FILE_OUT_LIMIT_BYTES + 1);
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
       if (bytesRead > FILE_OUT_LIMIT_BYTES) return undefined;
-      return safeFileOut(buffer.subarray(0, bytesRead).toString('utf8'), secrets);
+      return safeFileOut(buffer.subarray(0, bytesRead).toString('utf8'), secrets, stage);
     } finally {
       await handle.close();
     }
@@ -243,7 +260,7 @@ export async function runNative(
     });
     const fileOut = result.exitCode === 0 && !result.timedOut && !result.aborted
       ? invocation.from === 'file'
-        ? await readFileOut(output, secrets)
+        ? await readFileOut(output, secrets, request.stage)
         : envelope ? safeFileOut(terminal ?? '', secrets) : result.stdoutTruncated ? undefined : safeFileOut(result.stdout, secrets)
       : undefined;
     if (fileOut || result.timedOut || result.aborted) failure = undefined;
