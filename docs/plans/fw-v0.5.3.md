@@ -189,4 +189,20 @@
 
 ## 六、设计期审查记录
 
-- **2026-12-25**：已使用跨模型物理只读沙盒（Codex `gpt-6.2-sol`，`--sandbox read-only`）对初稿执行 1 轮全仓对照审查（`git status` 核对零意外改动），共提出 **2 项 P0、6 项 P1、4 项 P2**；全部纯内部技术边界及安全加固已完整吸收进本终稿，涉及用户/外部可见的新选项、默认行为与兼容边界汇总呈报主人最终拍板。
+- **2026-12-25**：已使用跨模型物理只读沙盒（Codex `gpt-6.2-sol`，`--sandbox read-only`）对初稿执行 1 轮全仓对照审查（`git status` 核对零意外改动），共提出 **2 项 P0、6 项 P1、4 项 P2**；全部纯内部技术边界及安全加固已完整吸收进本终稿，涉及用户/外部可见的新选项、默认行为与兼容边界经主人拍板确认后锁基线进入隔离交付。
+
+---
+
+## 七、实施与验收记录
+
+- **交接快照**　任务 FW-0503 · 运行 e4bdce20-c60c-4b18-be59-e15483be49c7 · 本地 · MR 未绑定 · 候选 97867be654208a190bf1a88cfa4a56a17852f192 · 独立 QA 通过 · 请求 24f84680-ef35-4d75-b96e-3e7bb5e83a54 · 证据 result.json、result-seal.json · 首份回执 fixed-client-bded2343d34a1d25aa82b312e1206d3e.json
+- **交付与验收轨迹**（2026-12-25，本地开发分支 `codex/workflow-lightweight`，环境 macOS darwin/x64、Node v22.22.2）：
+  - **首轮运行 `eb03a904`**（基线 `bf50dc37`，候选 `7276ec1b`）：Codex `gpt-6.2-sol (ultra)` 在 15.8 分钟完成全部核心模块与新测试，`self-check` 通过，`fixed-e2e` 373/380 通过、检出 6 项回归（`native.ts` `throwAbortCause` 对 `external_abort`/`stage_timeout` 误抛、`orca.ts` 复用外部次级工作树未记 `taskWorktreePath`、`gitlab-board-and-automr.test.ts:358` 旧非快修夹具）；首轮 `glm-5.4 (medium)` 在 3.7 分钟收尾时因读取测试源码中连续私钥头触发旧宿主 `fw-v0.5.2` 自身未修的 `Lines` 锁死（`test runtime failed`），原单留存备查。
+  - **第 2 轮运行 `e4bdce20`**（基线 `83902b99`，候选 `97867be654208a190bf1a88cfa4a56a17852f192`）：Codex `gpt-6.2-sol (ultra)` 8.4 分钟完成 3 处定向修复与字符串拼接 PEM 夹具避坑；`self-check`（4.2s，exit 0，含 4 份既有测试 `-U0` 差异，未截断）与 `fixed-e2e`（11.2m，exit 0，44 份测试文件 **379 通过 / 0 失败 / 0 取消 / 1 默认跳过**，完整 TAP 留存 `output/fw0503/validation-*/tests.stdout`）均一次通过；独立只读 QA（`claude-glm:glm-5.4`，`effort=medium`）耗时 **5.5 分钟（328.9s，15,809 输出 Token）** 判定 `passed`（`SHA_MATCH: true`、`REQUEST_MATCH: true`、`SEAL_MATCH: true`、`RECEIPTS_ALL_ZERO: true`）。
+  - **规模与合规核对**：新增单一职责模块 `src/engine/run-observability.ts` 实测 **234 行**（远低于 ADR-003 450 行预算）；28 个变更文件全在批准 `write_paths` 内；4 份既有测试仅改版本字面量及两处旧非快修夹具，零删测/跳测/弱化断言；运行期依赖维持 `ajv`、`ajv-formats`、`yaml` 三项不变。
+- **独立 QA 披露的未覆盖边界（如实记录）**：
+  - 流式脱敏、刷屏/停滞熔断与 Orca `bridge` 终端及主工作树防误删由本地子进程夹具和临时 Git 仓实证，尚未覆盖真实双 CLI 冒烟（默认跳过）与跨平台（Linux/Windows/WSL 2）实测；
+  - `0.5.2` 落盘的旧运行无 `taskWorktreeOwned` 标记，升级后收尾保守跳过删除其旧子工作树（不误删，可用 `gc` 盘点）；
+  - 本单在 `fw-v0.5.2` 宿主下自举，内联 diff 仍受 14 KB 截断限制，独立 QA 通过完整通读核心源码、4 份既有测试 `-U0` 差异回执及 379/0/1 全量回归下结论；
+  - 默认常开的刷屏熔断依赖进展事件白名单，后续升级至全局 `fw-v0.5.3` 后，将立即用真实任务（`FW-0431` 与 `FW-0432`）完成真实 CLI 与真实 Orca `bridge` 主树终端实机检验。
+- **合入与发布收尾**：经 `agent-workflow approve --merge` 收尾 `Done` 并快进合入 `97867be6`，重编通过、`--version` 输出 `fw-v0.5.3`、`status --run e4bdce20 --summary` 实测正常；同步 Layer A（`.agents/skills/project-orchestrator/SKILL.md`）并打本地标签 `fw-v0.5.3`、打包 `output/releases/agent-workflow-0.5.3.tgz`、在零活跃租约空闲窗口完成本机全局 CLI 升级。
