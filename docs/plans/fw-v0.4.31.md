@@ -75,7 +75,7 @@
    - `package.json:3` 与 `package-lock.json:3,9` 升为 `"0.5.3"`（严格保持 `ajv`、`ajv-formats`、`yaml` 三项运行依赖）。
    - 同步更新 2 份版本测试（附锁定 `spec_revision` 的 `test_diff_justification`，零删测、零新增跳过、零改其他断言）：
      - `tests/report-format-and-release.test.ts`（第 15、18、19、20 行 `0.5.2` → `0.5.3`）；
-     - `tests/external-project-binding.test.ts`（第 12 行 `fw-v0.5.2` → `fw-v0.5.3`）。
+     - `tests/external-project-binding.test.ts`（第 12 行 `fw-v0.5.2` → `fw-v0.5.3`，第 307 行 `/fw-v0\.5\.2/` → `/fw-v0\.5\.3/`）。
    - 新增 `tests/v053-qa-baseline-bundle.test.ts`（第 44 份测试文件），验证：
      1. `> 14 KB` 多测试文件修改与已删文件场景：`diff_truncated === true`，`baseline_bundle` 落盘规范化 `realpath` 目录（文件 `0o400`、根目录与子目录 `0o500`）、完整 `candidate.diff`、`changed-files.txt` 及按 4 级优先级导出的 `baseline/<path>` 旧快照；只读 QA 读取基线快照后顺利达 `AwaitingMerge`，退出后临时目录已彻底清理、`qaCwd` 100% 干净；
      2. 含二进制文件（如 `.ttf`/`.png`）与含 `CLAUDE.md`/`.claude/*` 修改的提交：二进制与指令文件不会导致 bundle 崩溃，且 `CLAUDE.md`/`.claude/*` 绝不被导出到 `baseline/` 目录（`snapshots_complete === false`，其余测试快照完整导出）；
@@ -122,7 +122,7 @@
 
 ## 四、10 秒只读预检与设计期独立审查记录
 
-1. **10 秒预检**：基线 43 份测试（365 通过 / 0 失败 / 1 默认跳过）；`0.5.2` 仅命中 `package.json:3`、`package-lock.json:3,9`、`tests/report-format-and-release.test.ts:15,18,19,20`、`tests/external-project-binding.test.ts:12`；新测试名通过 `badTestName` 校验；`claude --help` 与 `agy --help` 实测确认 `--add-dir` 可重复只读挂载，`codex exec --help` 确认 `--add-dir` 为可写故显式排除。
+1. **10 秒预检**：基线 43 份测试（365 通过 / 0 失败 / 1 默认跳过）；`0.5.2`（含正则转义 `0\.5\.2`）仅命中 `package.json:3`、`package-lock.json:3,9`、`tests/report-format-and-release.test.ts:15,18,19,20`、`tests/external-project-binding.test.ts:12,307`；新测试名通过 `badTestName` 校验；`claude --help` 与 `agy --help` 实测确认 `--add-dir` 可重复只读挂载，`codex exec --help` 确认 `--add-dir` 为可写故显式排除。
 2. **设计期独立只读审查（已完成 1 轮，审后 `git status` 无意外改动）**：共识别 **4 P0 / 5 P1 / 2 P2**，已全部闭环吸收至第 1.2 节：
    - `P0-1`：一字不改保留 `src/cli/workflows.ts:1187` 首尾精确断言子串，兼容 `qa-convergence-gc-and-init.test.ts` 与 `report-format-and-release.test.ts`；
    - `P0-2`：单次 `git ls-tree -r --long -z` 预筛普通文件与 256 KiB 体积，逐文件与 `candidate.diff` 各自独立 `try/catch`，防二进制/非 UTF-8/`>16 MiB` 击穿整个 bundle；
