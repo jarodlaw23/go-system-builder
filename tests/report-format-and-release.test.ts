@@ -12,12 +12,12 @@ import type { ExecutionTarget } from '../dist/executors/interface.js';
 import { git, headSha } from '../dist/integrations/git.js';
 import { LocalTaskBackend, type TaskSpec } from '../dist/integrations/task-backend.js';
 
-test('release manifests declare 0.5.4 and exactly three runtime dependencies', async () => {
+test('release manifests declare 0.5.5 and exactly three runtime dependencies', async () => {
   const [manifest, lock] = await Promise.all(['package.json', 'package-lock.json'].map(async file =>
     JSON.parse(await readFile(new URL(`../${file}`, import.meta.url), 'utf8'))));
-  assert.equal(manifest.version, '0.5.4');
-  assert.equal(lock.version, '0.5.4');
-  assert.equal(lock.packages[''].version, '0.5.4');
+  assert.equal(manifest.version, '0.5.5');
+  assert.equal(lock.version, '0.5.5');
+  assert.equal(lock.packages[''].version, '0.5.5');
   assert.deepEqual(Object.keys(manifest.dependencies).sort(), ['ajv', 'ajv-formats', 'yaml']);
   assert.deepEqual(lock.packages[''].dependencies, manifest.dependencies);
 });

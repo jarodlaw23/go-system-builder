@@ -10,14 +10,28 @@ const finance = /金额|收款|库存|幂等|并发|迁移|\b(?:money|payment|re
 const access = /权限|租户|鉴权|越权|\b(?:permission|tenant|access[- ]control|auth\w*)\b/iu;
 const workflow = /\bworkflow\b/iu;
 const uiTerms = /界面|页面|交互|表单|按钮|原型图|线框图|(?<![a-z0-9])(?:gui|ui|ux)(?![a-z0-9])|\b(?:form|browser|mock[ -]?ups?|wireframes?|user[- ]interfaces?|(?:login|sign[- ]in|home|landing)[- ]pages?)\b/iu;
-const prototypeRequests = /(?:(?:画|绘制|制作|做|设计)[^\n，。；！？,.;!?]{0,24}|交互|静态|可点击|网页|产品)原型(?![^\S\n]*(?:链|对象|模式))|\b(?:interactive|clickable|screen|page|dashboard)[- ]prototypes?\b/iu;
+const prototypeRequests = /(?:(?:画|绘制|制作|做|设计)[^\n，。；！？,.;!?]{0,24}|交互|静态|可点击|网页|产品|工作台|全景|融合)原型(?![^\S\n]*(?:链|对象|模式))|\b(?:interactive|clickable|screen|page|dashboard|workbench)[- ]prototypes?\b/iu;
 const visualRequests = /视觉(?:布局|风格|设计|复验)|前端样式|(?:网页|首页|导航|列表|表格|看板|菜单|工作台|控件|名册)(?:布局|样式|美化)|美化[^\n，。；！？,.;!?]{0,16}(?:网页|首页|导航|列表|表格|看板|菜单|工作台|控件|名册)|\b(?:page|visual|screen|dashboard)[- ](?:layouts?|styles?|designs?|polish)\b/iu;
 // Require the drawing request to end with the UI object so diagram suffixes stay outside UI routing.
 const uiDrawingRequests = /(?:(?<!动)画|绘制)[^\r\n，。；！？,.;!?]{0,24}(?:名册|工作台)(?:吧|可以吗)?[^\S\r\n]*(?=$|[\r\n，。；！？,.;!?])/u;
+const nonUiPrototypeFlowZh = /(?:架构图?|数据流(?:向|图)|(?:接口)?时序图|拓扑图|部署图|ER\s*图|类图|链路图|埋点|漏斗\s*SQL|统计(?:接口|报表|SQL))/iu;
+const nonUiPrototypeFlowEn = /(?<![a-z0-9_-])(?:(?:architecture|data[- ]flow|sequence|topology|deployment|er|entity[- ]relationship|class)\s+diagrams?|telemetry|analytics\s+(?:sql|pipeline|events?|aggrega[a-z0-9_]*)|sql|failover|chaos|disaster[- ]recovery|benchmark|load[- ]test)(?![a-z0-9_-])/iu;
+const prototypeFlowZh = /产品全景|(?:用户|交互|页面|跨角色(?:演练)?)动线|(?<!(?:压测|测试|容灾|灾备|混沌|基准|回归|集成|单元))场景目录(?!(?:下|中|里|内|路径|文件|夹))/u;
+const prototypeFlowEn = /(?<![a-z0-9_-])(?:product[- ]panoramas?|user[- ]journeys?|scenario[- ]catalog(?:ue)?s?)(?![a-z0-9_-])/iu;
+const scenarioDirectory = /(?<![a-z0-9_-])scenario[- ]director(?:y|ies)(?![a-z0-9_-])/iu;
+const scenarioDirectoryFiles = /(?<![a-z0-9_-])(?:fixtures?|files?|folders?|paths?|yaml|json|ci|e2e|integration|unit|tests?)(?![a-z0-9_-])/iu;
+
+function mentionsPrototypeFlow(text: string): boolean {
+  return text.split(/[\r\n，。；！？,.;!?]+/u).some(clause =>
+    !nonUiPrototypeFlowZh.test(clause) && !nonUiPrototypeFlowEn.test(clause) &&
+    (prototypeFlowZh.test(clause) || prototypeFlowEn.test(clause) ||
+      (scenarioDirectory.test(clause) && !scenarioDirectoryFiles.test(clause))));
+}
+
 function mentionsUi(fields: readonly (string | undefined)[]) {
   const text = fields.join(' ');
   return uiTerms.test(text) || prototypeRequests.test(text) || visualRequests.test(text) ||
-    fields.some(field => field !== undefined && uiDrawingRequests.test(field));
+    fields.some(field => field !== undefined && (uiDrawingRequests.test(field) || mentionsPrototypeFlow(field)));
 }
 const referenceRoot = '.agents/references/';
 export const uiReferencePaths = [

@@ -64,9 +64,11 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 ## 3. 双主路径自动分流与闭环
 
 1. **新功能 / Brainstorm 路径**：
+   - 落盘 `docs/plans/<topic>.md` 及拉起独立可见原型会话（如 Orca 下 `orca agent launch`）前，按 [原型接缝](../../references/ui-prototype-seam.md) 判定 L1 免原型、L2 模块工作台或 L3 系统全景，并检索目标模块既有正式页面与工作台原型基线。L1 直接在计划中记录行为和 AC。
    - 先做现状只读核对，起草含四态标注、`risks`、`write_paths`、`forbidden_paths` 与 Given/When/Then AC 的设计草案，运行 `agent-workflow run design --project .` 获取 `Design Router` 深度、DDD 档位与命中的架构规范，逐项核对用户场景与约束，将完整草稿写入 `docs/plans/<topic>.md`。完成适用的设计期方案审查，再按第 2 节向用户确认方案；
    - 待用户明确确认（及所有 `open` 项拍板）后，将确认结果回填至本次设计文档；若需先画交互 UI 原型，允许按“方案定稿 → 独立 UI 模型可见会话在原型草稿目录高频微调（不碰正式代码与测试）→ 定稿后将原型变更回填至唯一设计基线，新增的可见变更按红灯确认”完成混合接力，随后提交并锁定设计基线完整 Git SHA，写入带 `specRevision` 的 `.workflow/design.json`；
    - 随原型接力传入可读的 [原型接缝](../../references/ui-prototype-seam.md)、[视觉复验](../../references/ui-design-quality.md) 和 [组件复用](../../references/ui-component-reuse.md) 或其要点。核对项目旧副本和托管来源，沿用项目技术栈与偏好，约定设计模式、草稿写入范围、模拟接口映射以及正式渲染的复验和证据要求。
+   - 首条接力包写明计划路径、草稿目录、禁改正式源码与测试的边界及原型档位。L2 列出必须完整保留的外层导航壳、列表入口和相邻兄弟页签，禁止另起裁去相邻导航的孤岛外壳。存量改造推荐带 `baseline` 对照现行和新版。L3 首屏或一级入口提供产品全景地图。L2/L3 写明网页内建场景目录、跨角色共享薄台账演练动线及非侵入演示工具，在接缝表标为“仅审阅壳，不迁入生产代码”。接力包须明确审阅前的真实浏览器点验要求，验证场景目录跳转及重置演示数据恢复初始样本。
    - 调用 `agent-workflow approve --brief --project .`（成功后由总控仅清理本次新建且内容未变的临时 `.workflow/design.json`，保留已有草稿和失败现场。GitLab 模式下按标准 YAML Frontmatter + 四段中文模板发布 Issue 并自动归类 `prio:*`/`type:*` 标签），随后调用 `agent-workflow run delivery --plan-key <KEY>`（或 `agent-workflow gitlab next --run`），无需另写 `delivery.json`。启用 Orca 时，在隔离工作树中打开可见的开发会话。通过静态与禁改红线检查、开发自测后，GitLab 模式下自动推送短分支并创建或更新 `Refs #<id>` MR。独立 QA 默认通过受限的只读命令行适配器在新会话验收。仅凭角色配置或模型别名无法确认底层模型是否不同。若失败且为 `product_defect`/`test_defect` 则按授权和预算携本轮脱敏证据返修，若为 `design_defect` 则写 4 行冲突评论暂停回流设计，按实际停止阶段汇报。
 2. **修 Bug 快捷路径**：
    - 当用户提出“这里有个 bug / XX 报错”时，先只读定位根因与最小修复范围；若未命中金额/权限/并发等高风险词，**跳过重型设计仪式**，说明复现、根因、保留行为、写入与禁改范围及执行选型，按方案审查规则核对风险后请用户确认；

@@ -277,3 +277,101 @@ test('drawing architecture, data flows or API sequences stays outside UI routing
   assert.equal(elevated.architecture, 'advanced');
   assert.equal(routeTest({ requiredAcceptanceIds: [], risks: [roster.title, ...risks] }).evidenceLevel, 4);
 });
+
+test('prototype flows load all UI guidance and retain risk precedence', async t => {
+  const repo = await fixture(t);
+  const titles = [
+    '梳理四车间 ERP 的产品全景与用户动线',
+    '设计发票工作台的场景目录',
+    '优化跨角色演练动线',
+    '升级发票模块工作台原型',
+    '搭建融合原型基线',
+    'Design the product panorama and scenario catalog',
+    'Map the user journey for onboarding',
+    'Build a workbench prototype for invoicing',
+  ];
+  const { routes, referenceContent } = await runDesign(repo, { tasks: titles.map(title => ({ ...task, title })) });
+  assert.equal(routes.length, titles.length);
+  for (const [i, route] of routes.entries()) {
+    const title = titles[i];
+    assert.equal(route.destination, 'design', title);
+    assert.deepEqual(route.tracks, ['A', 'C'], title);
+    assert.deepEqual(route.references.filter(path => uiPaths.includes(path)), uiPaths, title);
+    const { riskLevel, evidenceLevel } = routeTest({ requiredAcceptanceIds: [], risks: [title] });
+    assert.deepEqual({ riskLevel, evidenceLevel }, { riskLevel: 'medium', evidenceLevel: 3 }, title);
+  }
+  for (const path of uiPaths) {
+    assert.equal(referenceContent[path], await readFile(new URL(`../${path}`, import.meta.url), 'utf8'), path);
+  }
+  for (const risk of ['金额', '权限']) {
+    assert.deepEqual(routeDesign({ ...task, title: titles[0], risks: [risk] }).tracks, ['A', 'B', 'C']);
+    const { riskLevel, evidenceLevel } = routeTest({ requiredAcceptanceIds: [], risks: [titles[0], risk] });
+    assert.deepEqual({ riskLevel, evidenceLevel }, { riskLevel: 'high', evidenceLevel: 4 }, risk);
+  }
+});
+
+test('prototype flow guards apply within each clause and task field', () => {
+  for (const title of [
+    '绘制产品全景的数据流图',
+    '产品全景接口时序图',
+    '画一下系统架构全景图',
+    '数据库容灾演练场景',
+    '读取测试场景目录中的 YAML 配置',
+    'Load fixtures from the test scenario directory',
+    'Chaos engineering scenario catalog',
+    'Backend user journey telemetry aggregation SQL',
+  ]) {
+    const route = routeDesign({ ...task, title });
+    assert.deepEqual(route.tracks, ['A'], title);
+    assert(!route.references.some(path => uiPaths.includes(path)), title);
+    const { riskLevel, evidenceLevel } = routeTest({ requiredAcceptanceIds: [], risks: [title] });
+    assert.deepEqual({ riskLevel, evidenceLevel }, { riskLevel: 'low', evidenceLevel: 2 }, title);
+  }
+  const title = 'Design the scenario directory';
+  assert.deepEqual(routeDesign({ ...task, title: `Review telemetry; ${title}` }).tracks, ['A', 'C']);
+  assert.deepEqual(routeDesign({ ...task, title, description: 'Review telemetry' }).tracks, ['A', 'C']);
+  assert.equal(routeTest({ requiredAcceptanceIds: [], risks: ['Review telemetry', title] }).evidenceLevel, 3);
+});
+
+test('prototype seam excerpts carry the review shell boundary within the UI byte budget', async t => {
+  const options = await stageFixture(t);
+  const input = { ...task, title: '优化跨角色演练动线', risks: ['金额', '权限'] };
+  for (const stage of ['develop', 'fix', 'test'] as const) {
+    const { matched_references: refs = [] } = await assembleStageContext({ ...options, stage, task: input });
+    const content = refs.find(ref => ref.path === seam)?.content ?? '';
+    assert.match(content, /^# 界面原型接缝/, stage);
+    assert.match(content, /刷新重读及历史数据映射/, stage);
+    assert.match(content, /仅审阅壳.*不迁入生产代码/, stage);
+    assert(Buffer.byteLength(content) <= 1_000, stage);
+    const sizes = refs.map(ref => Buffer.byteLength(ref.content));
+    assert(sizes.every(size => size <= 2_500), stage);
+    assert(sizes.reduce((total, size) => total + size, 0) <= 6_000, stage);
+  }
+});
+
+test('prototype guidance documents preserve all three levels without redaction or private paths', async () => {
+  const { redactText } = await import('../dist/adapters/process-tree.js');
+  const { safePromptText } = await import('../dist/engine/prompt-builder.js');
+  const paths = [
+    seam, quality,
+    '.agents/skills/project-design/SKILL.md',
+    '.agents/skills/project-orchestrator/SKILL.md',
+    'templates/orca/bot-soul.md',
+    'docs/guides/orca-bot-playbook.md',
+  ];
+  for (const path of paths) {
+    const doc = await readFile(new URL(`../${path}`, import.meta.url), 'utf8');
+    assert.match(doc, /L1 免原型[\s\S]*L2 模块工作台[\s\S]*L3 系统全景/u, path);
+    assert.match(doc, /完整[^。\n]*外层导航壳[^。\n]*相邻兄弟页签/u, path);
+    assert.match(doc, /共享(?:薄)?台账/u, path);
+    assert.match(doc, /真实浏览器点验[^。\n]*场景目录/u, path);
+    assert.match(doc, /重置演示数据[^。\n]*恢复初始样本/u, path);
+    assert.match(doc, /仅审阅壳[^。\n]*[不未]迁入生产代码/u, path);
+    assert.doesNotMatch(doc, /sample-business|once\.yaml|qa:\s*\{\s*where:/u, path);
+    assert.doesNotMatch(doc, /\b(?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d+\.\d+\b/u, path);
+    assert.doesNotMatch(doc, /\b(?:fc|fd)[0-9a-f]{2}:[0-9a-f:]+/iu, path);
+    assert.doesNotMatch(doc, /(?:^|[\s"'`(])\/(?:[\w.-]+\/)+|(?<!\w)[a-z]:[\\/]/imu, path);
+    assert.equal(redactText(doc, []), doc, path);
+    assert.equal(safePromptText(doc, []), doc, path);
+  }
+});
