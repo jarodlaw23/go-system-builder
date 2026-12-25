@@ -151,6 +151,7 @@ export class FileStateStore {
 
   async readTranscriptChunk(runId: string, offset: number, tailBytes = 0): Promise<{ entries: StoredTranscript[]; offset: number }> {
     if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid transcript offset');
+    if (!Number.isSafeInteger(tailBytes) || tailBytes < 0 || tailBytes > transcriptLimit) throw new Error('Invalid transcript tail size');
     const dir = await this.runDirectory(runId, false);
     let file;
     try {
@@ -158,11 +159,13 @@ export class FileStateStore {
       file = await open(join(dir, 'transcript.jsonl'), constants.O_RDONLY | constants.O_NONBLOCK | noFollow);
       const info = await file.stat();
       if (!info.isFile() || info.nlink !== 1 || info.size > transcriptLimit || info.size < offset) throw new Error('Unsafe transcript file');
-      if (tailBytes) offset = Math.max(0, info.size - tailBytes);
+      // Include the preceding byte so a tail beginning at a record boundary keeps that record.
+      if (tailBytes) offset = Math.max(0, info.size - tailBytes - 1);
       const data = Buffer.alloc(info.size - offset);
       const { bytesRead } = await file.read(data, 0, data.length, offset);
-      const end = data.subarray(0, bytesRead).lastIndexOf(10);
-      const begin = tailBytes && offset ? data.subarray(0, bytesRead).indexOf(10) + 1 : 0;
+      const read = data.subarray(0, bytesRead);
+      const end = read.lastIndexOf(10);
+      const begin = tailBytes && info.size > tailBytes ? read.indexOf(10) + 1 : 0;
       return { entries: end < begin ? [] : data.subarray(begin, end).toString('utf8').split('\n').map(line => JSON.parse(line)),
         offset: offset + end + 1 };
     } catch (error) {
@@ -171,13 +174,24 @@ export class FileStateStore {
     } finally { await file?.close(); }
   }
 
+  async readTranscriptTail(runId: string, maxBytes = 64 * 1024): Promise<StoredTranscript[]> {
+    if (maxBytes <= 0) throw new Error('Invalid transcript tail size');
+    return (await this.readTranscriptChunk(runId, 0, maxBytes)).entries;
+  }
+
+  async listRunIds(): Promise<string[]> {
+    const directory = await this.runDirectory(undefined, false);
+    if (!directory) return [];
+    return (await readdir(directory, { withFileTypes: true }))
+      .filter(item => item.isDirectory() && isSafeId(item.name)).map(item => item.name).sort();
+  }
+
   async listRuns(limit = 20) {
     const directory = await this.runDirectory(undefined, false);
     if (!directory) return [];
     const rows = [];
-    for (const item of await readdir(directory, { withFileTypes: true })) {
-      const runId = item.name;
-      if (!item.isDirectory() || /^(?:test-claims|remote|gitlab)-/.test(runId) || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(runId)) continue;
+    for (const runId of await this.listRunIds()) {
+      if (/^(?:test-claims|remote|gitlab)-/.test(runId)) continue;
       const modified = (file: string) => lstat(join(directory, runId, file)).then(info => info.isFile() ? info.mtimeMs : 0)
         .catch(error => { if (errorCode(error) === 'ENOENT') return 0; throw error; });
       const state = await this.readState<{ stage?: string; status?: string; qa?: string; actual_model?: string;
@@ -190,7 +204,7 @@ export class FileStateStore {
     const recent = rows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.runId.localeCompare(b.runId)).slice(0, limit);
     for (const run of recent) {
       if (run.model && run.sessionId) continue;
-      const { entries } = await this.readTranscriptChunk(run.runId, 0, 256 * 1024);
+      const entries = await this.readTranscriptTail(run.runId, 256 * 1024);
       run.model ??= entries.findLast(entry => entry.model)?.model;
       run.sessionId ??= entries.findLast(entry => entry.sessionId)?.sessionId;
     }

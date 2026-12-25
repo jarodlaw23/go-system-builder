@@ -14,6 +14,7 @@ import { type ContractName, validateContract } from '../contracts/validator.js';
 import { buildPrompt } from '../engine/prompt-builder.js';
 import { errorCode } from '../engine/lease.js';
 import { formatDiagnostic } from '../engine/recipe-checks.js';
+import { assertObservabilityOptions } from '../engine/run-observability.js';
 import { FileStateStore, transcriptSink } from '../engine/store.js';
 import type { ExecutionAdapter, ExecutionTarget } from '../executors/interface.js';
 import { LocalExecutor } from '../executors/local.js';
@@ -35,7 +36,7 @@ import { ops } from './ops.js';
 const usage = `agent-workflow --version
 agent-workflow project show|list|bind|unbind [--project DIR] [--global FILE]
 agent-workflow role show|set|clear|default [--project DIR]
-agent-workflow reverify --run ID [--project DIR] [--probe-qa]
+agent-workflow reverify --run ID [--project DIR] [--probe-qa] [--force-reverify]
 agent-workflow doctor [--project DIR] [--plan-key KEY | --run ID] [--global FILE] [--override FILE] [--check-remote] [--probe-qa]
 agent-workflow validate CONTRACT FILE
 agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix] [--orca-bot NAME [--project DIR]]
@@ -48,7 +49,8 @@ agent-workflow approve --merge [--execute] --run ID [--close]
 agent-workflow submit --run ID --commit SHA
 agent-workflow dispatch --once [--probe-qa] [--plan-key KEY | --recipe FILE] [--notes FILE] [--project DIR]
 agent-workflow run test --request FILE [--plan-key KEY | --recipe FILE]
-agent-workflow status|resume|pause|cancel --run ID
+agent-workflow status --run ID [--summary]
+agent-workflow resume|pause|cancel --run ID
 agent-workflow runs [--project DIR] [--limit N] [--json]
 agent-workflow gc [--project DIR] [--json]
 agent-workflow logs --run ID [-f|--follow] [--raw]
@@ -376,7 +378,7 @@ async function run(argv: string[]): Promise<number> {
     const result = await adapter.run({
       runtime, model: profile.model, effort: profile.effort, toolProfile: tools,
       ...(profileName === 'qa' ? { stage: 'test', persistSession: profile.persist_session } : {}),
-      prompt: prompt!, cwd, outputPath, timeoutMs,
+      prompt: prompt!, cwd, outputPath, timeoutMs, stallTimeoutMs: config.stage_stall_timeout_ms,
       mockFileOut: values.fixture ? await readFile(values.fixture, 'utf8') : undefined,
       onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
     }).finally(transcript.flush);
@@ -423,6 +425,7 @@ async function main([command, ...argv]: string[]): Promise<number> {
     console.log(usage);
     return 0;
   }
+  assertObservabilityOptions(command, argv);
   if (['runs', 'logs', 'steer', 'gc'].includes(command)) return ops(command, argv);
   if (command === 'role') return roleCli(argv);
   if (command === 'gitlab') return gitlabCli(argv);

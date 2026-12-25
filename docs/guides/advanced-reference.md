@@ -98,7 +98,7 @@ agent-workflow approve --merge --run RUN_ID [--project DIR]
 ```bash
 agent-workflow runs [--project DIR] [--limit 10] [--json]
 agent-workflow gc [--project DIR] [--json]
-agent-workflow status --run RUN_ID
+agent-workflow status --run RUN_ID [--summary]
 agent-workflow logs --run RUN_ID [-f|--follow] [--raw]
 agent-workflow pause --run RUN_ID
 agent-workflow steer --run RUN_ID (--message TEXT | --file PATH)
@@ -107,11 +107,21 @@ agent-workflow submit --run RUN_ID --commit SHA
 agent-workflow cancel --run RUN_ID
 ```
 
-- `logs` 默认输出脱敏日志，`--raw` 输出 JSONL（单次运行上限 2 MiB）。
+- 交付运行默认把脱敏阶段、检查结果和每分钟心跳写入 stderr，stdout 保持 JSON。设置 `AGENT_WORKFLOW_PROGRESS=0` 关闭进度流。
+- `status --run RUN_ID` 输出原状态 JSON，`--summary` 展示阶段起止预算、最近活动、返修和 Token 累计，以及尾部样本的 `[REDACTED]` 计数。旧记录缺少阶段时间时显示“未知”。
+- `logs` 默认输出脱敏日志。跟随模式 `-f` 将运行头写入 stderr，并折叠连续重复脱敏行。`--raw` 保留原 JSONL（单次运行上限 2 MiB）。
+- 单设 `AGENT_WORKFLOW_ORCA_MODE=bridge` 可在固定检查前将实时终端挂入主工作树，无需派生 Orca 子工作树。`AGENT_WORKFLOW_ORCA=0` 强制关闭 Orca 集成。
 - `gc` 严格只读盘点 `.agent-runtime/` 与草稿引用（零写入、零加锁、零删除），映射开发与 QA 哈希 worktree，外机租约不做 PID 探测，明确区分 `active_lease`、`paused_retained`、`terminal_clean`、`terminal_orphan_worktree`、`terminal_orphan_draft_ref`、`metadata_ledger`、`non_terminal_unleased`、`unknown_owner_host`、`unknown_state` 与 `unowned_resource`；不存在项目目录时记录 `{ path: '.', reason }` 并退出码 `1`。
 - `fix-blocked.json` 与通用校验样例：当自动返修因写域外根因或缺失证据阻塞暂停时，运行目录会生成脱敏的 `fix-blocked.json`（保留原阻塞原因、涉及文件与证据状态，不退预算）；文档正文解包与 UI 摘要结构检查可复用仓库自带参考脚本 `examples/artifact-checks/check-doc-body.mjs` 与 `check-ui-summary.mjs`（异常返回非零退出码）。
 - `pause` 保留开发/修复 worktree 中的未提交改动；待 `status` 确认已暂停后，可用 `steer` 追加一条不超过 8 KiB 的纠偏指令并在 `resume` 时注入提示词。`ReadyForTest`、`Testing` 与从 `Testing` 暂停的运行禁止插话。
 - 人工接管提交新 commit 后用 `submit --run ID --commit SHA`，仍强制从 `StaticGating` 重过删测红线（`exit 2`）与写边界校验。
+
+### 复验限额、运行熔断与快修
+
+- 权威项目配置的 `max_reverify` 支持 0 至 10，默认 2。同一计划和候选 SHA 的尝试共用上限，并在租约内计数和占位。`--override` 无法提高限额。`[AW_REVERIFY_LIMIT]` 需人工授权后用 `reverify --run ID --force-reverify`，主机、触发者、审批、候选、所有权和草稿门禁照常执行。
+- 无头 Codex 和 Claude 默认对 60 秒内累计 300 条连续无进展 stdout 行触发 `[AW_STREAM_FLOOD]`。可选 `stage_stall_timeout_ms` 取 60000 至 7200000 毫秒，只有有效结构化进展可重新计时，超时触发 `[AW_STAGE_STALL]`。Orca Chat 仍由 `stage_timeout_ms` 控制。
+- 支持自动返修的交付默认在必检回执验真且确认退出码非零时进入快修。配置 `fast_fix_on_check_failure: false` 可关闭。纯验证与复验继续执行独立 QA。修后全绿的候选仍须通过独立只读 QA 和封印校验。
+- 省略新增三个配置键时，已有配置指纹保持一致。回退至 0.5.2 前移除显式新增键，已持久化新版字段的运行用 0.5.3 收尾或另开运行。
 
 ---
 

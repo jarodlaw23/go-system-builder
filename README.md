@@ -254,7 +254,7 @@ qa: { runtime: review, model: review-model, effort: medium }
 | 只读盘点运行态、孤立工作树与草稿引用 | `agent-workflow gc --project . --json` |
 | 旧框架只读预览与迁移清理 | `agent-workflow migrate --cleanup-legacy --project . --dry-run`（确认后加 `--apply`） |
 | 查询 / 单次切换 / 恢复 / 修改默认角色模型 | `agent-workflow role show` / `role set --plan-key KEY --role <dev\|qa\|fix> ...` / `role clear` / `role default [--apply]` |
-| 查看最近运行列表与状态 | `agent-workflow runs --limit 10` / `agent-workflow status --run RUN_ID` |
+| 查看最近运行列表与状态 | `agent-workflow runs --limit 10` / `agent-workflow status --run RUN_ID [--summary]` |
 | 初始化 GitLab 看板与盘点分支 | `agent-workflow gitlab bootstrap` / `agent-workflow gitlab branches` |
 | 免胶水交付 / 已有候选换 QA 复验 / 队列领单 | `agent-workflow run delivery --plan-key KEY` / `agent-workflow reverify --run RUN_ID` / `agent-workflow gitlab next [--run [--drain]]` |
 | 实时查看脱敏运行日志 | `agent-workflow logs --run RUN_ID -f` |
@@ -263,6 +263,8 @@ qa: { runtime: review, model: review-model, effort: medium }
 | 已配置环境验收的项目获授权后逐单关闭 | `agent-workflow gitlab close --plan-key KEY --evidence FILE` |
 
 ---
+
+交付默认在 stderr 输出脱敏进度。Orca 完整集成用 `AGENT_WORKFLOW_ORCA=1`，在主工作树查看实时终端可单设 `AGENT_WORKFLOW_ORCA_MODE=bridge`。每仓由一个总控会话负责调度和轮询。复验次数耗尽须人工决定是否加 `--force-reverify`。有自动返修配置时，验真的必检失败直接进入快修，修后全绿仍需独立只读 QA。已验证的 QA 通道可按风险选择常规、中速或快速档位。[配置与运行边界](docs/guides/advanced-reference.md#复验限额运行熔断与快修)
 
 ## 6. 常见问题（FAQ）
 

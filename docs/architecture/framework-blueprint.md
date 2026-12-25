@@ -4,6 +4,8 @@
 
 ## 当前实现与候选增量
 
+[`fw-v0.5.3` 方案](../plans/fw-v0.5.3.md)将运行体检、进度和脱敏日志折叠收口到 `run-observability.ts`，Orca bridge 在主工作树挂载实时终端。工作树同步或删除只认已登记的受管次级工作树。原生流式适配器以首因触发早停并等待进程组回收。复验按计划和候选 SHA 在租约内计数并占位。已验真的必检失败可从 `ReadyForTest` 直接进入产品返修，复用既有返修预算。进入 `AwaitingMerge` 仍需同一候选在 `Testing` 通过独立 QA 与封印校验。
+
 截至 `bd5377c`，同一项目由总控发起、确定性引擎推进。GitLab 堆叠 MR 允许上游待合入时准备下游分支。它仍要按依赖核验合入顺序，队列的连续执行也不等于多个写入者同时抢单。
 
 [fw-v0.4.6 方案](../plans/fw-v0.4.6.md)沿用设计与执行分层、单调度器、隔离工作树、独立验收和人工合并。变化集中在四个接缝。
@@ -57,7 +59,7 @@ Orca 开发或返修超时、异常退出时先保存工作树快照，再回滚
 
 [`fw-v0.5.1`（`FW-0429`，`031e6e4`）](../plans/fw-v0.4.29.md) 完成复审缺陷收口：`gc` 新增 `metadata_ledger` 并按 `RemoteIntent` 状态识别历史 `remote-<64hex>`（覆盖无 worktree 时的共享 `test-dispatch` 租约窗口与盘点完整度检查，不存在项目目录退出 `1`）；`always_load` 多作业改为两轮准入、相同正文静默去重与准确逐项告警；`fixBlocked` 的 `evidence_ref` 与存储层命名规则对齐并严格禁 `/`；`doctor --probe-qa` 将磁盘状态拆离 `rolesValid`；`loadOptionalApproveConfig` 放行纯设计仓合法 `min_free_disk_mb` 并继续拒绝非法值；同步补齐 Layer A 的 `gc` 与 `fix-blocked.json` 排查指引（macOS 42 份测试 357/0/1 经官方 `reverify` 无截断复验通过）。
 
-[`fw-v0.5.2`（`FW-0430`，`a458e2b`）](../plans/fw-v0.4.30.md) 根治 `hkbcs` 实跑暴露的两处缺陷并加固通用 CI 模板：导出词段边界 `isSensitiveKey()` 统一全仓敏感键判定，将 `redactText()` 改为两步 O(N) 防绕过扫描器并扩展 Claude/Codex 遥测白名单；`Lines.finish()` 对单行 JSON 改用深度上限 64、仅白名单容器递归的 `redactJsonValue()`，杜绝普通字段触发未转义引号破坏 `stream-json`（私有 `fix` File-Out 可丢弃不安全 `blocked_files` 诊断路径，其余路径与阶段保持 fail-closed）；`fitBudget()`（改用 `safePromptText` 裁 diff）与 64 KiB `buildPrompt()` 均先释放可重读参考/经验/指南以保住 `candidate_audit.diff`；`templates/ci/gitlab-ci.yml` 显式声明 `GIT_STRATEGY: fetch`、`GIT_DEPTH: "0"`、`GIT_CLEAN_FLAGS: "-ffdx"`、`GIT_FETCH_EXTRA_FLAGS: "--prune --quiet --no-tags"` 与开头 `rm -rf -- workflow`（macOS 43 份测试 365/0/1 经官方 `reverify` 通过）。
+[`fw-v0.5.2`（`FW-0430`，`a458e2b`）](../plans/fw-v0.4.30.md) 根治 示例业务仓 实跑暴露的两处缺陷并加固通用 CI 模板：导出词段边界 `isSensitiveKey()` 统一全仓敏感键判定，将 `redactText()` 改为两步 O(N) 防绕过扫描器并扩展 Claude/Codex 遥测白名单；`Lines.finish()` 对单行 JSON 改用深度上限 64、仅白名单容器递归的 `redactJsonValue()`，杜绝普通字段触发未转义引号破坏 `stream-json`（私有 `fix` File-Out 可丢弃不安全 `blocked_files` 诊断路径，其余路径与阶段保持 fail-closed）；`fitBudget()`（改用 `safePromptText` 裁 diff）与 64 KiB `buildPrompt()` 均先释放可重读参考/经验/指南以保住 `candidate_audit.diff`；`templates/ci/gitlab-ci.yml` 显式声明 `GIT_STRATEGY: fetch`、`GIT_DEPTH: "0"`、`GIT_CLEAN_FLAGS: "-ffdx"`、`GIT_FETCH_EXTRA_FLAGS: "--prune --quiet --no-tags"` 与开头 `rm -rf -- workflow`（macOS 43 份测试 365/0/1 经官方 `reverify` 通过）。
 
 ## v3.0 及 ADR-002 历史基线
 
@@ -348,7 +350,9 @@ stateDiagram-v2
     SelfChecking --> ReadyForTest: 自测退出码0生成唯一 TestRequest
     SelfChecking --> Cancelled: cancel 杀本地并尝试取消远端Job
 
-    ReadyForTest --> Testing: 唯一控端领取（新会话 + 隔离Worktree）
+    ReadyForTest --> Testing: 固定检查全绿或关闭快修（新会话 + 隔离Worktree）
+    ReadyForTest --> FixingProduct: 已验真必检失败且具备快修预算
+    ReadyForTest --> Paused: 快修预算耗尽（记 from=ReadyForTest）
     Testing --> AwaitingMerge: Gate校验 passed（记录 passed_qa_sha）
     Testing --> FixingProduct: failed(product_defect) 且未超总预算
     Testing --> FixingTest: failed(test_defect) 且未超总预算

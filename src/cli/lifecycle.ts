@@ -1,7 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import { hostname, userInfo } from 'node:os';
 import { resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { clearTaskOverrides } from '../config/overrides.js';
 import { loadConfig, readData } from '../config/loader.js';
@@ -9,6 +10,7 @@ import { consumeTestRequest, dispatchOnce, type Consume, type TestNote, type Tes
 import { handoffGate, mergeHeadGate } from '../engine/gates.js';
 import { assertDispatcherHost, errorCode, isSafeId, requestLeaseCancellation, requestLeasePause, withLease } from '../engine/lease.js';
 import { assertManifestTimeoutsMatch, type DeliveryInput, type DeliveryState, runDelivery, runSnapshot, sessionSummary, verifySealedPass } from '../engine/runner-delivery.js';
+import { assertObservabilityOptions, countReverifyAttempts, formatRunSummary, readRunObservability, resolveReverifyDepth } from '../engine/run-observability.js';
 import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
 import { FileStateStore } from '../engine/store.js';
 import { assertCleanCandidate, isAncestor, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
@@ -25,6 +27,7 @@ export function assertMergeExecuteOption(command: string | undefined, argv: stri
 }
 
 export async function lifecycle(command: string, argv: string[]): Promise<number> {
+  assertObservabilityOptions(command, argv);
   assertMergeExecuteOption(command, argv);
   if (command !== 'resume' && argv.some(arg => arg === '--redline-reviewed' || arg.startsWith('--redline-reviewed='))) {
     throw new Error('--redline-reviewed is only supported by resume');
@@ -35,6 +38,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     request: { type: 'string' }, notes: { type: 'string' }, recipe: { type: 'string' },
     commit: { type: 'string' }, to: { type: 'string' }, merge: { type: 'boolean' }, close: { type: 'boolean' }, execute: { type: 'boolean' },
     global: { type: 'string' }, override: { type: 'string' }, 'probe-qa': { type: 'boolean' }, 'redline-reviewed': { type: 'boolean' },
+    summary: { type: 'boolean' }, 'force-reverify': { type: 'boolean' },
   } });
   const repo = await realpath(resolve(values.project ?? '.')), store = new FileStateStore(repo);
   const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override };
@@ -120,6 +124,8 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     return state;
   };
   const save = async (state: DeliveryState, stage: DeliveryState['stage'], token: string) => {
+    state.stageStartedAt = new Date().toISOString();
+    delete state.stageDeadlineAt;
     state.history = [...state.history, stage];
     await store.writeState(runId, state);
     await store.appendEvent(runId, { stage, candidateSha: state.candidateSha, fencing_token: token });
@@ -131,7 +137,10 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       await runSnapshot(store, state),
       ...(state.paused_from_stage ? [`- Paused from: ${state.paused_from_stage} (${state.pause_reason})`] : []), ...sessionSummary(state), ''].join('\n'));
   };
-  if (command === 'status') { console.log(JSON.stringify(await read(), null, 2)); return 0; }
+  if (command === 'status') {
+    console.log(values.summary ? formatRunSummary(await readRunObservability(repo, store, runId)) : JSON.stringify(await read(), null, 2));
+    return 0;
+  }
   if (command === 'pause') {
     const canPause = (state: DeliveryState) => {
       if (state.stage === 'Paused' || state.stage === 'PausedDesign' || state.stage === 'PausedRedline') return false;
@@ -232,6 +241,8 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       const next = await beginDelivery(repo, config, config_hash, recipe, {
         requestId: randomUUID(), overrideSnapshot: overrideSnapshot(), probe: values['probe-qa'], timeouts,
         reverifyFrom: { runId, requestId: state.requestId, specRevision: state.specRevision },
+        reserveReverify: nextRunId => reserveReverify(repo, store, original.planKey, state.candidateSha,
+          runId, nextRunId, authority.max_reverify ?? 2, values['force-reverify'] === true),
       });
       console.log(JSON.stringify(next, null, 2));
       return next.exitCode;
@@ -361,7 +372,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     const state = await read();
     const resumeStage = command === 'submit' ? 'StaticGating' : values.to ??
       (state.stage === 'Paused' ? state.paused_from_stage : state.stage === 'PausedDesign' ? 'ReadyForDev' :
-        state.stage === 'PausedRedline' ? 'StaticGating' : state.stage === 'ReadyForTest' ? 'Testing' : state.stage);
+        state.stage === 'PausedRedline' ? 'StaticGating' : state.stage);
     if (!isPauseSource(resumeStage) && resumeStage !== 'ReadyForDev') {
       throw new Error('This stage requires operator review before resuming');
     }
@@ -400,17 +411,57 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         recipe.baseBranch = config.gitlab?.base_branch ?? finalTargetBranch;
       }
     }
-    const { input, actions, settleOrca } = await deliveryRecipe(repo, config, recipe, false, { timeouts });
+    const { input, actions, settleOrca, stopProgress } = await deliveryRecipe(repo, config, recipe, false, { timeouts });
     if (state.stage === 'PausedDesign' && resumeStage === 'ReadyForDev' && input.approval.specRevision !== recipe.baseSha) {
       throw new Error('Approved design changed during resume. Resume again with the current approval.');
     }
-    const next = await runDelivery({ ...input, runId, resumeStage: resumeStage as DeliveryInput['resumeStage'],
-      configHash: config_hash, recipe, redlineReviewed: values['redline-reviewed'] === true }, actions);
-    if (next.stage === 'Cancelled') await clearTaskOverrides(repo, recipe.planKey);
-    await publishDelivery(repo, config, recipe.planKey, next);
-    await settleOrca(runId, next);
-    console.log(JSON.stringify(next));
-    return next.exitCode;
+    const locked = JSON.parse(manifest ?? '{}') as Partial<DeliveryInput>;
+    try {
+      const next = await runDelivery({ ...input, runId, resumeStage: resumeStage as DeliveryInput['resumeStage'],
+        configHash: config_hash, recipe, redlineReviewed: values['redline-reviewed'] === true,
+        fastFixOnCheckFailure: locked.fastFixOnCheckFailure ?? false,
+        reverifyFromRunId: state.reverifyFromRunId, reverifyDepth: state.reverifyDepth,
+        reverifyAttempts: state.reverifyAttempts }, actions);
+      if (next.stage === 'Cancelled') await clearTaskOverrides(repo, recipe.planKey);
+      await publishDelivery(repo, config, recipe.planKey, next);
+      await settleOrca(runId, next);
+      console.log(JSON.stringify(next));
+      return next.exitCode;
+    } finally {
+      stopProgress();
+    }
   };
   return backend instanceof GitLabTaskBackend ? backend.withDeliveryLease(saved.recipe, runId, true, resume) : resume();
+}
+
+async function reserveReverify(
+  repo: string, store: FileStateStore, planKey: string, candidateSha: string,
+  parentRunId: string, nextRunId: string, limit: number, force: boolean,
+) {
+  const id = 'reverify-' + createHash('sha256').update(JSON.stringify([planKey, candidateSha])).digest('hex').slice(0, 32);
+  const deadline = Date.now() + 5_000;
+  // The lease rejects concurrent callers immediately. Wait only for this brief local scan and reservation.
+  for (;;) {
+    try {
+      return await withLease(repo, id, async lease => {
+        const { usedAttempts, damagedRunIds } = await countReverifyAttempts(store, planKey, candidateSha);
+        const warning = damagedRunIds.length ? ` · 存疑运行记录 ${damagedRunIds.length} 份` : '';
+        if (usedAttempts >= limit && !force) {
+          throw new Error(`[AW_REVERIFY_LIMIT] 同一候选已使用 ${usedAttempts} 次复验，上限 ${limit}${warning}。需要人工授权后使用 --force-reverify。`);
+        }
+        if (warning) console.error(`复验次数核对${warning}`);
+        const attempt = {
+          reverifyFromRunId: parentRunId,
+          reverifyDepth: await resolveReverifyDepth(store, parentRunId) + 1,
+          reverifyAttempts: usedAttempts + 1,
+        };
+        await lease.fenced(() => store.writeArtifact(nextRunId, 'reverify-reservation.json',
+          JSON.stringify({ planKey, candidateSha, ...attempt })));
+        return attempt;
+      });
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== `Lease ${id} is already held` || Date.now() >= deadline) throw error;
+      await delay(25);
+    }
+  }
 }

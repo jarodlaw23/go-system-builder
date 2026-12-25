@@ -36,6 +36,7 @@ export type DeliveryContext = {
     carriedOver: boolean; status: DesignResumeStatus; conflictSummary?: string;
   };
   recordSession?(runtime: string, sessionId: string): Promise<void>;
+  recordStageDeadline?(deadlineAt?: string): Promise<void>;
 };
 type EvidenceProducer = 'ci_fixed' | 'qa_supplement';
 type IssuedProof = { producer: EvidenceProducer; exitCode: number; commandId?: string; jobId?: string };
@@ -62,6 +63,8 @@ export interface DeliveryActions {
   parallelChecks?: readonly string[];
   expectedRefSha?: string;
   beforeQa?(handoff: AgentIdentity): void;
+  onRunStart?(context: DeliveryContext): Promise<void>;
+  onStage?(stage: DeliveryStage, runId: string): void;
   test(context: QaContext): Promise<unknown>;
   afterSelfCheck?(context: DeliveryContext & { developer?: AgentIdentity; round: number }): Promise<void>;
   onRework?(context: DeliveryContext, state: Readonly<DeliveryState>): Promise<void>;
@@ -69,27 +72,37 @@ export interface DeliveryActions {
   cancelRemote?(state: Readonly<DeliveryState>): Promise<void>;
   mergeHead(candidateSha: string, runId: string): Promise<string>;
 }
-export interface DeliveryInput {
+type ReverifyLineage = { reverifyFromRunId?: string; reverifyDepth?: number; reverifyAttempts?: number };
+export interface DeliveryInput extends ReverifyLineage {
   repo: string; task: TaskSpec; approval: DesignApproval; baseSha: string; expectedBuildId: string;
-  devExpectedBuildId?: string; stageTimeoutMs?: number; checkTimeoutMs?: number;
+  devExpectedBuildId?: string; stageTimeoutMs?: number; checkTimeoutMs?: number; stageStallTimeoutMs?: number;
   selfCheckCommand: string; supplementCommands: readonly string[]; fixedCheckCommands?: readonly string[];
   buildChecks?: BuildChecks;
   runId?: string; candidateSha?: string; developer?: AgentIdentity; allowedFiles?: readonly string[];
   signal?: AbortSignal; requestId?: string; configHash?: string; recipe?: object; backend?: TaskBackend;
   resumeStage?: PauseSource | 'ReadyForDev'; recoverUnstarted?: boolean;
   overrideSnapshot?: Record<string, unknown>; reverify?: boolean;
+  fastFixOnCheckFailure?: boolean;
   redlineReviewed?: boolean;
 }
-export interface DeliveryState {
+export interface DeliveryState extends ReverifyLineage {
   runId: string; candidateSha: string; stage: DeliveryStage; history: DeliveryStage[];
+  stageStartedAt?: string; stageDeadlineAt?: string;
   productFixes: number; testFixes: number; selfFixes: number; requestId?: string;
   passedQaSha?: string; qa?: 'passed' | 'stale' | 'blocked' | 'inconclusive' | FixKind | 'design_defect';
   paused_from_stage?: PauseSource; pausedFrom?: DeliveryStage; reason?: string; exitCode: 0 | 1 | 2;
   specRevision?: string;
   gateBase?: string; scopeKind?: 'development' | 'manual' | FixKind; developer?: AgentIdentity;
   editKind?: FixKind | 'self_check'; retryFromRequestId?: string;
+  reworkPublishedRequestId?: string;
   pause_reason?: 'budget' | 'manual'; worktreePreserved?: boolean; consumedInterventionIds?: string[];
   sessionId?: string; sessions?: { runtime: string; sessionId: string }[];
+}
+interface FastFixReceipt {
+  request_id: string;
+  candidate_sha: string;
+  failed_checks: { command_id: string; exit_code: number; evidence_ref: string }[];
+  summary: string;
 }
 type QaResult = AgentIdentity & {
   request_id: string; tested_commit: string; build_id?: string;
@@ -224,6 +237,20 @@ function parseArtifact<T>(body: string | undefined): Partial<T> {
   } catch { return {}; }
 }
 
+export async function readFastFix(
+  store: FileStateStore, state: Pick<DeliveryState, 'runId' | 'requestId' | 'candidateSha'>,
+): Promise<FastFixReceipt | undefined> {
+  const { runId, requestId, candidateSha } = state;
+  if (!requestId || !isSha(candidateSha)) return;
+  const receipt = parseArtifact<FastFixReceipt>(await store.readArtifact(runId, 'fast-fix.json').catch(() => undefined));
+  if (receipt.request_id !== requestId || receipt.candidate_sha !== candidateSha ||
+      typeof receipt.summary !== 'string' || !Array.isArray(receipt.failed_checks) || !receipt.failed_checks.length ||
+      !receipt.failed_checks.every(check => check && typeof check.command_id === 'string' &&
+        Number.isInteger(check.exit_code) && check.exit_code !== 0 &&
+        check.evidence_ref === `fixed-${deliveryClientId(requestId, 'ReadyForTest', check.command_id)}.json`)) return;
+  return receipt as FastFixReceipt;
+}
+
 function readDesignResume(body: string | undefined): DesignResumeRecord | undefined {
   const record = parseArtifact<DesignResumeRecord>(body);
   const { oldBaseSha, oldCandidateSha, oldSpecRevision, newBaseSha, conflictSummary, status } = record;
@@ -237,8 +264,8 @@ function readDesignResume(body: string | undefined): DesignResumeRecord | undefi
   };
 }
 
-const timeoutKeys = ['stageTimeoutMs', 'checkTimeoutMs'] as const;
-const optionalManifestKeys = [...timeoutKeys, 'devExpectedBuildId'] as const;
+const timeoutKeys = ['stageTimeoutMs', 'checkTimeoutMs', 'stageStallTimeoutMs'] as const;
+const optionalManifestKeys = [...timeoutKeys, 'devExpectedBuildId', 'fastFixOnCheckFailure'] as const;
 
 export function assertManifestTimeoutsMatch(oldRaw: string | undefined, timeouts: Pick<DeliveryInput, typeof timeoutKeys[number]>): void {
   const old = parseArtifact<DeliveryInput>(oldRaw);
@@ -300,7 +327,8 @@ export async function checkDeliveryIdentity(ctx: DeliveryContext, buildId: strin
 }
 
 type SnapshotBinding = { planKey: string; gitlabIssue?: string | null; mrIid?: number };
-type SnapshotState = Pick<DeliveryState, 'runId' | 'candidateSha' | 'requestId' | 'qa' | 'passedQaSha' | 'stage'>;
+type SnapshotState = Pick<DeliveryState, 'runId' | 'candidateSha' | 'requestId' | 'qa' | 'passedQaSha' | 'stage' |
+  'paused_from_stage' | 'pause_reason'>;
 type PreloadedQaArtifacts = { raw?: string | null; sealRaw?: string | null };
 
 export interface SealedPassCheck {
@@ -371,7 +399,14 @@ export async function runSnapshot(
       binding = { planKey: source ?? recipe?.planKey, gitlabIssue: recipe ? recipe.gitlabIssue : source ? null : undefined, mrIid: recipe?.mrIid };
     } catch { binding = { planKey: source ?? '' }; }
   }
-  const absent = () => snapshotLine(binding, state, state.qa === 'stale' ? '候选已变更' : '未确认', '本轮未确认');
+  const absent = async () => {
+    const fastFixStage = state.stage === 'FixingProduct' || (state.stage === 'Paused' &&
+      (state.paused_from_stage === 'FixingProduct' || (state.paused_from_stage === 'ReadyForTest' && state.pause_reason === 'budget')));
+    if (fastFixStage && await readFastFix(store, state)) {
+      return snapshotLine(binding, state, '未执行（必检失败直转返修）', 'fast-fix.json');
+    }
+    return snapshotLine(binding, state, state.qa === 'stale' ? '候选已变更' : '未确认', '本轮未确认');
+  };
   if (!state.requestId || !isSha(state.candidateSha)) return absent();
   try {
     const [body, sealBody] = await readQaArtifacts(store, state.runId, preloaded);
@@ -427,7 +462,7 @@ export async function runDelivery(input: DeliveryInput, actions: DeliveryActions
       const manual = signal.reason instanceof ManualPause && !await lease.cancelRequested();
       if (manual && !isPauseSource(state.stage)) return state;
       const stage = manual ? 'Paused' : 'Cancelled';
-      const next = transition(state, stage, { action: manual ? 'pause' : 'cancel' });
+      const next = transition(state, stage, { action: manual ? 'pause' : 'cancel', stageStartedAt: new Date().toISOString() });
       next.exitCode = 1;
       next.worktreePreserved = manual && (preserved || state.worktreePreserved) || undefined;
       next.history = [...state.history, stage];
@@ -441,6 +476,7 @@ export async function runDelivery(input: DeliveryInput, actions: DeliveryActions
           `- Candidate: ${state.candidateSha}`, ...(manual ? [`- Paused from: ${state.stage}`,
             `- Draft preserved: ${Boolean(next.worktreePreserved)}`] : []), ...sessionSummary(next), ''].join('\n'));
       });
+      actions.onStage?.(stage, runId);
       return next;
     }
   }, input.signal));
@@ -449,6 +485,7 @@ export async function runDelivery(input: DeliveryInput, actions: DeliveryActions
 async function deliver(input: DeliveryInput & { runId: string }, actions: DeliveryActions, lease: Lease, store: FileStateStore, preserve: () => void) {
   const { task, approval, expectedBuildId, signal, repo, runId } = input;
   validateContract('task', task);
+  const fastFixEnabled = input.fastFixOnCheckFailure === true && !input.reverify && task.task_mode !== 'test_only' && Boolean(actions.fix);
   const base = await resolveCommit(repo, input.baseSha);
   await designGate(repo, base, approval);
   if (task.spec_revision && task.spec_revision !== approval.specRevision) throw new Error('Task design SHA mismatch');
@@ -474,10 +511,15 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   if (Boolean(previous) !== Boolean(resume)) throw new Error('Run existence does not match resume request');
   const evidenceRoot = await store.artifactDirectory(runId);
   const qaId = `qa-${digest(runId).slice(0, 32)}`;
+  const lineage: ReverifyLineage = {
+    reverifyFromRunId: input.reverifyFromRunId ?? previous?.reverifyFromRunId,
+    reverifyDepth: input.reverifyDepth ?? previous?.reverifyDepth,
+    reverifyAttempts: input.reverifyAttempts ?? previous?.reverifyAttempts,
+  };
   let state: DeliveryState = previous ?? {
     runId, candidateSha: base, stage: input.candidateSha ? 'Paused' : 'ReadyForDev',
     paused_from_stage: input.candidateSha ? 'StaticGating' : undefined, history: [],
-    exitCode: 0, productFixes: 0, testFixes: 0, selfFixes: 0,
+    exitCode: 0, productFixes: 0, testFixes: 0, selfFixes: 0, ...lineage,
   };
   let developer = input.developer ?? state.developer;
   let kind: NonNullable<DeliveryState['scopeKind']> = previous?.scopeKind ?? (input.candidateSha ? 'manual' : 'development');
@@ -487,25 +529,41 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   let pendingSha: string | undefined;
   let pendingIds: string[] = [];
   let storedCandidate = previous?.candidateSha;
-  const context = (cwd: string): DeliveryContext => ({
-    cwd, candidateSha: state.candidateSha, requestId: state.requestId ?? runId, task, approval, signal,
-    runId, stage: state.stage, lease, retryFromRequestId: state.retryFromRequestId,
-    async recordSession(runtime, sessionId) {
-      if (!['codex', 'claude'].includes(runtime) || /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.exec(sessionId)?.[0] !== sessionId ||
-          redactText(sessionId, environmentSecrets()) !== sessionId || state.sessions?.some(s => s.sessionId === sessionId && s.runtime === runtime)) return;
-      state.sessionId = sessionId;
-      state.sessions = [...(state.sessions ?? []), { runtime, sessionId }];
-      await lease.fenced(() => store.writeState(runId, state));
-    },
-  });
+  const context = (cwd: string): DeliveryContext => {
+    const { stage, requestId, candidateSha } = state;
+    return {
+      cwd, candidateSha, requestId: requestId ?? runId, task, approval, signal,
+      runId, stage, lease, retryFromRequestId: state.retryFromRequestId,
+      async recordStageDeadline(deadlineAt) {
+        if (state.stage !== stage || state.requestId !== requestId || state.candidateSha !== candidateSha ||
+            state.stageDeadlineAt === deadlineAt) return;
+        if (deadlineAt === undefined) delete state.stageDeadlineAt;
+        else state.stageDeadlineAt = deadlineAt;
+        await lease.fenced(() => store.writeState(runId, state));
+      },
+      async recordSession(runtime, sessionId) {
+        if (!['codex', 'claude'].includes(runtime) || /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.exec(sessionId)?.[0] !== sessionId ||
+            redactText(sessionId, environmentSecrets()) !== sessionId || state.sessions?.some(s => s.sessionId === sessionId && s.runtime === runtime)) return;
+        state.sessionId = sessionId;
+        state.sessions = [...(state.sessions ?? []), { runtime, sessionId }];
+        await lease.fenced(() => store.writeState(runId, state));
+      },
+    };
+  };
   const artifact = (name: string, content: string) => lease.fenced(() => store.writeArtifact(runId, name, content));
+  let announced = false;
+  const announceRun = async () => {
+    if (announced) return;
+    announced = true;
+    await actions.onRunStart?.(context(repo));
+  };
   const mark = async (stage: DeliveryStage, options?: Parameters<typeof transition>[2]) => {
     const committed = stage === 'StaticGating' && pendingSha && pendingSha !== state.candidateSha;
     if (!committed) signal?.throwIfAborted();
     const from = state.stage;
     const edit = stage === 'FixingProduct' ? 'product_defect' : stage === 'FixingTest' ? 'test_defect'
       : from === 'SelfChecking' && stage === 'Developing' ? 'self_check' : undefined;
-    if (from !== stage || options?.action) state = transition(state, stage, options);
+    if (from !== stage || options?.action) state = transition(state, stage, { ...options, stageStartedAt: new Date().toISOString() });
     if (edit && state.stage === stage) {
       editKind = edit;
       gateBase = state.candidateSha;
@@ -529,12 +587,16 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       await store.writeState(runId, state);
       await store.appendEvent(runId, { stage: state.stage, candidateSha: state.candidateSha, fencing_token: lease.fencing_token });
     });
+    actions.onStage?.(state.stage, runId);
+    await announceRun();
   };
   const manifest = JSON.stringify({ base, task, approval, expectedBuildId,
     devExpectedBuildId: input.devExpectedBuildId !== expectedBuildId ? input.devExpectedBuildId : undefined,
-    stageTimeoutMs: input.stageTimeoutMs, checkTimeoutMs: input.checkTimeoutMs, selfCheckCommand: input.selfCheckCommand,
+    stageTimeoutMs: input.stageTimeoutMs, checkTimeoutMs: input.checkTimeoutMs, stageStallTimeoutMs: input.stageStallTimeoutMs,
+    selfCheckCommand: input.selfCheckCommand, fastFixOnCheckFailure: input.fastFixOnCheckFailure,
     supplementCommands: input.supplementCommands, fixedCheckCommands: input.fixedCheckCommands,
-    buildChecks: input.buildChecks, allowedFiles: input.allowedFiles, configHash: input.configHash, reverify: input.reverify });
+    buildChecks: input.buildChecks, allowedFiles: input.allowedFiles, configHash: input.configHash, reverify: input.reverify,
+    ...lineage });
   const old = previous ? await store.readArtifact(runId, 'delivery-input.json') : undefined;
   assertManifestTimeoutsMatch(old, input);
   if (previous && input.candidateSha !== undefined) {
@@ -611,7 +673,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       } else {
         await mark('StaticGating', { action: 'submit', candidateSha: input.candidateSha });
       }
-    } else if (previous.stage !== resume && !(previous.stage === 'ReadyForTest' && resume === 'Testing')) {
+    } else if (previous.stage !== resume) {
       // An acknowledged QA pause starts a new attempt. A crash in Testing, manual
       // pause, or uncertain remote dispatch must reconcile the original request.
       if (previous.stage === 'Paused' && previous.paused_from_stage === 'Testing' && resume === 'Testing' &&
@@ -634,6 +696,14 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       await mark(resume!, { action: 'resume', designApproved: resume === 'ReadyForDev',
         redlineReviewed: input.redlineReviewed === true });
     }
+    if (!announced) {
+      if (state.stageDeadlineAt !== undefined) {
+        delete state.stageDeadlineAt;
+        await lease.fenced(() => store.writeState(runId, state));
+      }
+      actions.onStage?.(state.stage, runId);
+      await announceRun();
+    }
   }
   if (!previous) {
     await persistManifest();
@@ -653,6 +723,12 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   if (!previous && input.recoverUnstarted) await recoverOwnedWorktree(repo, runId, start);
   let inheritedSummary: string | undefined;
   await withWorktree(repo, runId, start, async cwd => {
+    const publishFastFix = async () => {
+      if (!actions.onRework || !state.requestId || state.reworkPublishedRequestId === state.requestId) return;
+      await actions.onRework(context(cwd), state);
+      state.reworkPublishedRequestId = state.requestId;
+      await lease.fenced(() => store.writeState(runId, state));
+    };
     const editContext = async (worktreeWipSummary?: string) => {
       signal?.throwIfAborted();
       const notes = (await store.readInterventions(runId)).filter(note => !state.consumedInterventionIds?.includes(note.id));
@@ -718,6 +794,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       if (editKind === 'self_check') await fix(editKind);
       else await develop();
     } else if (resume === 'FixingProduct' || resume === 'FixingTest') {
+      if (resume === 'FixingProduct' && await readFastFix(store, state)) await publishFastFix();
       await fix(resume === 'FixingProduct' ? 'product_defect' : 'test_defect');
     }
 
@@ -822,7 +899,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         handoff.request_id = state.requestId;
         await artifact('handoff.json', JSON.stringify(handoff, null, 2));
       }
-      await withWorktree(repo, qaId, state.candidateSha, async qaCwd => {
+      const fastFix = await withWorktree(repo, qaId, state.candidateSha, async qaCwd => {
         const ctx = context(qaCwd);
         const proofs = new Map<string, IssuedProof>();
         const executeProof = async <P extends EvidenceProducer>(command: string, producer: P): Promise<EvidenceReceipt<P>> => {
@@ -855,6 +932,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         };
         let raw: unknown;
         let recovered: ProofSeal | undefined;
+        let failedChecks: FastFixReceipt['failed_checks'] = [];
         try {
           try {
             await actions.prepareEnvironment?.(ctx);
@@ -870,7 +948,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
             }
             if (!recovered) {
               actions.beforeQa?.(handoff);
-              const fixedEvidence = [];
+              const fixedEvidence: EvidenceReceipt<'ci_fixed'>[] = [];
               const parallel = new Set(actions.parallelChecks);
               const commands = checks.fixedCheckCommands;
               for (let i = 0; i < commands.length;) {
@@ -884,16 +962,34 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
                   fixedEvidence.push(register(result.value));
                 }
               }
-              if (state.stage === 'ReadyForTest') await mark('Testing');
-              raw = await actions.test({ ...context(qaCwd), buildId: expectedBuildId, sessionId: randomUUID(),
-                evidenceRoot, handoff, fixedEvidence, supplement, supplementCommands: checks.supplementCommands });
+              if (state.stage === 'ReadyForTest' && fastFixEnabled) {
+                failedChecks = fixedEvidence.flatMap(proof => proof.exit_code === 0 ? [] : [{
+                  command_id: proof.command_id!, exit_code: proof.exit_code, evidence_ref: proof.evidence_ref,
+                }]);
+              }
+              if (!failedChecks.length) {
+                if (state.stage === 'ReadyForTest') {
+                  // A crash after recording a failed round can leave its artifact at this same request.
+                  if (continueAt === 'ReadyForTest' && await readFastFix(store, state)) await artifact('fast-fix.json', '{}');
+                  await mark('Testing');
+                }
+                raw = await actions.test({ ...context(qaCwd), buildId: expectedBuildId, sessionId: randomUUID(),
+                  evidenceRoot, handoff, fixedEvidence, supplement, supplementCommands: checks.supplementCommands });
+              }
             }
             await checkDeliveryIdentity(ctx, expectedBuildId, actions);
           } finally { await actions.teardownEnvironment?.(ctx); }
         } catch (error) {
-          if (state.stage === 'ReadyForTest') await mark('Testing');
           await pause(error);
           return;
+        }
+        if (failedChecks.length) {
+          const receipt: FastFixReceipt = {
+            request_id: ctx.requestId, candidate_sha: ctx.candidateSha, failed_checks: failedChecks,
+            summary: safeLine(`必检失败：${failedChecks.map(check => `${check.command_id} (exit ${check.exit_code})`).join(', ')}`),
+          };
+          await artifact('fast-fix.json', JSON.stringify(redactEvidence(receipt), null, 2));
+          return receipt;
         }
         try {
           if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
@@ -944,6 +1040,19 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           await pause(error, 'inconclusive');
         }
       });
+      if (fastFix) {
+        state.qa = 'product_defect';
+        await mark('FixingProduct');
+        if (state.stage === 'Paused') {
+          state.exitCode = 1;
+          state.reason = safeLine(`Repair budget exhausted after fixed checks failed: ${fastFix.failed_checks.map(check => check.command_id).join(', ')}`);
+          await lease.fenced(() => store.writeState(runId, state));
+          break;
+        }
+        await publishFastFix();
+        try { await fix('product_defect'); } catch (error) { await pause(error); break; }
+        continue;
+      }
       if (state.stage === 'AwaitingMerge') {
         const liveHead = await actions.mergeHead(state.candidateSha, runId);
         if (mergeHeadGate(liveHead, state.passedQaSha!).status === 'stale') {

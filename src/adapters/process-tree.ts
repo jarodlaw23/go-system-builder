@@ -5,6 +5,7 @@ export interface ProcessOptions {
   binary: string; args: readonly string[]; cwd: string; stdin?: string; env?: NodeJS.ProcessEnv; timeoutMs: number;
   signal?: AbortSignal; stdoutLimitBytes?: number; logLimitBytes?: number; secretValues?: readonly string[];
   onLine?: (stream: 'stdout' | 'stderr', line: string) => void; lineLimitBytes?: number;
+  onTimeout?: () => void;
 }
 export interface ProcessResult {
   exitCode: number | null; signal: NodeJS.Signals | null; timedOut: boolean; aborted: boolean;
@@ -147,6 +148,7 @@ class Lines {
   private parts: Buffer[] = [];
   private size = 0;
   private inPrivateKey = false;
+  private enteredInPrivateKey = false;
   private sensitiveLine = false;
   private suffix = '';
   constructor(private limit: number, private secrets: readonly string[], private emit: (line: string) => void) {}
@@ -174,15 +176,22 @@ class Lines {
   finish(): void {
     const oversized = this.size > this.limit;
     const text = oversized ? '' : Buffer.concat(this.parts).toString('utf8').replace(/\r$/, '');
+    const structured = !oversized && !this.enteredInPrivateKey ? this.safeJsonLine(stripAnsi(text).trim()) : undefined;
+    if (structured !== undefined) {
+      // Any PEM marker introduced by this bounded JSON line belongs to a JSON string.
+      this.inPrivateKey = false;
+      this.sensitiveLine = false;
+    }
+    const line = oversized ? TRUNCATED_LINE : this.sensitiveLine ? REDACTED : structured ?? redactText(text, this.secrets);
     this.parts = [];
     this.size = 0;
-    this.emit(oversized ? TRUNCATED_LINE : this.sensitiveLine ? REDACTED : this.safeLine(text));
+    this.enteredInPrivateKey = this.inPrivateKey;
     this.sensitiveLine = this.inPrivateKey;
     this.suffix = '';
+    this.emit(line);
   }
 
-  private safeLine(text: string): string {
-    const cleaned = stripAnsi(text).trim();
+  private safeJsonLine(cleaned: string): string | undefined {
     if (cleaned.startsWith('{') && cleaned.endsWith('}')) {
       try {
         const parsed: unknown = JSON.parse(cleaned);
@@ -192,7 +201,6 @@ class Lines {
         }
       } catch { /* Fall back to text redaction for malformed JSON. */ }
     }
-    return redactText(text, this.secrets);
   }
 
   flush(): void { if (this.size) this.finish(); }
@@ -264,6 +272,7 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
       if (timedOut || aborted) return;
       timedOut = reason === 'timeout';
       aborted = reason === 'abort';
+      if (timedOut) options.onTimeout?.();
       const pid = child.pid;
       if (pid === undefined) return;
       stopping = (async () => {
@@ -330,9 +339,9 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
     });
     child.once('close', (exitCode, signal) => {
       closed = true;
+      if (!timedOut && !aborted && signal === null) for (const observer of observers) observer?.flush();
       cleanup();
       void Promise.resolve(stopping).then(() => {
-        if (!timedOut && !aborted && signal === null) for (const observer of observers) observer?.flush();
         if (observerFailed) return reject(new Error('Process line observer failed'));
         const safeStdout = stdout.safeText(secretValues);
         const safeStderr = stderr.safeText(secretValues);

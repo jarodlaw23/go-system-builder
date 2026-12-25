@@ -296,6 +296,7 @@ for (const [kind, producer, repairStage] of [
 ] as const) {
   test(`${producer} assertion failure reaches independent QA and routes to ${repairStage}`, async t => {
     const f = await fixture(t, kind);
+    if (producer === 'ci_fixed') await writeFile(f.configPath, JSON.stringify({ ...f.config, fast_fix_on_check_failure: false }));
     await f.approve();
     const delivery = await f.run('run', 'delivery');
     assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);

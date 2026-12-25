@@ -11,7 +11,7 @@ const edges = {
   Developing: ['StaticGating', 'Paused'],
   StaticGating: ['PausedRedline', 'Paused', 'SelfChecking'],
   SelfChecking: ['Developing', 'Paused', 'ReadyForTest'],
-  ReadyForTest: ['Testing', 'Paused'],
+  ReadyForTest: ['Testing', 'FixingProduct', 'Paused'],
   Testing: ['AwaitingMerge', 'FixingProduct', 'FixingTest', 'PausedDesign', 'Paused'],
   FixingProduct: ['StaticGating', 'Paused'],
   FixingTest: ['StaticGating', 'Paused'],
@@ -28,6 +28,8 @@ export type PauseSource = typeof pauseSources[number];
 
 export interface WorkflowState {
   stage: WorkflowStage;
+  stageStartedAt?: string;
+  stageDeadlineAt?: string;
   candidateSha?: string;
   passedQaSha?: string;
   paused_from_stage?: PauseSource;
@@ -45,6 +47,7 @@ export interface TransitionOptions {
   mrHeadSha?: string;
   designApproved?: boolean;
   redlineReviewed?: boolean;
+  stageStartedAt?: string;
 }
 
 export function isPauseSource(stage: string | undefined): stage is PauseSource {
@@ -85,6 +88,9 @@ export function transition<T extends WorkflowState>(state: T, to: WorkflowStage,
     throw new Error('Paused state requires a valid paused_from_stage');
   }
   const next: WorkflowState = { ...state, stage: to };
+  delete next.stageDeadlineAt;
+  delete next.stageStartedAt;
+  if (options.stageStartedAt !== undefined) next.stageStartedAt = options.stageStartedAt;
   delete next.paused_from_stage;
   delete next.pause_reason;
   if (to === 'Cancelled') {
@@ -132,7 +138,7 @@ export function transition<T extends WorkflowState>(state: T, to: WorkflowStage,
     if (action === 'pause') next.pause_reason = 'manual';
   }
 
-  const repair = from === 'Testing' && to === 'FixingProduct' ? 'productFixes'
+  const repair = (from === 'Testing' || from === 'ReadyForTest') && to === 'FixingProduct' ? 'productFixes'
     : from === 'Testing' && to === 'FixingTest' ? 'testFixes'
     : from === 'SelfChecking' && to === 'Developing' ? 'selfFixes' : undefined;
   if (repair) {

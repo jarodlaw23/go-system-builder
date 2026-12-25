@@ -2,6 +2,7 @@ import { constants } from 'node:fs';
 import { lstat, mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { assertIsolatedWorktree } from '../integrations/worktree.js';
 import type { RuntimeSpec } from '../types/index.js';
 import type { AgentRequest, AgentResult, AgentUsage, TranscriptEntry } from './interface.js';
@@ -9,6 +10,34 @@ import { optionError, runtimeAdvice, runtimeFailure, withoutRuntimeWarnings, typ
 import { environmentSecrets, LOG_LIMIT_BYTES, REDACTED, TRUNCATED_LINE, redactJsonValue, redactText, runProcess } from './process-tree.js';
 
 const FILE_OUT_LIMIT_BYTES = 65_536;
+const DEFAULT_FLOOD_LIMIT = { maxLines: 300, windowMs: 60_000 };
+const progressEventTypes = new Set(['session', 'tool', 'assistant', 'result', 'turn.started', 'turn.completed', 'turn.failed']);
+const claudeStreamEventTypes = new Set([
+  'message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta', 'content_block_stop',
+]);
+
+interface ProgressEvent {
+  type?: string;
+  item?: { type?: unknown };
+  event?: { type?: string };
+  message?: { content?: unknown };
+}
+
+function isProgressEvent(kind: 'codex' | 'claude', event: ProgressEvent | null, hasSessionId: boolean): boolean {
+  if (!event || typeof event.type !== 'string') return false;
+  const { type } = event;
+  if (progressEventTypes.has(type)) return true;
+  if (kind === 'codex') {
+    return (type === 'thread.started' && hasSessionId) ||
+      (['item.started', 'item.updated', 'item.completed'].includes(type) && typeof event.item?.type === 'string');
+  }
+  return (type === 'system' && hasSessionId) ||
+    (type === 'stream_event' && claudeStreamEventTypes.has(event.event?.type ?? '')) ||
+    (type === 'user' && Array.isArray(event.message?.content) &&
+      event.message.content.some(item => item?.type === 'tool_use' || item?.type === 'tool_result'));
+}
+
+type AbortCause = { kind: 'external_abort' | 'stage_timeout' | 'stream_flood' | 'stage_stall'; message: string };
 
 function launcher(runtime: RuntimeSpec, cwd: string): { binary: string; prefix: string[] } {
   if (runtime.node_script_path && !runtime.binary_path) {
@@ -164,6 +193,15 @@ export async function runNative(
   makeInvocation: (privateOutputPath: string) => NativeInvocation | Promise<NativeInvocation>
 ): Promise<AgentResult> {
   validateRequest(request);
+  const { stallTimeoutMs, floodLimit = DEFAULT_FLOOD_LIMIT } = request;
+  if (stallTimeoutMs !== undefined &&
+      (!Number.isSafeInteger(stallTimeoutMs) || stallTimeoutMs < 1 || stallTimeoutMs > 2_147_483_647)) {
+    throw new Error('Invalid stage stall timeout');
+  }
+  if (!Number.isSafeInteger(floodLimit.maxLines) || floodLimit.maxLines < 1 ||
+      !Number.isSafeInteger(floodLimit.windowMs) || floodLimit.windowMs < 1) {
+    throw new Error('Invalid stream flood limit');
+  }
   const { binary, prefix } = launcher(request.runtime, request.cwd);
   const scratch = await mkdtemp(join(tmpdir(), 'agent-workflow-fileout-'));
   try {
@@ -177,6 +215,39 @@ export async function runNative(
     const emit = (type: TranscriptEntry['type'], text?: string, sessionId?: string) =>
       request.onTranscript?.({ type, text: text === undefined ? undefined : redactText(text, secrets), sessionId,
         runtime: kind, model: request.model });
+    const guardController = new AbortController();
+    const stage = request.stage ?? kind;
+    let abortCause: AbortCause | undefined;
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    const recordAbort = (cause: AbortCause) => {
+      if (abortCause) return false;
+      abortCause = cause;
+      clearTimeout(stallTimer);
+      return true;
+    };
+    const tripFuse = (cause: AbortCause) => {
+      if (!recordAbort(cause)) return;
+      guardController.abort();
+      try { emit('workflow', cause.message); }
+      catch { /* Preserve the first abort cause if the transcript observer fails. */ }
+    };
+    const resetStallTimer = () => {
+      if (stallTimeoutMs === undefined) return;
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => tripFuse({ kind: 'stage_stall',
+        message: `[AW_STAGE_STALL] ${stage} had no structured runtime progress for ${stallTimeoutMs} ms` }), stallTimeoutMs).unref();
+    };
+    const anomalies: number[] = [];
+    const recordAnomaly = () => {
+      const now = performance.now();
+      const cutoff = now - floodLimit.windowMs;
+      while (anomalies[0] !== undefined && anomalies[0] <= cutoff) anomalies.shift();
+      anomalies.push(now);
+      if (anomalies.length < floodLimit.maxLines) return false;
+      tripFuse({ kind: 'stream_flood',
+        message: `[AW_STREAM_FLOOD] ${stage} emitted ${floodLimit.maxLines} consecutive non-progress stdout lines within ${floodLimit.windowMs} ms` });
+      return true;
+    };
     let sessionId: string | undefined;
     let envelope = false;
     let failure: RuntimeFailure | undefined, assistantFailure: RuntimeFailure | undefined;
@@ -195,17 +266,30 @@ export async function runNative(
           redactText(value, secrets) === value) models.add(value);
     };
     const onLine = (stream: 'stdout' | 'stderr', line: string) => {
-      if (line === TRUNCATED_LINE) return emit('truncated', line);
+      if (abortCause) return;
+      if (line === TRUNCATED_LINE) {
+        if (stream === 'stdout' && (kind === 'codex' || kind === 'claude') && recordAnomaly()) return;
+        return emit('truncated', line);
+      }
       if (stream === 'stderr') {
         if (!withoutRuntimeWarnings(line)) return;
         const issue = diagnose(line);
         return emit(stream, issue ? runtimeAdvice[issue] : line);
       }
       if (kind !== 'codex' && kind !== 'claude') return emit(stream, line);
+      if (withoutRuntimeWarnings(line) !== line) return;
       let event;
-      try { event = JSON.parse(line); } catch { return emit('stdout', line); }
+      try { event = JSON.parse(line); } catch {
+        if (!recordAnomaly()) emit('stdout', line);
+        return;
+      }
       const id = kind === 'codex' ? event?.thread_id : event?.session_id;
-      if (!sessionId && typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.exec(id)?.[0] === id && redactText(id, secrets) === id) {
+      const validId = typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.exec(id)?.[0] === id && redactText(id, secrets) === id;
+      if (isProgressEvent(kind, event, validId)) {
+        anomalies.length = 0;
+        resetStallTimer();
+      } else if (recordAnomaly()) return;
+      if (!sessionId && validId) {
         sessionId = id;
         emit('session', undefined, id);
       }
@@ -251,13 +335,31 @@ export async function runNative(
       else if (event?.type === 'turn.completed') emit('result', event.type);
       else if (event?.type !== 'thread.started' && event?.type !== 'turn.started') emit('stdout', line);
     };
-    const result = await runProcess({
-      binary, args, cwd: request.cwd,
-      stdin: invocation.stdin, signal: request.signal, timeoutMs: request.timeoutMs,
-      env: request.qaProbe ? probeEnvironment(request.runtime, invocation.env) : invocation.env,
-      stdoutLimitBytes: invocation.from === 'stdout' ? FILE_OUT_LIMIT_BYTES : LOG_LIMIT_BYTES,
-      onLine,
-    });
+    const onExternalAbort = () => recordAbort({ kind: 'external_abort', message: `${stage} runtime cancelled` });
+    const throwAbortCause = () => {
+      if (abortCause?.kind === 'stream_flood' || abortCause?.kind === 'stage_stall') throw new Error(abortCause.message);
+    };
+    const signal = request.signal ? AbortSignal.any([guardController.signal, request.signal]) : guardController.signal;
+    request.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    if (request.signal?.aborted) onExternalAbort();
+    else resetStallTimer();
+    let result;
+    try {
+      result = await runProcess({
+        binary, args, cwd: request.cwd,
+        stdin: invocation.stdin, signal, timeoutMs: request.timeoutMs,
+        env: request.qaProbe ? probeEnvironment(request.runtime, invocation.env) : invocation.env,
+        stdoutLimitBytes: invocation.from === 'stdout' ? FILE_OUT_LIMIT_BYTES : LOG_LIMIT_BYTES,
+        onLine, onTimeout: () => recordAbort({ kind: 'stage_timeout', message: `${stage} runtime timed out` }),
+      });
+    } catch (error) {
+      throwAbortCause();
+      throw error;
+    } finally {
+      request.signal?.removeEventListener('abort', onExternalAbort);
+      clearTimeout(stallTimer);
+    }
+    throwAbortCause();
     const fileOut = result.exitCode === 0 && !result.timedOut && !result.aborted
       ? invocation.from === 'file'
         ? await readFileOut(output, secrets, request.stage)

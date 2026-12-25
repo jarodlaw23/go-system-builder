@@ -4,7 +4,7 @@ import { hostname } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { basename, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import type { AgentUsage } from '../adapters/interface.js';
+import type { AgentUsage, TranscriptEntry } from '../adapters/interface.js';
 import { runtimeAdvice, type RuntimeFailure } from '../adapters/options.js';
 import { createAgentAdapter } from '../adapters/index.js';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
@@ -14,7 +14,8 @@ import { probeQa } from './probe-qa.js';
 import { runDesign } from '../engine/runner-design.js';
 import { routeTest, loadEvidence, type EvidenceRef } from '../engine/router.js';
 import { assembleStageContext, safePromptText } from '../engine/prompt-builder.js';
-import { deliveryClientId, developmentSnapshot, runDelivery, runSnapshot, verifySealedPass, type DeliveryActions, type DeliveryContext, type DeliveryInput, type DeliveryState, type SealedPassCheck } from '../engine/runner-delivery.js';
+import { deliveryClientId, developmentSnapshot, readFastFix, runDelivery, runSnapshot, verifySealedPass, type DeliveryActions, type DeliveryContext, type DeliveryInput, type DeliveryState, type SealedPassCheck } from '../engine/runner-delivery.js';
+import { createProgressReporter } from '../engine/run-observability.js';
 import { cancelRemoteIntent, runRemoteIntent, type RemoteIntentRequest, type RemoteIntentTransport, type TestRequest } from '../engine/dispatcher.js';
 import { withLease } from '../engine/lease.js';
 import { FileStateStore, transcriptSink } from '../engine/store.js';
@@ -455,16 +456,21 @@ export async function publishDelivery(
   const sameAttempt = state.requestId && saved?.request_id === state.requestId && saved.tested_commit === state.candidateSha;
   const report = validPass ? passCheck?.result
     : reviewing && sameAttempt && ['failed', 'blocked', 'inconclusive'].includes(saved.status) ? saved : undefined;
+  const fastFix = !sameAttempt && (state.stage === 'FixingProduct' ||
+    (state.stage === 'Paused' && source === 'ReadyForTest' && state.pause_reason === 'budget'))
+    ? await readFastFix(store, state) : undefined;
   const passed = passCheck?.ok === true;
   const kind = passed ? 'passed' : state.qa === 'stale' ? 'stale'
-    : report?.status === 'failed' ? report.failure_kind : report?.status ?? 'blocked';
-  const handoff = config.gitlab.require_different_host && state.stage === 'Paused' &&
+    : fastFix ? 'product_defect' : report?.status === 'failed' ? report.failure_kind : report?.status ?? 'blocked';
+  const handoff = !fastFix && config.gitlab.require_different_host && state.stage === 'Paused' &&
     (source === 'ReadyForTest' || source === 'Testing') && state.developer &&
     [hostname(), hostTag].includes(state.developer.actual_host);
   const stage = passed ? 'stage:ready-merge' : handoff ? 'stage:ready-test'
-    : ['stale', 'product_defect', 'test_defect'].includes(kind) ? 'stage:rework' : 'stage:blocked';
+    : fastFix && state.stage === 'Paused' ? 'stage:blocked'
+      : ['stale', 'product_defect', 'test_defect'].includes(kind) ? 'stage:rework' : 'stage:blocked';
   const effectiveReason = state.reason || (rejectedPass ? 'QA result seal is missing or mismatched; refusing to publish PASS' : '');
-  const summary = backend.redact(typeof report?.summary === 'string' ? report.summary : effectiveReason).slice(0, 2_400);
+  const summary = backend.redact(typeof report?.summary === 'string' ? report.summary
+    : [fastFix?.summary, effectiveReason].filter(Boolean).join(' ')).slice(0, 2_400);
   const line = (value: unknown) => typeof value === 'string' ? publicText(backend.redact(value)).replace(/[\r\n|]+/g, ' ').slice(0, 128) : '';
   const fixes = (state.productFixes ?? 0) + (state.testFixes ?? 0);
   const round = state.stage === 'FixingProduct' || state.stage === 'FixingTest' ? Math.max(1, fixes) : fixes + 1;
@@ -478,11 +484,15 @@ export async function publishDelivery(
     ? `- **QA 执行端 / 请求模型**：\`${hostTag}\` · ${line(report.actual_runtime)} / ${line(report.actual_model)}${state.developer ? `（开发端请求 ${line(state.developer.actual_runtime)} / ${line(state.developer.actual_model)}）` : ''}${stagePerf ? ` · 耗时：${stagePerf}` : ''}` : '';
   const checks = (telemetry?.checks ?? []).filter(c => !c.evidenceRef ||
     (state.requestId && c.evidenceRef.includes(deliveryClientId(state.requestId, c.stage, c.commandId))));
-  const latestChecks = [...new Map(checks.map(c => [c.commandId, c])).values()];
+  const latestChecks = fastFix ? fastFix.failed_checks.map(c => {
+    const observed = checks.find(check => check.evidenceRef === c.evidence_ref);
+    return { commandId: c.command_id, commandLine: observed?.commandLine ?? c.command_id, exitCode: c.exit_code,
+      durationMs: observed?.durationMs, tapSummary: observed?.tapSummary, evidenceRef: c.evidence_ref };
+  }) : [...new Map(checks.map(c => [c.commandId, c])).values()];
   const checkRows = latestChecks.length ? [
     '#### 执行命令与回执', '| 检查项 | 执行位置与实际命令 | 退出码 | 耗时 / 统计 | 证据回执 |', '| :--- | :--- | :---: | :--- | :--- |',
     ...latestChecks.slice(-8).map(c =>
-      `| \`${line(c.commandId)}\` | \`${line(c.commandLine)}\` | ${c.exitCode ?? '-'} | ${(c.durationMs / 1000).toFixed(1)}s${c.tapSummary ? ` (${c.tapSummary})` : ''} | ${c.evidenceRef ? `\`${line(c.evidenceRef)}\`` : '-'} |`),
+      `| \`${line(c.commandId)}\` | \`${line(c.commandLine)}\` | ${c.exitCode ?? '-'} | ${c.durationMs === undefined ? '-' : `${(c.durationMs / 1000).toFixed(1)}s`}${c.tapSummary ? ` (${line(c.tapSummary)})` : ''} | ${c.evidenceRef ? `\`${line(c.evidenceRef)}\`` : '-'} |`),
   ] : [];
   const acceptanceLimit = 32;
   const hasMoreAcceptance = Array.isArray(report?.acceptance) && report.acceptance.length > acceptanceLimit;
@@ -494,11 +504,13 @@ export async function publishDelivery(
   const interrupted = source === 'StaticGating' || source === 'PausedRedline' ? '静态门禁中断'
     : source === 'SelfChecking' ? '开发自测中断' : source === 'Testing' || source === 'ReadyForTest' || source === 'AwaitingMerge' ? '独立 QA 中断'
     : source === 'FixingProduct' || source === 'FixingTest' ? '返修中断' : '开发中断';
-  const title = report ? '独立测试报告' : kind === 'stale' ? '候选已变更，需重新验收' : interrupted;
+  const title = fastFix ? '必检失败，直转自动返修' : report ? '独立测试报告' : kind === 'stale' ? '候选已变更，需重新验收' : interrupted;
+  const fastFixQa = '未执行（必检失败已直转返修）';
   const audit = formatAuditNotes(summary, Boolean(report));
   const intro = [`### [${title}] Round ${round}`, `- **结论**：\`${conclusion}\``,
       await runSnapshot(store, state, { planKey, gitlabIssue: item.id, mrIid: savedRec?.recipe.mrIid }, preloaded),
       audit.lead,
+      fastFix ? `- **独立 QA**：${fastFixQa}` : '',
       report ? '- **验证范围**：模拟检查仅覆盖模拟行为，真实集成与部署实测须有对应证据。' : '',
       `- **${passed || report?.status === 'failed' ? '实测' : '当前'}完整 SHA**：\`${state.candidateSha}\` · 状态 \`${state.stage}\``,
       ...(savedRec?.recipe.baseSha ? [`- **代码起点**：\`${savedRec.recipe.baseSha}\``] : []),
@@ -510,7 +522,7 @@ export async function publishDelivery(
   const notes = [fixes > 0 && passed ? '- **复验**：本次通过前已完成 ' + fixes + ' 轮返修。' : '', audit.more].filter(Boolean).join('\n\n');
   const replyOverhead = `<!-- workflow-dispatcher:reply kind=${kind} -->\n`.length + 6;
   const budget = 6_000 - replyOverhead - intro.length - notes.length;
-  const commands = report || source === 'SelfChecking' ? reportTable(checkRows, Math.min(1100, Math.floor(budget / 2))) : '';
+  const commands = report || fastFix || source === 'SelfChecking' ? reportTable(checkRows, Math.min(1100, Math.floor(budget / 2))) : '';
   const matrix = reportTable(acceptance, budget - commands.length, hasMoreAcceptance);
   const body = state.stage === 'PausedDesign' ? await store.readArtifact(state.runId, 'design-conflict.md')
     : [intro, commands, matrix, notes].filter(Boolean).join('\n\n');
@@ -540,7 +552,8 @@ export async function publishDelivery(
           seal.digest !== createHash('sha256').update(raw).digest('hex'))) return;
       // A repaired candidate can pause before replacing the previous attempt's result.json.
       if (!report && sameAttempt) return;
-      const verdict = passed ? '通过 (PASS)' : rejectedPass ? '阻塞（QA 证据封条缺失或不匹配）' : report?.status === 'failed' ? '失败 (FAIL)'
+      const verdict = passed ? '通过 (PASS)' : fastFix ? fastFixQa
+        : rejectedPass ? '阻塞（QA 证据封条缺失或不匹配）' : report?.status === 'failed' ? '失败 (FAIL)'
         : kind === 'stale' ? '待复验（候选已更新）'
           : report?.status === 'inconclusive' ? '未执行或证据不足' : source === 'ReadyForTest' ? '未执行' : '阻塞';
       const links = report && seal ? await qaScreenshots(store, state, seal, config, recipe) : [];
@@ -660,6 +673,7 @@ export async function deliveryRecipe(
   const store = new FileStateStore(repo);
   let orcaBridge: OrcaBridge | undefined;
   const getOrca = (runId: string) => (orcaBridge ??= new OrcaBridge({ repo, runId, planKey: recipe.planKey, store }));
+  let progress: ReturnType<typeof createProgressReporter> | undefined;
   const devExecutor = createExecutor(devTarget);
   const qaExecutor = devProfile.execution_target === qaProfile.execution_target ? devExecutor : createExecutor(qaTarget);
   const lifecycleFor = (environment: typeof qaEnv) => new LocalExecutor({ kind: 'local', commands: Object.fromEntries(
@@ -771,30 +785,37 @@ export async function deliveryRecipe(
     let prompt = buildPrompt();
     const started = Date.now();
     const transcript = transcriptSink(store, ctx.runId);
+    const onTranscript = (entry: TranscriptEntry) => {
+      const bound = { ...entry, runtime: runtime.kind, model: profile.model };
+      transcript.emit(bound);
+      progress?.onTranscript(bound);
+    };
+    const deadlineAt = started + stageTimeoutMs;
     const chatEnabled = (stage === 'test' || toolProfile.allowed_tools.includes('workspace-write')) &&
       (!runtime.node_script_path || process.env.AGENT_WORKFLOW_ORCA_CHAT_TEST === '1') &&
       !runtime.args?.length && (runtime.kind === 'codex' || runtime.kind === 'claude' || runtime.kind === 'agy');
     let surface: 'orca-chat' | 'headless' = 'headless';
     let output: { runtimeFailure?: RuntimeFailure; exitCode: number | null; timedOut: boolean; aborted: boolean; fileOut?: string; sessionId?: string; usage?: AgentUsage } | undefined;
     try {
+      await ctx.recordStageDeadline?.(new Date(deadlineAt).toISOString());
       const readDraft = () => readJsonArtifact<OrcaDraft>(store, ctx.runId, 'orca-draft.json');
       const priorDraftSha = chatEnabled && stage !== 'test' ? (await readDraft())?.draftSha : undefined;
-      const stageDeadline = AbortSignal.timeout(stageTimeoutMs);
+      const stageDeadline = AbortSignal.timeout(Math.max(1, deadlineAt - Date.now()));
       const chatOut = chatEnabled ? await getOrca(ctx.runId).tryRunStageInOrcaChat({
         stage, runtimeKind: runtime.kind as 'codex' | 'claude' | 'agy', model: profile.model,
         effort: profile.effort, allowedTools: toolProfile.allowed_tools,
         task: ctx.task, approval: ctx.approval, candidateSha: ctx.candidateSha,
         persistSession: shouldReuseOrcaDevSession(profile.persist_session, stage, ctx.failureKind, ctx.qaRepairAttempt),
         promptPayload: prompt, allowedPaths: previewPaths, targetCwd: ctx.cwd,
-        timeoutMs: stageTimeoutMs, signal: ctx.signal ? AbortSignal.any([ctx.signal, stageDeadline]) : stageDeadline,
-        onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
+        timeoutMs: Math.max(1, deadlineAt - Date.now()), signal: ctx.signal ? AbortSignal.any([ctx.signal, stageDeadline]) : stageDeadline,
+        onTranscript,
       }) : undefined;
       if (chatOut) {
         surface = 'orca-chat';
         output = { exitCode: chatOut.fileOut ? 0 : null, timedOut: false, aborted: false, ...chatOut };
       } else {
         ctx.signal?.throwIfAborted();
-        let remainingMs = chatEnabled ? stageTimeoutMs - (Date.now() - started) : stageTimeoutMs;
+        let remainingMs = deadlineAt - Date.now();
         if (chatEnabled && stage !== 'test') {
           const draft = await readDraft();
           if (draft?.baseSha === ctx.candidateSha && (draft.draftSha !== priorDraftSha ||
@@ -805,7 +826,7 @@ export async function deliveryRecipe(
               if (remainingMs > 1_000) prompt = buildPrompt();
             }
           }
-          remainingMs = stageTimeoutMs - (Date.now() - started);
+          remainingMs = deadlineAt - Date.now();
         }
         if (remainingMs <= 1_000) {
           surface = 'orca-chat';
@@ -814,13 +835,14 @@ export async function deliveryRecipe(
           output = await createAgentAdapter(runtime.kind).run({
             runtime, model: profile.model, effort: profile.effort, toolProfile, prompt, cwd: ctx.cwd, stage,
             persistSession: profile.persist_session,
-            onTranscript: entry => transcript.emit({ ...entry, runtime: runtime.kind, model: profile.model }),
+            onTranscript,
             worktreeRoot: ctx.cwd, outputPath: resolve(ctx.cwd, 'file-out.json'),
-            timeoutMs: remainingMs, signal: ctx.signal,
+            timeoutMs: remainingMs, stallTimeoutMs: config.stage_stall_timeout_ms, signal: ctx.signal,
           });
         }
       }
     } finally {
+      await ctx.recordStageDeadline?.();
       await transcript.flush();
       await ctx.lease.fenced(() => recordTelemetry(store, ctx.runId, data => {
         const usage = output?.usage;
@@ -930,6 +952,15 @@ export async function deliveryRecipe(
     return identity;
   };
   const actions: DeliveryActions = {
+    onStage(stage, runId) {
+      (progress ??= createProgressReporter({ runId })).onStage(stage);
+    },
+    async onRunStart(ctx) {
+      const bridge = getOrca(ctx.runId);
+      if (bridge.observesMainWorktree) {
+        await bridge.onRunStart({ devLabel: recipe.developProfile, baseSha: ctx.candidateSha, issueRef, mrRef: mrRef() });
+      }
+    },
     develop: ctx => edit(ctx, 'develop', recipe.developProfile, ctx.task.write_paths),
     fix: config.auto_fix !== false && recipe.fixProfile ? (ctx, _kind, paths) => edit(ctx, 'fix', recipe.fixProfile!, paths) : undefined,
     async onRework(ctx, state) { await publishDelivery(repo, config, recipe.planKey, state, ctx.lease); },
@@ -1017,11 +1048,14 @@ export async function deliveryRecipe(
       })();
       const evidenceRef = ctx.stage === 'ReadyForTest' ? `fixed-${clientId}.json` : ctx.stage === 'Testing' ? `supplement-${clientId}.json`
         : res.exitCode === 1 && !res.aborted && !res.timedOut && !res.transportUncertain ? `self-${clientId}.json` : undefined;
+      const durationMs = Date.now() - started;
+      const tapSummary = res.tapSummary ?? parseTapSummary(res.stdout);
+      progress?.onCheck(command, res.exitCode, durationMs, tapSummary);
       await recordTelemetry(store, ctx.runId, data => {
         if (evidenceRef !== undefined && data.checks.some(entry => entry.stage === ctx.stage && entry.commandId === command &&
             entry.evidenceRef === evidenceRef && entry.exitCode === res.exitCode)) return;
         data.checks.push({ commandId: command, commandLine: formatCommandSpec(activeTarget, command), stage: ctx.stage,
-          exitCode: res.exitCode, durationMs: Date.now() - started, tapSummary: res.tapSummary ?? parseTapSummary(res.stdout), evidenceRef });
+          exitCode: res.exitCode, durationMs, tapSummary, evidenceRef });
       });
       return res;
     },
@@ -1244,7 +1278,10 @@ export async function deliveryRecipe(
     },
   };
   const input: DeliveryInput = { ...recipe, baseSha, repo, backend, task: approved.task, approval: approved.approval,
-    buildChecks: qaTarget.build_checks, expectedBuildId: qaEnv.expected_build_id, devExpectedBuildId: devEnv.expected_build_id, ...timeouts };
+    buildChecks: qaTarget.build_checks, expectedBuildId: qaEnv.expected_build_id, devExpectedBuildId: devEnv.expected_build_id, ...timeouts,
+    fastFixOnCheckFailure: config.fast_fix_on_check_failure !== false && !recipe.verificationOnly && !recipe.reverify && Boolean(actions.fix),
+    stageStallTimeoutMs: config.stage_stall_timeout_ms,
+    reverifyFromRunId: undefined, reverifyDepth: undefined, reverifyAttempts: undefined };
   const resolvedRecipe: DeliveryRecipe = {
     ...recipe, baseSha, gitlabIssue: issueRef ?? null, ...(activeMrIid ? { mrIid: activeMrIid } : {}),
     ...(issueEntry ? { finalTargetBranch: config.gitlab?.target_branch ?? issueEntry.routing.final_target_branch ??
@@ -1252,7 +1289,7 @@ export async function deliveryRecipe(
     ...(stack ? { baseBranch: stack.baseBranch, targetBranch: stack.targetBranch } : {}),
   };
   return {
-    input, actions, resolvedRecipe,
+    input, actions, resolvedRecipe, stopProgress: () => progress?.stop(),
     async settleOrca(runId: string, state: DeliveryState) {
       const draft = await readJsonArtifact<OrcaDraft>(store, runId, 'orca-draft.json');
       if (draft?.baseSha && draft.baseSha !== state.candidateSha) await clearOrcaDraft(repo, store, runId);
@@ -1386,10 +1423,14 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
 export async function beginDelivery(repo: string, config: AgentConfig, configHash: string, recipe: DeliveryRecipe,
   execution: { runId?: string; requestId?: string; signal?: AbortSignal; recoverUnstarted?: boolean;
     overrideSnapshot?: Record<string, unknown>; probe?: boolean | (() => Promise<void>); timeouts?: ReturnType<typeof resolveEffectiveTimeouts>;
-    reverifyFrom?: { runId: string; requestId: string; specRevision: string } } = {},
+    reverifyFrom?: { runId: string; requestId: string; specRevision: string };
+    reserveReverify?: (runId: string) => Promise<Pick<DeliveryInput, 'reverifyFromRunId' | 'reverifyDepth' | 'reverifyAttempts'>> } = {},
   request?: TestRequest) {
-  if (Boolean(recipe.reverify) !== Boolean(execution.reverifyFrom)) throw new Error('Use the authorized reverify command');
-  const { timeouts = resolveEffectiveTimeouts(config), ...runOptions } = execution;
+  if (Boolean(execution.reverifyFrom) !== Boolean(recipe.reverify) ||
+      Boolean(execution.reserveReverify) !== Boolean(recipe.reverify)) {
+    throw new Error('Use the authorized reverify command');
+  }
+  const { timeouts = resolveEffectiveTimeouts(config), reserveReverify, ...runOptions } = execution;
   const { devProfile, qaProfile } = deliveryProfiles(config, recipe);
   validateRecipeTargetCommands(recipe, config.execution_targets[devProfile.execution_target]!, config.execution_targets[qaProfile.execution_target]!);
   const runId = execution.runId ?? randomUUID();
@@ -1401,12 +1442,17 @@ export async function beginDelivery(repo: string, config: AgentConfig, configHas
   const preflight = typeof execution.probe === 'function' ? execution.probe : execution.probe
     ? () => requireQaProbe(config, repo, recipe.testProfile, execution.signal) : undefined;
   const start = async () => {
-    const { input, actions, resolvedRecipe, settleOrca } = await deliveryRecipe(repo, config, recipe, true, { timeouts });
-    const state = await runDelivery({ ...input, ...runOptions, runId, configHash, recipe: resolvedRecipe }, actions);
-    if (state.stage === 'Cancelled') await clearTaskOverrides(repo, recipe.planKey);
-    await publishDelivery(repo, config, recipe.planKey, state);
-    await settleOrca(runId, state);
-    return state;
+    const { input, actions, resolvedRecipe, settleOrca, stopProgress } = await deliveryRecipe(repo, config, recipe, true, { timeouts });
+    try {
+      const reservation = await reserveReverify?.(runId);
+      const state = await runDelivery({ ...input, ...runOptions, ...reservation, runId, configHash, recipe: resolvedRecipe }, actions);
+      if (state.stage === 'Cancelled') await clearTaskOverrides(repo, recipe.planKey);
+      await publishDelivery(repo, config, recipe.planKey, state);
+      await settleOrca(runId, state);
+      return state;
+    } finally {
+      stopProgress();
+    }
   };
   if (backend instanceof GitLabTaskBackend) {
     return backend.withDeliveryLease(recipe, runId, false, start, request, { reverifyFrom: execution.reverifyFrom, preflight });

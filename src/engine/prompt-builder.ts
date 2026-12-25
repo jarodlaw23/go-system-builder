@@ -6,7 +6,7 @@ import { git, gitDiffEntries, isSha, readBlob } from '../integrations/git.js';
 import type { TaskSpec } from '../integrations/task-backend.js';
 import type { WorkflowTask } from '../types/index.js';
 import type { DesignApproval } from './gates.js';
-import { deliveryClientId, type DeliveryState } from './runner-delivery.js';
+import { deliveryClientId, readFastFix, type DeliveryState } from './runner-delivery.js';
 import { hasUiIntent, routeDesign, uiReferencePaths } from './router.js';
 import type { FileStateStore } from './store.js';
 
@@ -79,7 +79,8 @@ export interface StageContextPack {
   design_truncated?: boolean;
   failure_dossier?: {
     previous_result?: { status?: string; failure_kind?: string; summary?: string; failed_acceptance?: unknown[] };
-    failed_checks?: { evidence_ref: string; command_id?: string; exit_code: number; stderr_tail?: string; stdout_tail?: string }[];
+    failed_checks?: { evidence_ref: string; command_id?: string; exit_code: number; stderr_tail?: string; stdout_tail?: string;
+      tapSummary?: string; tapFailures?: string[] }[];
   };
   candidate_audit?: {
     changed_files: { path: string; status: string }[];
@@ -217,17 +218,23 @@ async function buildFailureDossier(
         status?: string; failure_kind?: string; summary?: string; tested_commit?: string; request_id?: string;
         acceptance?: { acceptance_id?: string; status?: string; evidence_ref?: string | null }[];
       };
-      if (parsed.tested_commit !== candidateSha || parsed.request_id !== state.requestId) return;
-      const failedAcc = Array.isArray(parsed.acceptance)
-        ? parsed.acceptance.filter(a => a?.status && a.status !== 'passed').slice(0, 12) : [];
-      dossier.previous_result = {
-        status: parsed.status,
-        failure_kind: parsed.failure_kind,
-        summary: parsed.summary ? safePromptText(parsed.summary, secrets, 4_096) : undefined,
-        ...(failedAcc.length ? { failed_acceptance: failedAcc } : {}),
-      };
+      if (parsed.tested_commit === candidateSha && parsed.request_id === state.requestId) {
+        const failedAcc = Array.isArray(parsed.acceptance)
+          ? parsed.acceptance.filter(a => a?.status && a.status !== 'passed').slice(0, 12) : [];
+        dossier.previous_result = {
+          status: parsed.status,
+          failure_kind: parsed.failure_kind,
+          summary: parsed.summary ? safePromptText(parsed.summary, secrets, 4_096) : undefined,
+          ...(failedAcc.length ? { failed_acceptance: failedAcc } : {}),
+        };
+      }
     }
   } catch { /* ignore unreadable prior result */ }
+  if (!dossier.previous_result && state.editKind !== 'self_check') {
+    const fastFix = await readFastFix(store, state);
+    if (fastFix) dossier.previous_result = { status: 'failed', failure_kind: 'product_defect',
+      summary: safePromptText(fastFix.summary, secrets, 4_096) };
+  }
   try {
     const dir = join(repo, '.agent-runtime', 'runs', runId);
     const selected = state.editKind === 'self_check' ? /^self-/ : /^(?:fixed|supplement)-/;
@@ -236,11 +243,14 @@ async function buildFailureDossier(
     let budget = 6_000;
     for (const file of files) {
       if (budget <= 0) break;
-      const body = await store.readArtifact(runId, file);
-      if (!body) continue;
-      const parsed = JSON.parse(body) as {
-        candidateSha?: string; clientRequestId?: string; command_id?: string; commandId?: string; exitCode?: unknown; exit_code?: unknown; stderr?: unknown; stdout?: unknown;
+      let parsed: {
+        candidateSha?: string; clientRequestId?: string; command_id?: string; commandId?: string;
+        exitCode?: unknown; exit_code?: unknown; stderr?: unknown; stdout?: unknown; stderr_tail?: unknown; stdout_tail?: unknown;
+        tapSummary?: unknown; tapFailures?: unknown;
       };
+      try { parsed = JSON.parse(await store.readArtifact(runId, file) ?? 'null'); }
+      catch { continue; }
+      if (!parsed) continue;
       const command = parsed.command_id ?? parsed.commandId;
       const stage = file.startsWith('self-') ? 'SelfChecking' : file.startsWith('fixed-') ? 'ReadyForTest' : 'Testing';
       if (!command || parsed.candidateSha !== candidateSha ||
@@ -248,16 +258,21 @@ async function buildFailureDossier(
       const code = typeof parsed.exitCode === 'number' ? parsed.exitCode
         : typeof parsed.exit_code === 'number' ? parsed.exit_code : 0;
       if (code === 0) continue;
-      const stderrText = typeof parsed.stderr === 'string' && parsed.stderr.trim()
-        ? clipUtf8(safePromptText(parsed.stderr, secrets).slice(-1500), Math.min(2_000, budget)) : undefined;
-      const stdoutText = typeof parsed.stdout === 'string' && parsed.stdout.trim()
-        ? clipUtf8(safePromptText(parsed.stdout, secrets).slice(-1500), Math.min(2_000, budget)) : undefined;
+      const tail = (text: unknown) => typeof text === 'string' && text.trim()
+        ? clipUtf8(safePromptText(text, secrets).slice(-1500), Math.min(2_000, budget)) : undefined;
+      const stderrText = tail(parsed.stderr_tail ?? parsed.stderr);
+      const stdoutText = tail(parsed.stdout_tail ?? parsed.stdout);
+      const tapSummary = typeof parsed.tapSummary === 'string' ? safePromptText(parsed.tapSummary, secrets, 256) : undefined;
+      const tapFailures = Array.isArray(parsed.tapFailures) ? parsed.tapFailures.slice(0, 4).flatMap(failure =>
+        typeof failure === 'string' ? [safePromptText(failure, secrets, 256)] : []) : [];
       const entry = {
         evidence_ref: file,
         command_id: command,
         exit_code: code,
         ...(stderrText ? { stderr_tail: stderrText } : {}),
         ...(stdoutText ? { stdout_tail: stdoutText } : {}),
+        ...(tapSummary ? { tapSummary } : {}),
+        ...(tapFailures.length ? { tapFailures } : {}),
       };
       budget -= Buffer.byteLength(JSON.stringify(entry));
       failedChecks.push(entry);

@@ -27,6 +27,7 @@ async function harness(t: TestContext, options: {
   mrNotes?: MrNote[]; screenshotJobs?: string[]; userUnavailable?: boolean;
   offlineDuringFix?: boolean; preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean; stackOnReadyMerge?: boolean;
   removeSourceBranch?: boolean; autoMerge?: boolean; beforeMerge?: () => number | void;
+  fastFixOnCheckFailure?: boolean;
   deployment?: { job: Record<string, unknown>; ancestors: string[] };
 } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'gitlab-automr-')));
@@ -281,6 +282,7 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
   const configPath = join(root, 'global.json');
   await writeFile(configPath, JSON.stringify({
     default_profile: 'dev', dispatcher_host: hostname(), allowed_trigger_users: [userInfo().username], auto_fix: true,
+    ...(options.fastFixOnCheckFailure === undefined ? {} : { fast_fix_on_check_failure: options.fastFixOnCheckFailure }),
     gitlab,
     profiles: {
       dev: { model: 'codex-test', runtime: 'codex', agent_host: 'local', tool_profile: 'write', execution_target: 'local', environment_target: 'iso' },
@@ -355,7 +357,7 @@ test('gitlab bootstrap creates color labels, upgrades bare #6699cc labels, popul
 });
 
 test('GitLab delivery without mrIid auto-pushes branch, creates Refs MR, handles rework on same MR, supports post_merge_stage & close', async t => {
-  const h = await harness(t, { postMergeStage: 'stage:verify-staging', stackOnReadyMerge: false });
+  const h = await harness(t, { postMergeStage: 'stage:verify-staging', stackOnReadyMerge: false, fastFixOnCheckFailure: false });
   const t1 = {
     plan_key: 'FIN-01', title: 'Receipt check', depth: 'feature', risks: [], depends_on: [],
     write_paths: ['src/app.txt'], acceptance: [{ id: 'AC-1', description: 'Output is ok', required: true }],

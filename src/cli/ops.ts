@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
 import { inspectRuntimeGc } from '../engine/gc.js';
 import { withLease } from '../engine/lease.js';
+import { createLogRedactionCollapser, formatLogRunHeader, formatTranscriptLine } from '../engine/run-observability.js';
 import { FileStateStore } from '../engine/store.js';
 import type { DeliveryState } from '../engine/runner-delivery.js';
 
@@ -34,29 +35,39 @@ export async function ops(command: string, argv: string[]): Promise<number> {
   if (!runId) throw new Error('A --run ID is required');
   if (command === 'logs') {
     let stopped = false;
+    let exitCode = 0;
     const stop = () => { stopped = true; };
+    const terminate = () => { stopped = true; exitCode = 143; };
+    const collapser = values.follow && !values.raw ? createLogRedactionCollapser(console.log) : undefined;
     process.on('SIGINT', stop);
+    if (collapser) process.on('SIGTERM', terminate);
     try {
       let offset = 0;
+      let header = false;
       for (;;) {
-        const state = await store.readState<{ stage?: string; status?: string }>(runId);
+        const state = await store.readState<{ stage?: string; status?: string; candidateSha?: string }>(runId);
         if (!state) throw new Error('Run not found');
+        if (collapser && !header) {
+          process.stderr.write(`${formatLogRunHeader(runId, state)}\n`);
+          header = true;
+        }
         const next = await store.readTranscriptChunk(runId, offset);
         for (const entry of next.entries) {
-          if (values.raw) { console.log(JSON.stringify(entry)); continue; }
-          const text = (entry.text ?? entry.sessionId ?? '').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
-          const tag = entry.runtime ? `[${entry.runtime}${entry.model ? `:${entry.model}` : ''}]` : '';
-          const line = entry.type === 'workflow'
-            ? `${entry.time ?? ''}  ── ${text} ──`.trim()
-            : [entry.time, entry.type, tag, text].filter(Boolean).join('  ');
-          console.log(line);
+          if (values.raw) console.log(JSON.stringify(entry));
+          else if (collapser) collapser.emit(entry);
+          else console.log(formatTranscriptLine(entry));
         }
         offset = next.offset;
+        collapser?.flushIfIdle();
         if (!values.follow || stopped || /^(?:AwaitingMerge|Done|Cancelled|Paused|PausedRedline|PausedDesign|completed|failed)$/.test(state.stage ?? state.status ?? '')) break;
         await delay(100);
       }
-    } finally { process.off('SIGINT', stop); }
-    return 0;
+    } finally {
+      process.off('SIGINT', stop);
+      if (collapser) process.off('SIGTERM', terminate);
+      collapser?.flush();
+    }
+    return exitCode;
   }
   if (command !== 'steer') throw new Error('Unknown operations command');
   if ((values.file === undefined) === (values.message === undefined)) throw new Error('Specify exactly one of --message or --file');

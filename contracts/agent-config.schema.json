@@ -12,7 +12,10 @@
     "default_profile": { "$ref": "#/definitions/key" },
     "dispatcher_host": { "$ref": "#/definitions/text" },
     "auto_fix": { "type": "boolean" },
+    "fast_fix_on_check_failure": { "type": "boolean" },
+    "max_reverify": { "type": "integer", "minimum": 0, "maximum": 10 },
     "stage_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 7200000 },
+    "stage_stall_timeout_ms": { "type": "integer", "minimum": 60000, "maximum": 7200000 },
     "check_timeout_ms": { "type": "integer", "minimum": 5000, "maximum": 1800000 },
     "min_free_disk_mb": { "type": "integer", "minimum": 1, "maximum": 1048576 },
     "keep_skills": {

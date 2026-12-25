@@ -31,6 +31,8 @@
        成功后仅清理本次新建且内容未变的临时 `.workflow/design.json`，保留已有草稿和失败现场。
      - 启动全流程交付。引擎在 Orca 创建子工作树、日志终端和可见的开发会话。独立 QA 默认通过受限的只读命令行适配器运行，可用 `status` 和 `logs` 查看进度与日志。配置 GitLab 后，引擎推送分支、创建 MR 并回写报告。默认启用堆叠交付：若同一份已确认设计拆为多个关联 `plan_key`（共享同一 `design_ref`/`spec_revision`），按依赖顺序逐个调用 `run delivery --plan-key <PLAN_KEY>` **连续堆叠跑完本组全部切片**（前序切片 `qa: passed` 进入 `AwaitingMerge` 后直接续跑下一切片，中途不停下催合 MR；仅在某切片暂停/失败，或本组全部切片均达 `AwaitingMerge` 时才统一汇报整组 MR 并按分级授权处理），同时严禁触碰看板中不属于本组批准列表的其他无关待办 Issue（仅获全队列授权才用 `gitlab next --run --drain`）。合并时按上游到下游顺序执行 `approve --merge`，由引擎校验顺序并调整目标分支。
        `zsh -ic 'AGENT_WORKFLOW_ORCA=1 agent-workflow run delivery --project <项目目录> --plan-key <PLAN_KEY>'`
+   - 保持运行可见。可用 `AGENT_WORKFLOW_ORCA=1` 查看 Orca 会话，也可单设 `AGENT_WORKFLOW_ORCA_MODE=bridge` 在主工作树挂载实时终端。无头运行查看 stderr 阶段、检查和心跳，按需用 `status --run ID --summary` 与 `logs --run ID -f` 查证。每仓只由一个总控会话负责调度和定时轮询。遇到 `[AW_REVERIFY_LIMIT]`、熔断或长耗时红灯，携当前阶段、近况和可选处置请主人决定。仅获明确授权后才可使用 `--force-reverify`。
+   - 必检失败直转返修时汇报该轮独立 QA 未执行。后续全绿候选仍须通过独立只读 QA 和封印校验。按风险与任务规模在已验证通道中选择常规、中速或快速只读 QA，验收项和证据门槛一致。
    - 按需查看 `runs`、`status`、`logs`，变更运行状态须获授权。绿灯 MR 按下文规则执行合并。走人工合入流程时，经主人确认后执行 `agent-workflow approve --merge --project <项目目录> --run <RUN_ID>` 核对候选和目标分支。返回 `ready_to_merge` 后等待人工合入，再执行同一命令收尾。
    - 用 `agent-workflow gc [--project DIR] [--json]` 只读盘点运行残留、关联工作树与草稿引用。遇到 `Fix blocked:` 暂停时，查看对应运行目录的 `fix-blocked.json`，核对阻塞原因、涉及文件和证据验证状态。
    - 有 `post_merge_stage` 时，合入后仍待验。读取项目根目录下的 `.agents/references/gitlab-and-remote-ci.md`，根据实际部署版本和业务实测整理一份批次 JSON，核对本单的完整候选。经授权后逐单运行 `agent-workflow gitlab close --project <项目目录> --plan-key KEY --evidence FILE`。缺证或未通过时保留待验。

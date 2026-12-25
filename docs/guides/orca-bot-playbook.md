@@ -83,6 +83,9 @@ Bot 锁设计 SHA → 建单 → 自动调度隔离开发 + 自测 + 独立只�
 - **合并确认**：*“MR 我已经在网页点合并了，帮我完成工作流收尾”*（Bot 执行 `approve --merge` 核对落点 SHA 并清理子工作树）
 - **运行态只读盘点**：*“看一下这个项目有没有残留的旧工作树或孤立草稿”*（Bot 执行 `agent-workflow gc --project DIR --json`，严格只读、不删 `Paused` 或外机租约）
 - **排查 `Fix blocked:` 暂停**：自动返修定位到写域外根因或证据不足而暂停时，让 Bot 查看对应运行目录下的 `fix-blocked.json`，核对阻塞原因、涉及文件与证据验证状态（该次暂停仍计入返修尝试、不退预算）。
+- **保持运行可见**。用 `AGENT_WORKFLOW_ORCA=1` 打开完整 Orca 会话，或单设 `AGENT_WORKFLOW_ORCA_MODE=bridge` 在主工作树打开 `Workflow · <planKey>`。无头运行期间查看 stderr 进度，按需用 `status --run ID --summary` 或 `logs --run ID -f`。每仓由一个总控会话负责调度和定时轮询。
+- **复验超限与长耗时需要拍板**。遇到 `[AW_REVERIFY_LIMIT]` 或长时间无进展，Bot 汇报当前阶段、失败证据和可选处置。仅获明确授权后才使用 `--force-reverify`。
+- **必检失败快修**。具备自动返修条件时，确定性必检失败直接进入返修，Bot 会标明该轮独立 QA 未执行。修后全绿的候选仍经独立只读 QA 和封印校验。按风险和规模选已验证的常规、中速或快速只读 QA，所有档位沿用同一验收门槛。
 
 ---
 

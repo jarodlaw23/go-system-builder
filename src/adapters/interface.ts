@@ -19,6 +19,8 @@ export interface AgentRequest {
   cwd: string;
   outputPath: string;
   timeoutMs: number;
+  stallTimeoutMs?: number;
+  floodLimit?: { maxLines: number; windowMs: number };
   signal?: AbortSignal;
   stage?: 'design' | 'develop' | 'fix' | 'test' | 'review';
   worktreeRoot?: string;
