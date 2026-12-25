@@ -26,6 +26,7 @@ export interface AgentRequest {
   worktreeRoot?: string;
   mockFileOut?: string;
   persistSession?: boolean;
+  readOnlyDirs?: readonly string[];
   qaProbe?: boolean;
   onTranscript?: (entry: TranscriptEntry) => void;
 }

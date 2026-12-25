@@ -14,6 +14,7 @@ import { probeQa } from './probe-qa.js';
 import { runDesign } from '../engine/runner-design.js';
 import { routeTest, loadEvidence, type EvidenceRef } from '../engine/router.js';
 import { assembleStageContext, safePromptText } from '../engine/prompt-builder.js';
+import { prepareQaBaselineBundle, type QaBaselineMetadata } from '../engine/qa-baseline.js';
 import { deliveryClientId, developmentSnapshot, readFastFix, runDelivery, runSnapshot, verifySealedPass, type DeliveryActions, type DeliveryContext, type DeliveryInput, type DeliveryState, type SealedPassCheck } from '../engine/runner-delivery.js';
 import { createProgressReporter } from '../engine/run-observability.js';
 import { cancelRemoteIntent, runRemoteIntent, type RemoteIntentRequest, type RemoteIntentTransport, type TestRequest } from '../engine/dispatcher.js';
@@ -54,6 +55,7 @@ export const DEFAULT_STAGE_TIMEOUT_MS = 3_600_000;
 export const DEFAULT_CHECK_TIMEOUT_MS = 300_000;
 export const MAX_QA_SUPPLEMENT_ROUNDS = 3;
 const MAX_STAGE_ENVELOPE_BYTES = 64 * 1024;
+const QA_BASELINE_GUIDANCE = ' (inspect context_pack.candidate_audit.baseline_bundle full_diff_path, changed_files_path, and baseline_root/<path> snapshots when present, and cross-check static_test_gate)';
 
 function resolveTimeoutMs(
   envName: string, configured: number | undefined, fallback: number, min: number, max: number,
@@ -692,7 +694,8 @@ export async function deliveryRecipe(
     expectedBuildId: stageEnv(ctx).environment.expected_build_id,
   });
   const invoke = async (ctx: DeliveryContext, profileName: string, stage: 'develop' | 'fix' | 'test',
-    directives: object, allowedPaths: readonly string[]) => {
+    directives: object, allowedPaths: readonly string[],
+    { readOnlyDirs, qaBaseline }: { readOnlyDirs?: readonly string[]; qaBaseline?: QaBaselineMetadata } = {}) => {
     const profile = Object.hasOwn(config.profiles, profileName) && config.profiles[profileName];
     if (!profile) throw new Error('Unknown stage profile');
     if (stage === 'test' && profile.persist_session) throw new Error('Independent QA cannot enable persist_session');
@@ -704,12 +707,13 @@ export async function deliveryRecipe(
     }
     const identity = { actual_runtime: runtime.kind, actual_model: profile.model, actual_host: hostname() };
     const contextPack = await assembleStageContext({
-      repo, cwd: ctx.cwd, stage, task: ctx.task, approval: ctx.approval, baseSha, candidateSha: ctx.candidateSha, runId: ctx.runId, store,
+      repo, cwd: ctx.cwd, stage, task: ctx.task, approval: ctx.approval, baseSha, candidateSha: ctx.candidateSha,
+      runId: ctx.runId, store, qaBaseline,
     });
     const secrets = environmentSecrets();
     let stageDirectives = directives as {
       design_resume?: { conflict_summary?: string }; worktree_wip_summary?: string; allowed_paths?: readonly string[];
-      evidence?: readonly { evidence_ref?: string; path?: string }[]; receipt_bodies_omitted?: boolean;
+      evidence?: readonly { evidence_ref?: string; path?: string }[]; receipt_bodies_omitted?: boolean; instructions?: string;
     };
     let previewPaths = allowedPaths;
     const buildJson = () => JSON.stringify({
@@ -768,6 +772,20 @@ export async function deliveryRecipe(
             stageDirectives = { ...stageDirectives, evidence, receipt_bodies_omitted: true };
           }
         },
+        () => {
+          const audit = contextPack.candidate_audit;
+          if (audit?.changed_files.length) {
+            audit.changed_files = [];
+            audit.changed_files_truncated = true;
+          }
+        },
+        () => {
+          delete contextPack.candidate_audit?.static_test_gate;
+          delete contextPack.candidate_audit?.baseline_bundle;
+          if (stage === 'test' && stageDirectives.instructions) {
+            stageDirectives = { ...stageDirectives, instructions: stageDirectives.instructions.replace(QA_BASELINE_GUIDANCE, '') };
+          }
+        },
       ]) {
         if (Buffer.byteLength(prompt) <= MAX_STAGE_ENVELOPE_BYTES) break;
         trim();
@@ -791,7 +809,10 @@ export async function deliveryRecipe(
       progress?.onTranscript(bound);
     };
     const deadlineAt = started + stageTimeoutMs;
-    const chatEnabled = (stage === 'test' || toolProfile.allowed_tools.includes('workspace-write')) &&
+    const audit = contextPack.candidate_audit;
+    const requiresBaseline = stage === 'test' && readOnlyDirs?.length &&
+      (audit?.diff_truncated || audit?.changed_files_truncated || Boolean(audit?.diff_error));
+    const chatEnabled = !requiresBaseline && (stage === 'test' || toolProfile.allowed_tools.includes('workspace-write')) &&
       (!runtime.node_script_path || process.env.AGENT_WORKFLOW_ORCA_CHAT_TEST === '1') &&
       !runtime.args?.length && (runtime.kind === 'codex' || runtime.kind === 'claude' || runtime.kind === 'agy');
     let surface: 'orca-chat' | 'headless' = 'headless';
@@ -834,7 +855,7 @@ export async function deliveryRecipe(
         } else {
           output = await createAgentAdapter(runtime.kind).run({
             runtime, model: profile.model, effort: profile.effort, toolProfile, prompt, cwd: ctx.cwd, stage,
-            persistSession: profile.persist_session,
+            persistSession: profile.persist_session, readOnlyDirs,
             onTranscript,
             worktreeRoot: ctx.cwd, outputPath: resolve(ctx.cwd, 'file-out.json'),
             timeoutMs: remainingMs, stallTimeoutMs: config.stage_stall_timeout_ms, signal: ctx.signal,
@@ -1218,7 +1239,7 @@ export async function deliveryRecipe(
           instructions: 'Perform an independent adversarial QA audit without modifying any files: ' +
             `(1) The engine has authenticated the sealed evidence bindings (${bindings}) and the pass gate requires exit_code === 0${pinning} Check each receipt in directives.evidence for its exit_code and verify coverage of every required AC. Report failed if any receipt has a nonzero exit_code; ` +
             '(2) Audit context_pack.candidate_audit for scope, forbidden_paths and behavior against approval.designRef (Read full file if context_pack.design_truncated). ' +
-            'If changed_files_truncated === true, diff_truncated === true, or diff_error is present, seek missing changes with read-only tools. Deleted files or old lines need baseline evidence. Keep status="inconclusive" if required baseline diff evidence is unavailable; ' +
+            `If changed_files_truncated === true, diff_truncated === true, or diff_error is present, seek missing changes with read-only tools${QA_BASELINE_GUIDANCE}. Deleted files or old lines need baseline evidence. Keep status="inconclusive" if required baseline diff evidence is unavailable; ` +
             '(3) Check added or changed tests for genuine behavioral assertions. Report status="failed" with failure_kind="test_defect" for inadequate tests or "product_defect" for an implementation defect. ' +
             `Step 1 (all risk levels, mandatory; current risk_level=${route.riskLevel}): Complete (1)–(3). Check context_pack.design_excerpt and directives.required_artifact_warnings. ` +
             'Step 2 (bounded expansion): Use Read/Glob/Grep on relevant files if route.riskLevel === "high", a diff trigger in (2) applies, design_truncated === true, context_pack.design_excerpt is missing or empty, directives.receipt_bodies_omitted === true, or Step 1 reveals anomalies or integration boundaries. For incomplete design, read the frozen approval.designRef at approval.specRevision. With risk_level=low, complete context, no errors and a clean Step 1, converge to final JSON. ' +
@@ -1248,27 +1269,40 @@ export async function deliveryRecipe(
           },
           route, build_id: ctx.buildId, session_id: ctx.sessionId, evidence: [...proofs, ...evidence],
           ...(requiredArtifactNotes.size ? { required_artifact_warnings: [...requiredArtifactNotes] } : {}),
-        }, []);
+        }, [], qaBaseline && { readOnlyDirs: [qaBaseline.dir], qaBaseline: qaBaseline.metadata });
       };
-      const supplementProofs = new Map<string, Awaited<ReturnType<typeof ctx.supplement>>>();
-      let allowSupplement = MAX_QA_SUPPLEMENT_ROUNDS > 0 && route.supplementCommandIds.length > 0;
-      let reply = await report(ctx.fixedEvidence, allowSupplement);
-      for (let round = 0; allowSupplement && round < MAX_QA_SUPPLEMENT_ROUNDS && Array.isArray(reply.body?.supplement_commands); round++) {
-        const ids = reply.body.supplement_commands as unknown[];
-        if (!ids.length || ids.some(id => typeof id !== 'string') || ids.length > 16) throw new Error('Invalid supplement request');
-        const fresh = [...new Set(ids as string[])].filter(id => !supplementProofs.has(id));
-        if (supplementProofs.size + fresh.length > 16) throw new Error('Invalid supplement request');
-        for (const id of fresh) supplementProofs.set(id, await ctx.supplement(id, ctx.candidateSha));
-        allowSupplement = fresh.length > 0 && round + 1 < MAX_QA_SUPPLEMENT_ROUNDS &&
-          route.supplementCommandIds.some(id => !supplementProofs.has(id));
-        reply = await report([...ctx.fixedEvidence, ...supplementProofs.values()], allowSupplement);
-      }
-      const normalized = normalizeQaReportIdentity(reply.body, {
-        requestId: ctx.requestId, candidateSha: ctx.candidateSha, baseSha: input.baseSha, buildId: ctx.buildId,
-        receipts: [...ctx.fixedEvidence, ...supplementProofs.values()], acceptance: ctx.task.acceptance,
+      let diagnostic: string | undefined;
+      const qaBaseline = await prepareQaBaselineBundle({
+        repo, baseSha: input.baseSha, candidateSha: ctx.candidateSha, task: ctx.task, approval: ctx.approval,
+        onDiagnostic: text => { diagnostic = text; },
       });
-      for (const text of normalized.notes) await store.appendTranscript(ctx.runId, { type: 'workflow', text });
-      return { ...(normalized.body as object), ...reply.identity };
+      try {
+        if (diagnostic) {
+          await store.appendTranscript(ctx.runId, { type: 'workflow', text: diagnostic });
+          progress?.onNotice(diagnostic);
+        }
+        const supplementProofs = new Map<string, Awaited<ReturnType<typeof ctx.supplement>>>();
+        let allowSupplement = MAX_QA_SUPPLEMENT_ROUNDS > 0 && route.supplementCommandIds.length > 0;
+        let reply = await report(ctx.fixedEvidence, allowSupplement);
+        for (let round = 0; allowSupplement && round < MAX_QA_SUPPLEMENT_ROUNDS && Array.isArray(reply.body?.supplement_commands); round++) {
+          const ids = reply.body.supplement_commands as unknown[];
+          if (!ids.length || ids.some(id => typeof id !== 'string') || ids.length > 16) throw new Error('Invalid supplement request');
+          const fresh = [...new Set(ids as string[])].filter(id => !supplementProofs.has(id));
+          if (supplementProofs.size + fresh.length > 16) throw new Error('Invalid supplement request');
+          for (const id of fresh) supplementProofs.set(id, await ctx.supplement(id, ctx.candidateSha));
+          allowSupplement = fresh.length > 0 && round + 1 < MAX_QA_SUPPLEMENT_ROUNDS &&
+            route.supplementCommandIds.some(id => !supplementProofs.has(id));
+          reply = await report([...ctx.fixedEvidence, ...supplementProofs.values()], allowSupplement);
+        }
+        const normalized = normalizeQaReportIdentity(reply.body, {
+          requestId: ctx.requestId, candidateSha: ctx.candidateSha, baseSha: input.baseSha, buildId: ctx.buildId,
+          receipts: [...ctx.fixedEvidence, ...supplementProofs.values()], acceptance: ctx.task.acceptance,
+        });
+        for (const text of normalized.notes) await store.appendTranscript(ctx.runId, { type: 'workflow', text });
+        return { ...(normalized.body as object), ...reply.identity };
+      } finally {
+        await qaBaseline?.cleanup();
+      }
     },
     mergeHead: async (candidate, runId) => {
       if (!(backend instanceof GitLabTaskBackend)) return resolveCommit(repo, recipe.mergeRef ?? `refs/agent-workflow/runs/${runId}`);

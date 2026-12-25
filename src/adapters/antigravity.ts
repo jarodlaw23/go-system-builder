@@ -17,6 +17,7 @@ export class AntigravityAdapter implements AgentAdapter {
         '--sandbox', '--mode', writable ? 'accept-edits' : 'plan', ...(writable ? ['--disable-slash-commands'] : []),
         '--output-format', 'text',
         ...(request.effort ? ['--effort', request.effort] : []),
+        ...(!writable && request.stage === 'test' ? (request.readOnlyDirs ?? []).flatMap(dir => ['--add-dir', dir]) : []),
         '--model', request.model, '--print', prompt
       ],
       from: 'stdout'

@@ -6,6 +6,7 @@ import { git, gitDiffEntries, isSha, readBlob } from '../integrations/git.js';
 import type { TaskSpec } from '../integrations/task-backend.js';
 import type { WorkflowTask } from '../types/index.js';
 import type { DesignApproval } from './gates.js';
+import type { QaBaselineMetadata } from './qa-baseline.js';
 import { deliveryClientId, readFastFix, type DeliveryState } from './runner-delivery.js';
 import { hasUiIntent, routeDesign, uiReferencePaths } from './router.js';
 import type { FileStateStore } from './store.js';
@@ -69,6 +70,7 @@ export function buildPrompt(context: PromptContext): string {
 export interface StageContextOptions {
   repo: string; cwd: string; stage: 'develop' | 'fix' | 'test'; task: TaskSpec; approval: DesignApproval;
   baseSha: string; candidateSha: string; runId: string; store: FileStateStore; maxPackBytes?: number;
+  qaBaseline?: QaBaselineMetadata;
 }
 
 export interface StageContextPack {
@@ -82,7 +84,7 @@ export interface StageContextPack {
     failed_checks?: { evidence_ref: string; command_id?: string; exit_code: number; stderr_tail?: string; stdout_tail?: string;
       tapSummary?: string; tapFailures?: string[] }[];
   };
-  candidate_audit?: {
+  candidate_audit?: Partial<QaBaselineMetadata> & {
     changed_files: { path: string; status: string }[];
     changed_files_total: number | null;
     changed_files_truncated: boolean;
@@ -381,7 +383,7 @@ export async function assembleStageContext(options: StageContextOptions): Promis
       }
       if (errors.length) audit.diff_error = safePromptText(errors.join('; '), secrets, 512);
     }
-    pack.candidate_audit = audit;
+    pack.candidate_audit = { ...audit, ...options.qaBaseline };
   }
   return fitBudget(pack, options.maxPackBytes ?? MAX_STAGE_PACK_BYTES, designNote, secrets);
 }

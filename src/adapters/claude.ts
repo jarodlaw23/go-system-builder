@@ -53,6 +53,7 @@ export class ClaudeAdapter implements AgentAdapter {
         '--print', '--restricted', '--strict-mcp-config', '--no-chrome', ...(retain ? [] : ['--no-session-persistence']),
         '--disable-slash-commands', ...(writable ? ['--permission-mode', 'acceptEdits'] : []),
         ...(request.effort ? ['--effort', request.effort] : []),
+        ...(!writable && request.stage === 'test' ? (request.readOnlyDirs ?? []).flatMap(dir => ['--add-dir', dir]) : []),
         '--tools', tools.join(','), '--model', request.model, '--output-format', 'stream-json', '--verbose'
       ],
       stdin: request.prompt, env: await claudeProviderEnv(request), from: 'stdout'

@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { lstat, mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, parse, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { assertIsolatedWorktree } from '../integrations/worktree.js';
 import type { RuntimeSpec } from '../types/index.js';
@@ -63,6 +63,19 @@ export function validateRequest(request: AgentRequest): void {
   const issue = optionError(runtime, effort, tools, request.model);
   if (issue) throw new Error(issue);
   const secrets = environmentSecrets();
+  const { readOnlyDirs } = request;
+  if (readOnlyDirs !== undefined && !Array.isArray(readOnlyDirs)) throw new Error('Invalid read-only QA directory list');
+  if (readOnlyDirs?.length && request.stage !== 'test') {
+    throw new Error('Read-only directories require a non-persistent QA stage with read-only tools');
+  }
+  for (const dir of readOnlyDirs ?? []) {
+    if (typeof dir !== 'string' || !dir || dir.startsWith('-') || /[\u0000-\u001f\u007f]/.test(dir) ||
+        !isAbsolute(dir) || resolve(dir) !== dir || parse(dir).root === dir ||
+        dir.split(/[\\/]/).some(part => ['.agent-runtime', '.git', '.claude'].includes(part.toLowerCase())) ||
+        redactText(dir, secrets) !== dir) {
+      throw new Error('Invalid read-only QA directory');
+    }
+  }
   if (!request.model || request.model.startsWith('-') || /[\u0000-\u001f\u007f]/.test(request.model) ||
       redactText(request.model, secrets) !== request.model) {
     throw new Error('Invalid configured model ID');
@@ -201,6 +214,10 @@ export async function runNative(
   if (!Number.isSafeInteger(floodLimit.maxLines) || floodLimit.maxLines < 1 ||
       !Number.isSafeInteger(floodLimit.windowMs) || floodLimit.windowMs < 1) {
     throw new Error('Invalid stream flood limit');
+  }
+  for (const dir of request.readOnlyDirs ?? []) {
+    const canonical = await lstat(dir).then(stat => stat.isDirectory() ? realpath(dir) : undefined).catch(() => undefined);
+    if (canonical !== dir) throw new Error('Read-only QA directory must exist at its canonical path');
   }
   const { binary, prefix } = launcher(request.runtime, request.cwd);
   const scratch = await mkdtemp(join(tmpdir(), 'agent-workflow-fileout-'));
