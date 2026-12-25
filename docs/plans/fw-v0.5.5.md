@@ -100,3 +100,17 @@
 
 1. **10 秒预检**：基线 `c3f722c`（`fw-v0.5.4`）共 **45** 份测试文件（1 条默认跳过）；版本仅涉 `package.json:3`、`package-lock.json:3,9`、`report-format-and-release.test.ts:15,18,19,20`、`external-project-binding.test.ts:12,307`；`ui-prototype-seam.md` 插入点实测位于第 `699 → 771 B`（`< 1,000 B`）；6 份既有 Markdown 当前 `redactText` 与 `safePromptText` 均 `true`；本计划 `< 10 KiB`。
 2. **独立只读审查（继承原 `FW-0432` 1 轮，零改动）**：吸收 `2 P0 / 3 P1 / 2 P2` 技术补漏（`P0-1` 分句排除架构图/测试文件夹/后端埋点；`P0-2` 前置全局 CLI 升至 `fw-v0.5.4` 启用 `qa-baseline`；`P1-1` 防无冒号脱敏并加零脱敏单测；`P1-2` 补 `跨角色演练动线` 与 `工作台/全景/融合原型`；`P1-3` 逐行授权版本测试并在 `ui-design-guidance.test.ts` 末尾追加独立测试覆盖 6 份 Markdown；`P2-1/P2-2` 新章节固定于 `ui-prototype-seam.md` 末尾、加 `proto:` 前缀与跨宿主表述）。
+
+---
+
+## 五、交付验收记录
+
+- **基线提交**：`6698886487c12b3d179940bddbe2bb8715a53704`（锁定 `docs/plans/fw-v0.5.5.md`）
+- **交付运行**：`078d3d09-fd35-47a0-8a27-f6c6e16f500e`（宿主全局 `fw-v0.5.4` + `AGENT_WORKFLOW_ORCA=1` 可见 Orca 子工作树开发会话 `orca:5d185bb6...`；开发 `codex:gpt-6.2-sol (ultra)`；独立只读 QA `claude:glm-5.4 (medium)` 耗时 `4.1m` / 输出 `21,456` tokens；零返修、零重试）
+- **候选提交**：`5886ec82f87cc8082f58e77d21366167eb0254d7`（12 份文件均落在 `write_paths` 内；总 Diff `37,565` 字节 `> 14 KB`，端到端实测验证了 `fw-v0.5.4` 的 `--add-dir` 只读基线证据包在真实 `claude` CLI 下完整审阅 `37.6 KB` 无截断 Diff 并正常回收临时目录）
+- **封存回执与校验**：
+  - `self-check`：`exit 0`（`3.8s` / `3.5s`），`--version === fw-v0.5.5`，运行依赖严格仅为 `ajv`、`ajv-formats`、`yaml`
+  - `fixed-e2e`：`exit 0`（`714.2s`），45 份测试文件 **398 通过 / 0 失败 / 0 取消 / 1 默认跳过**（`real-cli-smoke`）；`tests/ui-design-guidance.test.ts` 末尾新增 4 条独立测试全绿，36 项受管资产一致
+  - 独立 QA 判定：`passed`（`request_id: afbfa493-abad-47f4-a382-e5867a56a2bc`，`SHA_MATCH / REQUEST_MATCH / SEAL_MATCH / RECEIPTS_ALL_ZERO` 全为 `true`，临时目录零残留）
+- **未验证边界（诚实披露）**：
+  - 新增契约测试验证了 6 份文档与路由正/负向行为；`L2/L3` 真实浏览器点验（场景目录一键直达、跨角色薄台账联动、重置演示数据与外层导航壳完整性）待下一业务原型任务现场实测；`real-cli-smoke` 仍为默认跳过。

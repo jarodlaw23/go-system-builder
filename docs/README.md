@@ -17,6 +17,7 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
+| `fw-v0.5.5`（`FW-0505`，`5886ec8`） | 三档（L1/L2/L3）交互原型组织范式（承接 `FW-0432`：产品全景、网页内场景目录、跨角色共享薄台账演练动线、非侵入演示工具与“仅审阅壳”生产隔离）及分句守卫 UI 路由 | 保持 `36` 项受管资产、前 `1,000 B` UI 摘要与 `6,000 B` 阶段预算零膨胀及 3 项纯 JS 运行依赖；`router.ts` 新增分句守卫 `mentionsPrototypeFlow` 排除架构图/测试目录/后端埋点误触；以 `fw-v0.5.4` 端到端实测 37.6 KB Diff 只读基线包通过（45 份套件 398/0/1） | [设计与验收](plans/fw-v0.5.5.md) · 本地正式标签（未推送） |
 | `fw-v0.5.4`（`FW-0504`，`7249f4e`） | 只读 QA 隔离基线证据包（承接 `FW-0431` 破除 >14 KB Diff 截断死锁）、`CLAUDE.local.md` 黑名单加固与基线包异常诊断落 `transcript` | 新增 `src/engine/qa-baseline.ts`（246 行），适配器仅在非持久化只读 QA 阶段支持 `--add-dir` 挂载并在截断时安全降级无头沙盒；保持 3 项纯 JS 运行依赖与 `fw-v0.5.3` 全部熔断/可见性（45 份套件 394/0/1） | [设计与验收](plans/fw-v0.5.4.md) · 本地正式标签（未推送） |
 | `fw-v0.5.3`（`FW-0503`，`97867be`） | stderr 进度、运行体检、日志折叠、Orca bridge、刷屏与停滞熔断、复验限额、必检失败快修 | 新增 `src/engine/run-observability.ts`（234 行）；同候选复验以租约防并发超额；快修复用返修预算，全绿候选仍经独立 QA 和封印校验（44 份套件 379/0/1） | [设计与验收](plans/fw-v0.5.3.md) · 本地正式标签（未推送） |
 | `fw-v0.5.2`（`FW-0430`，`a458e2b`） | 根治 `secretary` 误脱敏炸 JSON：统一词段边界 `isSensitiveKey`、两步 O(N) 防绕过 `redactText`、Claude/Codex 遥测白名单、JSON 安全流式脱敏（敏感容器整块脱敏 + 深度 64 + 私有 `fix` 丢弃不安全 `blocked_files`）；`fitBudget`/`buildPrompt` 优先保留 `candidate_audit.diff`；CI 模板显式 `fetch`、`GIT_DEPTH: "0"`、`GIT_CLEAN_FLAGS: "-ffdx"` 与前置 `rm -rf -- workflow` | 严格保留 3 项纯 JS 运行依赖与模式 C 门禁；`FW-0430` 经官方 `reverify` 通过（43 份套件 365/0/1）并复放验证 示例业务仓 `f4aa85e1` 与 `600aa0fb` | [设计与验收](plans/fw-v0.4.30.md) · 本地正式标签（未推送） |
