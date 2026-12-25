@@ -71,3 +71,17 @@
 | --- | :---: | --- | --- |
 | **BUILD** | 是 | `self-check` | Given 更新后的源码与版本清单，When 执行 `self-check`（`npm run build`、`--version === fw-v0.5.4`、`package.json` 与 `package-lock.json` 双版本字段及 3 项运行依赖校验），Then 编译零报错、版本输出 `fw-v0.5.4`、运行依赖仍仅为 `ajv`、`ajv-formats`、`yaml`。 |
 | **REGRESSION_AND_V054** | 是 | `fixed-e2e` | Given 全部 **45 份测试文件**（44 份既有 + 新增 `tests/v054-qa-baseline-bundle.test.ts`），When 执行 `fixed-e2e` 低并发全量回归（`--test-concurrency=2`），Then 零失败、零取消、仅保留既有 1 条 `real-cli-smoke` 默认跳过，2 份既有测试仅按 `test_diff_justification` 更新版本号，新测试完整证实 >14 KB 与 64 KiB 裁空基线包验收、二进制与 `CLAUDE.md`/`CLAUDE.local.md`/`.claude` 防护、失败诊断落 `transcript`、多行脱敏防误折叠、Orca 降级与 `--add-dir` 安全边界，且全部既有 `fw-v0.5.3` 测试保持全绿。 |
+
+---
+
+## 五、交付验收记录
+
+- **基线提交**：`3bcca749c41681468c3d58ec5c18c437e4858681`（锁定 `docs/plans/fw-v0.5.4.md`）
+- **交付运行**：`d67b6554-16be-4756-a3ba-56d71cf185c4`（宿主全局 `fw-v0.5.3` + `AGENT_WORKFLOW_ORCA_MODE=bridge` 主工作树实时终端；开发 `codex:gpt-6.2-sol (ultra)` 输出 `19,477` tokens / `8.7m`；独立只读 QA `claude:glm-5.4 (medium)` 输出 `8,128` tokens / `2.0m`；零返修、零重试）
+- **候选提交**：`7249f4e0d246ee6914ad53012a163863dfb60a4d`（12 份文件均落在 `write_paths` 内；新增 `src/engine/qa-baseline.ts` `246` 行、新增 `tests/v054-qa-baseline-bundle.test.ts` `580` 行）
+- **封存回执与校验**：
+  - `self-check`：`exit 0`（`3.7s` / `4.0s`），`--version === fw-v0.5.4`，运行依赖严格仅为 `ajv`、`ajv-formats`、`yaml`
+  - `fixed-e2e`：`exit 0`（`924.5s`），45 份测试文件 **394 通过 / 0 失败 / 0 取消 / 1 默认跳过**（`real-cli-smoke`）
+  - 独立 QA 判定：`passed`（`request_id: 8b0e3946-bf15-412d-b90c-046f6b846522`，`SHA_MATCH / REQUEST_MATCH / SEAL_MATCH / RECEIPTS_ALL_ZERO` 全为 `true`）
+- **未验证边界（诚实披露）**：
+  - 本次调度宿主为 `fw-v0.5.3`，端到端真实 `claude` CLI 携带 `--add-dir` 读取 `>14 KB` 截断基线包的实跑验证将在全局 CLI 升至 `fw-v0.5.4` 后由下一单（`FW-0505`）实机复核；`real-cli-smoke` 仍为默认跳过。

@@ -4,6 +4,8 @@
 
 ## 当前实现与候选增量
 
+[`fw-v0.5.4` 方案](../plans/fw-v0.5.4.md)新增 `src/engine/qa-baseline.ts`（246 行），在独立 QA 阶段为大变更生成位于系统临时目录的只读隔离基线证据包（`candidate.diff`、`changed-files.txt`、`baseline/<relPath>` 与 `static_test_gate`），仅在非持久化只读 `test` 阶段通过 `--add-dir` 挂载（对 `.claude`、`CLAUDE.md`、`CLAUDE.local.md`、`AGENTS.md` 等指令目录/文件做路径段拦截，构建异常时经 `onDiagnostic` 脱敏写入运行转录与进度通知），并在发生截断时自动将 Orca Chat QA 降级到无头只读沙盒、64 KiB 裁剪末级先释出内联文件列表保基线索引，消除 `> 14 KB` Diff 截断导致的 QA `inconclusive` 死锁。
+
 [`fw-v0.5.3` 方案](../plans/fw-v0.5.3.md)将运行体检、进度和脱敏日志折叠收口到 `run-observability.ts`，Orca bridge 在主工作树挂载实时终端。工作树同步或删除只认已登记的受管次级工作树。原生流式适配器以首因触发早停并等待进程组回收。复验按计划和候选 SHA 在租约内计数并占位。已验真的必检失败可从 `ReadyForTest` 直接进入产品返修，复用既有返修预算。进入 `AwaitingMerge` 仍需同一候选在 `Testing` 通过独立 QA 与封印校验。
 
 截至 `bd5377c`，同一项目由总控发起、确定性引擎推进。GitLab 堆叠 MR 允许上游待合入时准备下游分支。它仍要按依赖核验合入顺序，队列的连续执行也不等于多个写入者同时抢单。
