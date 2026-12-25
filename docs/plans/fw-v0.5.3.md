@@ -119,8 +119,8 @@
      - 标题标注 `必检失败，直转自动返修`，正文中输出失败的 `fixed-*` 检查命令表，并明确标明独立 QA 为 `未执行（必检失败已直转返修）`；
      - `run-summary.md` 与 `runSnapshot` 同样区分“独立 QA 未执行（必检失败直转返修）”与“独立 QA 通过/未确认”，`verifySealedPass` 100% 不动。
 
-4. **既有 CLI 夹具精确兼容（吸收 P1-1）**：
-   - `tests/workflow-ux.test.ts` 第 292 行 `ci_fixed assertion failure reaches independent QA and routes to FixingProduct` 用例旨在测试旧版“必检失败进独立 QA 再路由返修”路径；在 `write_paths` 与 `test_diff_justification` 显式授权下，仅在该单一夹具配置显式加 `fast_fix_on_check_failure: false`，**原测试的全部断言 100% 保持不动**；默认快修全链路与修后独立 QA 由新增测试套件完整覆盖。
+4. **既有 CLI 夹具精确兼容（吸收 P1-1 与首轮回归核验）**：
+   - `tests/workflow-ux.test.ts` 第 292 行 `ci_fixed assertion failure reaches independent QA and routes to FixingProduct` 用例与 `tests/gitlab-board-and-automr.test.ts` 第 357 行 `GitLab delivery without mrIid...` 用例均旨在验证旧版“首轮必检失败进独立测试报告 Round 1 再路由返修”路径；在 `write_paths` 与 `test_diff_justification` 显式授权下，仅在这两处旧夹具配置显式加 `fast_fix_on_check_failure: false`（`harness()` 增加可选 `fastFixOnCheckFailure?: boolean` 仅由第 358 行传入 `false`），**两份测试的全部既有断言 100% 保持不动**；默认快修全链路与修后独立 QA 由新增测试套件完整覆盖。
 
 ---
 
@@ -131,6 +131,7 @@
   - `tests/external-project-binding.test.ts`（第 12 行与第 307 行版本字面量）
   - `tests/report-format-and-release.test.ts`（第 15、18、19、20 行版本字面量）
   - `tests/workflow-ux.test.ts`（仅 `ci_fixed` 夹具显式设 `fast_fix_on_check_failure: false`，不改任何断言）
+  - `tests/gitlab-board-and-automr.test.ts`（仅 `harness()` 增可选 `fastFixOnCheckFailure` 且第 358 行旧用例显式设 `false`，不改任何断言）
 - 交付候选合入签核后，由维护人同步 Layer A（`.agents/skills/project-orchestrator/SKILL.md`）、补全验收记录、打 `fw-v0.5.3` 标签、生成安装包并升级本机全局 CLI。
 
 ---
@@ -164,6 +165,7 @@
   - `tests/external-project-binding.test.ts`
   - `tests/report-format-and-release.test.ts`
   - `tests/workflow-ux.test.ts`
+  - `tests/gitlab-board-and-automr.test.ts`
   - `tests/v053-observability-fuses-fastfix.test.ts`（新增黑盒回归套件）
 - **严禁修改（`forbidden_paths`）**：
   - `.agents/`、`.claude/`、`.agent-runtime/`、`.workflow/`、`docs/plans/`、`src/engine/gates.ts`、`src/integrations/gitlab.ts`、`src/executors/`、`src/cli/role.ts`、`src/cli/project.ts`、`src/cli/migrate.ts`、`src/cli/init.ts`。
@@ -178,7 +180,7 @@
 | 编号 | 给定条件 | 执行动作 | 可观察的预期结果 |
 | --- | --- | --- | --- |
 | `BUILD` | 候选提交与锁定依赖 | `self-check` 执行 `npm run build`、校验 `fw-v0.5.3`（含 `package.json` 与 `package-lock.json` 双字段）与严格 3 项运行依赖 | 退出 `0`，零新增运行依赖，`agent-workflow --version` 输出 `fw-v0.5.3` |
-| `REGRESSION` | 同一候选独立 QA 工作树 | `fixed-e2e` 重建并以 `--test-concurrency=2` 执行全部 **44 份测试文件**（42 份根 `tests/*.test.ts` + 2 份 `examples/demo-receipt-app` 套件） | 零失败、零取消、仅保留既有 `real-cli-smoke` 1 项默认跳过；既有 3 份测试文件仅含批准清单内改动，无删测/跳测/弱化断言；新增套件全部通过 |
+| `REGRESSION` | 同一候选独立 QA 工作树 | `fixed-e2e` 重建并以 `--test-concurrency=2` 执行全部 **44 份测试文件**（42 份根 `tests/*.test.ts` + 2 份 `examples/demo-receipt-app` 套件） | 零失败、零取消、仅保留既有 `real-cli-smoke` 1 项默认跳过；既有 4 份测试文件仅含批准清单内改动，无删测/跳测/弱化断言；新增套件全部通过 |
 | `OBSERVABILITY` | 隔离项目夹具运行交付、`status`、`logs` 与 Orca `bridge` 模拟 | ① `run delivery` stderr 实时输出阶段/检查/心跳且 `stdout` 为纯 JSON，`AGENT_WORKFLOW_PROGRESS=0` 静默；② `status --run ID` 维持原 JSON，`status --run ID --summary` 展示准确 `stageStartedAt`/deadline（旧运行示 `未知`）、尾部样本 `[REDACTED]` 计数与 `reverify` 深度/次数；③ 非 follow `logs` stdout 首行不变，非 raw `-f` 运行头写 stderr 且跨批折叠连续 `[REDACTED]`，`--raw` 不变，非法旗标位置拒跑；④ 单设 `AGENT_WORKFLOW_ORCA_MODE=bridge` 启用观测，在固定检查前即于主树建 `Workflow · <planKey>` 终端、不建子树、不篡改主树名，且旧记录切换模式/主树同名分支/仅 `taskBranch` 均绝不 checkout/clean/rm 主树 | 全部可观测与主树防护断言通过，无凭据泄漏与残留定时器 |
 | `FUSES_AND_REDACTION` | 模拟 `claude` NDJSON 流、跨 chunk 超长 PEM、刷屏/停滞进程及并发 `reverify` 夹具 | ① 有界合法单行 JSON 含未闭合 `BEGIN PRIVATE KEY` 脱敏且不锁死后续 `result` 行，而超长非完整行与多行 `stderr` PEM 仍保持严格跨行脱敏；② 不可解析/`[REDACTED]`/`TRUNCATED_LINE` 刷屏触发 `[AW_STREAM_FLOOD]` 早停回收子进程树；③ 显式 `stage_stall_timeout_ms` 仅受有效结构化事件重置（不被 stderr 噪音推迟），超时报 `[AW_STAGE_STALL]`，未配不触发；④ `max_reverify` 取权威项目配置（不可被 `--override` 静默抬高），并发 `reverify` 受候选租约串行防绕过，超限报 `[AW_REVERIFY_LIMIT]`，仅 `--force-reverify` 跳过计数并保留全部原门禁 | 全部脱敏、早停与并发上限断言通过 |
 | `FAST_FIX_SAFETY` | 必检首轮失败 + 次轮全绿、预算耗尽、中断恢复、旧 `result.json` 干扰与 GitLab 发布夹具 | ① 默认配置下 `fixed-e2e` 首轮失败跳过 `actions.test`（调用 0 次），经 `ReadyForTest -> FixingProduct` 进入返修，忽略失配旧 `result.json` 读取本轮失败回执，修好全绿后必须过 `Testing` 独立 QA 才达 `AwaitingMerge`；② 预算耗尽时单次转移直接落盘 `Paused (budget)` 且不白跑 QA；③ 中断后 `ReadyForTest` 按原阶段恢复、`FixingProduct` 幂等补发 `onRework`，`publishDelivery` 归类 `stage:rework` 并含检查表与“独立 QA 未执行”标识；④ `fast_fix_on_check_failure: false` 或 `reverify` 保持进 `Testing`，绝无任何路径绕过 `Testing` 进入 `AwaitingMerge` | 全部快修、恢复、发布与安全不变量通过 |
