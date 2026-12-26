@@ -87,6 +87,12 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 - 用 `role show --plan-key KEY` 或 `role show --run ID` 核对当前分工、执行位置和来源。未启动任务可以离线使用 `role set` 设置指定角色字段。用户同时指定开发和返修时加 `--also-fix`。将“恢复本单默认”映射为 `role clear`。
 - 已有运行换 QA 模型、强度或测试位置时，先用 `role check --run ID --role qa`，按需附上拟用的 `--runtime`、`--model`、`--effort`、`--where`。预检只读，核对原角色、所选角色、身份和本地交接，模型访问、额度和 QA 结论需另行验证。拒绝时保留当前覆盖和运行状态。交接未完成或运行仍活跃时等待合适节点，切换前重新检查。
 - 预检和复验沿用原单的受信全局配置来源（原单显式使用 `--global` 时沿用同一文件），拒绝临时指定的授权文件。GitLab 新旧项目均以项目凭据属主和显式 `allowed_trigger_users` 授权，纯本地任务沿用系统用户名。共享凭据只证明对应账号，名单问题交维护人核对。[身份与恢复说明](../../references/gitlab-and-remote-ci.md#切换-qa-通道与复验)
-- 预检通过且获授权后，按需安全暂停，用 `role set --plan-key KEY --role qa` 写入对应字段，再用 `role show --plan-key KEY` 核对设置，确认交接与候选后用 `reverify --run ID` 发起新请求。原运行按原指纹和原 QA 续跑，存在未提交草稿时先按原配置处理。
+- 预检通过且获授权后，按需安全暂停，用 `role set --plan-key KEY --role qa` 写入对应字段，再用 `role show --plan-key KEY` 核对设置，确认交接与候选后用 `reverify --run ID` 发起新请求。只有仍持有交付归属的运行才能按原指纹和原 QA 续跑，存在未提交草稿时先按原配置处理。
 - 长期配置用 `role default` 预览，用户确认后加 `--apply`。由 Bot 管理临时任务配置。
 - 真实模型探测需单独授权。可用 `doctor --probe-qa` 单独探测，或在交付、单次派发和复验时加 `--probe-qa`，探测可能消耗额度。
+
+## 验收恢复与关联修复
+
+按原业务需求汇总返修。报告多余字段被拒时保留证据，原单仍有归属且配置和候选未变时，经授权用 `resume --run ID` 重新取得 QA。不要为格式问题建业务单或手改报告。换 QA 的 `reverify` 只验收，交接后以新运行为准。优先在原授权交付内返修，确需关联修复先核对能否合回。
+
+关联修复只合回直接父开发分支。用 `approve --merge --run CHILD --repair-of PARENT` 只读预检。核对父子、目标和提交，获本次授权并确认两分支及两 MR 无人并行修改，才可加 `--execute --confirm-exclusive VALUE`。无法确认就停。断线先对账，不重复合并、不改指主线。仅确认合回后，按授权用 `reverify --run PARENT --after-repair CHILD` 完整重验新提交。逐层使用新的运行 ID，原需求通过前不得部署。

@@ -17,6 +17,7 @@ import { GitLabHttpError, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertWorktreeCapability, recoverOwnedWorktree } from '../integrations/worktree.js';
 import { clearOrcaDraft, finalizeOrcaRun } from '../integrations/orca.js';
 import { reverify } from './reverify.js';
+import { linkedRepair } from './linked-repair.js';
 import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, requireQaProbe, resolveApprovedTask, resolveEffectiveTimeouts, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
 export function assertMergeExecuteOption(command: string | undefined, argv: string[]): void {
@@ -39,9 +40,21 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     commit: { type: 'string' }, to: { type: 'string' }, merge: { type: 'boolean' }, close: { type: 'boolean' }, execute: { type: 'boolean' },
     global: { type: 'string' }, override: { type: 'string' }, 'probe-qa': { type: 'boolean' }, 'redline-reviewed': { type: 'boolean' },
     summary: { type: 'boolean' }, 'force-reverify': { type: 'boolean' },
+    'repair-of': { type: 'string' }, 'after-repair': { type: 'string' }, 'confirm-exclusive': { type: 'string' },
   } });
   const repo = await realpath(resolve(values.project ?? '.')), store = new FileStateStore(repo);
   const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override };
+  if (values['repair-of'] !== undefined || values['after-repair'] !== undefined || values['confirm-exclusive'] !== undefined) {
+    const verify = command === 'reverify';
+    const valid = new Set(['run', 'global', 'project', ...(verify ? ['after-repair'] : ['merge', 'execute', 'repair-of', 'confirm-exclusive'])]);
+    if (!values.run || Object.keys(values).some(k => !valid.has(k)) ||
+        (verify ? !values['after-repair'] : command !== 'approve' || !values.merge || !values['repair-of'] ||
+          Boolean(values.execute) !== (values['confirm-exclusive'] !== undefined))) {
+      throw new Error('Use approve --merge --run CHILD --repair-of PARENT [--execute --confirm-exclusive VALUE] or reverify --run PARENT --after-repair CHILD');
+    }
+    return verify ? linkedRepair(opts, values.run, values['after-repair']!, 'verify') :
+      linkedRepair(opts, values['repair-of']!, values.run, values.execute ? 'execute' : 'preview', values['confirm-exclusive']);
+  }
   const configured = () => loadConfig({ ...opts, runId: values.run, planKey: values['plan-key'] });
   if (values['probe-qa'] && !['dispatch', 'reverify'].includes(command)) {
     throw new Error('--probe-qa is supported by dispatch --once and reverify');
@@ -216,6 +229,16 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       const finalTarget = config.gitlab?.target_branch ?? saved.recipe.finalTargetBranch ?? route?.final_target_branch ??
         saved.recipe.targetBranch ?? route?.target_branch;
       if (mr && (!finalTarget || !mr.targetBranch)) throw new Error('Missing GitLab MR target branch');
+      if (gitlab && entry) {
+        const owner = await gitlab.deliveryOwner(entry.id);
+        if ((owner && owner.runId !== runId) || (route?.request_id &&
+            ![runId, state.requestId].includes(route.request_id))) throw new Error('Superseded GitLab QA owner or request');
+        const originalTarget = saved.recipe.targetBranch ?? route?.target_branch;
+        if (originalTarget !== finalTarget && (!originalTarget || !entry.task.depends_on.length ||
+            !(await gitlab.assertDependenciesMerged(planKey)).includes(originalTarget))) {
+          throw new Error('The GitLab MR does not target the intended branch. For a linked repair use --repair-of PARENT.');
+        }
+      }
       if ((route?.mr_iid && route.mr_iid !== mrIid) || (route?.passed_qa_sha && route.passed_qa_sha !== state.passedQaSha) ||
           (route?.candidate_sha && route.candidate_sha !== state.candidateSha)) {
         throw new Error('GitLab handoff no longer matches the approved candidate');

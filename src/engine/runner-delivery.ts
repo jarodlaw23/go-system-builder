@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { redactText, environmentSecrets, isSensitiveKey } from '../adapters/process-tree.js';
 import { validateBuildChecks, validateContract } from '../contracts/validator.js';
@@ -81,7 +82,7 @@ export interface DeliveryInput extends ReverifyLineage {
   runId?: string; candidateSha?: string; developer?: AgentIdentity; allowedFiles?: readonly string[];
   signal?: AbortSignal; requestId?: string; configHash?: string; recipe?: object; backend?: TaskBackend;
   resumeStage?: PauseSource | 'ReadyForDev'; recoverUnstarted?: boolean;
-  overrideSnapshot?: Record<string, unknown>; reverify?: boolean;
+  overrideSnapshot?: Record<string, unknown>; reverify?: boolean; repairHosts?: readonly string[];
   fastFixOnCheckFailure?: boolean;
   redlineReviewed?: boolean;
 }
@@ -153,7 +154,7 @@ export function deliveryClientId(requestId: string, stage: string, command: stri
 
 // A repair's gateBase covers only the last edit. Recompute against the locked task
 // baseline on every attempt, including a replay of a previously sealed QA report.
-async function candidateChecks(input: DeliveryInput, base: string, candidate: string) {
+async function candidateChecks(input: Pick<DeliveryInput, 'repo' | 'buildChecks' | 'fixedCheckCommands' | 'supplementCommands'>, base: string, candidate: string) {
   const fixed = input.fixedCheckCommands ?? [];
   const supplements = input.supplementCommands;
   const builds = new Set<string>();
@@ -174,7 +175,8 @@ async function candidateChecks(input: DeliveryInput, base: string, candidate: st
 // Bind both new and legacy seals to the command that produced the receipt, even when
 // older seal entries only recorded the producer. Never infer commands from QA text.
 async function verifiedProofs(
-  ctx: DeliveryContext, store: FileStateStore, input: Pick<DeliveryInput, 'fixedCheckCommands' | 'supplementCommands'>, seal: ProofSeal,
+  ctx: Pick<DeliveryContext, 'runId' | 'candidateSha' | 'requestId'>, store: FileStateStore,
+  input: Pick<DeliveryInput, 'fixedCheckCommands' | 'supplementCommands'>, seal: ProofSeal,
   expectedRefSha: string | undefined, expectedBuildId: string,
 ): Promise<Map<string, IssuedProof>> {
   const verified = new Map<string, IssuedProof>();
@@ -329,6 +331,25 @@ export async function checkDeliveryIdentity(ctx: DeliveryContext, buildId: strin
 type SnapshotBinding = { planKey: string; gitlabIssue?: string | null; mrIid?: number };
 type SnapshotState = Pick<DeliveryState, 'runId' | 'candidateSha' | 'requestId' | 'qa' | 'passedQaSha' | 'stage' |
   'paused_from_stage' | 'pause_reason'>;
+// A linked merge transfers code between two tasks. Recheck the issued receipts as
+// well as the report seal without creating an evidence directory in preflight.
+export async function checkRepairEvidence(repo: string, store: FileStateStore, state: DeliveryState,
+  input: Pick<DeliveryInput, 'task' | 'expectedBuildId' | 'buildChecks' | 'fixedCheckCommands' | 'supplementCommands'> &
+    { base: string }, expectedRefSha?: string) {
+  const pass = await verifySealedPass(store, state);
+  if (!pass.ok || !pass.seal || !state.requestId) throw new Error('Missing or mismatched repair QA seal');
+  const { runId, requestId, candidateSha } = state;
+  const commands = await candidateChecks({ ...input, repo }, input.base, candidateSha);
+  const proofs = await verifiedProofs({ runId, requestId, candidateSha }, store, commands, pass.seal, expectedRefSha, input.expectedBuildId);
+  const criteria = input.task.acceptance ?? [];
+  await assertPassingDeliveryEvidence(pass.result, {
+    candidateSha, requestId, expectedBuildId: input.expectedBuildId,
+    requiredAcceptanceIds: criteria.filter(ac => ac.required).map(ac => ac.id),
+    evidenceRoot: resolve(repo, '.agent-runtime', 'runs', runId),
+  }, proofs, new Map(criteria.filter(ac => ac.command).map(ac => [ac.id, ac.command!])), commands.fixedCheckCommands);
+  return pass.seal.digest;
+}
+
 type PreloadedQaArtifacts = { raw?: string | null; sealRaw?: string | null };
 
 export interface SealedPassCheck {
@@ -840,7 +861,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       if (!state.requestId) throw new Error('Missing persisted TestRequest');
       if (!resumingQa) {
         if (state.stage !== 'SelfChecking') await mark('SelfChecking');
-        if (!input.reverify) {
+        if (!input.reverify || input.repairHosts?.length) {
           const clientId = deliveryClientId(state.requestId, 'SelfChecking', input.selfCheckCommand);
           try {
             const ctx = context(cwd);

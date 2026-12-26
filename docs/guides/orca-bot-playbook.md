@@ -18,7 +18,7 @@
 3. **一需求一独立会话**：
    - 每个独立业务功能或专项修复建议在 Bot 下新开一个 Chat 会话；`Home` 会话留作跨任务总控看板（查询进度、汇总批次环境验收）。
 
-已登记仓外项目的 Bot 按自定义区指定的主检出运行 `agent-workflow project show --project DIR --orca-bot NAME`。报告列出安装版本、配置来源、受管规则和 Skill 遮蔽项。Bot 托管块与当前安装包匹配时显示 `current`，旧版显示 `outdated`。升级到 `fw-v0.5.6` 后，现有 Bot 需另行运行 `agent-workflow setup --orca-bot NAME` 刷新托管块，才能读取新版 QA 切换步骤。损坏标记退出 1，先检查自定义区和标记，再授权刷新。给业务仓接入私有配置时，`project bind` 先预览，确认后才加 `--apply`。[仓外绑定操作参考](advanced-reference.md#external-project)
+已登记仓外项目的 Bot 按自定义区指定的主检出运行 `agent-workflow project show --project DIR --orca-bot NAME`。报告列出安装版本、配置来源、受管规则和 Skill 遮蔽项。Bot 托管块与当前安装包匹配时显示 `current`，旧版显示 `outdated`。升级到 `fw-v0.5.7` 后，现有 Bot 需另行运行 `agent-workflow setup --orca-bot NAME` 刷新托管块，才能读取新版 QA 切换步骤。损坏标记退出 1，先检查自定义区和标记，再授权刷新。给业务仓接入私有配置时，`project bind` 先预览，确认后才加 `--apply`。[仓外绑定操作参考](advanced-reference.md#external-project)
 
 ---
 
@@ -74,7 +74,7 @@ Bot 锁设计 SHA → 建单 → 自动调度隔离开发 + 自测 + 独立只�
 | 撤销这单的临时调整，恢复项目默认 | “这单恢复项目默认模型配置” | `role clear --plan-key KEY` |
 | 永久修改本项目的默认角色模型 | “以后这个项目的 QA 默认都改成 claude-b，先给我预览一下” | 先 `role default` 预览 diff，你确认后加 `--apply` 落盘 |
 
-预检报告原 QA、拟用 QA、测试位置、权限和交接状态。拒绝或仍需等待时，Bot 保留当前角色和运行状态，交接后在切换前再查。GitLab 项目按受信项目配置中的凭据属主和显式 `allowed_trigger_users` 验证，纯本地项目沿用本机系统用户名。共享凭据对应共享账号。Bot 使用原单的受信全局来源，旧项目名单由维护人核对。原运行按原配置指纹核对后用原 QA `resume`。正式复验重新检查权限并生成新请求，保留原候选、MR 和旧证据。 [完整预检、权限和恢复步骤](advanced-reference.md#qa-switch-preflight)
+预检报告原 QA、拟用 QA、测试位置、权限和交接状态。拒绝或仍需等待时，Bot 保留当前角色和运行状态，交接后在切换前再查。GitLab 项目按受信项目配置中的凭据属主和显式 `allowed_trigger_users` 验证，纯本地项目沿用本机系统用户名。共享凭据对应共享账号。Bot 使用原单的受信全局来源，旧项目名单由维护人核对。原运行仍持有交付归属时，核对原配置指纹后用原 QA `resume`。正式复验重新检查权限并生成新请求，保留原候选、MR 和旧证据。 [完整预检、权限和恢复步骤](advanced-reference.md#qa-switch-preflight)
 
 ---
 
@@ -123,3 +123,9 @@ Bot 锁设计 SHA → 建单 → 自动调度隔离开发 + 自测 + 独立只�
 2. **绝不擅自合并 MR 或发布上线**：MR 合入、本单源分支清理和环境关单遵循上文授权。删除非本单分支和发布上线须获你的明确授权。
 3. **绝不擅自建后台定时任务**：未经你明确要求，不会创建任何 `orca automations` 轮询或定时任务。
 4. **绝不回显或持久化密钥**：Token 与 API Key 永不打印、不进 Git、不写入 `MEMORY.md`。
+
+## 验收恢复与关联修复
+
+按原业务需求汇总返修。报告多余字段被拒时保留证据，原单仍有归属且配置和候选未变时，经授权用 `resume --run ID` 重新取得 QA。不要为格式问题建业务单或手改报告。换 QA 的 `reverify` 只验收，交接后以新运行为准。优先在原授权交付内返修，确需关联修复先核对能否合回。
+
+关联修复只合回直接父开发分支。用 `approve --merge --run CHILD --repair-of PARENT` 只读预检。核对父子、目标和提交，获本次授权并确认两分支及两 MR 无人并行修改，才可加 `--execute --confirm-exclusive VALUE`。无法确认就停。断线先对账，不重复合并、不改指主线。仅确认合回后，按授权用 `reverify --run PARENT --after-repair CHILD` 完整重验新提交。逐层使用新的运行 ID，原需求通过前不得部署。

@@ -251,7 +251,7 @@ agent-workflow role check --run ID --role qa --runtime claude-b --model sonnet -
 3. 预检拒绝时保留原运行和角色设置。尚未交接或原运行仍活跃时，等待合适节点并在切换前重新预检。配置、凭据或名单错误由维护人核对受信全局文件、项目文件或仓外绑定。Bot 只使用启动原单时的受信来源。临时任务覆盖或 `--override` 无权替换 GitLab API、项目、凭据来源或授权策略。旧运行未保存全局文件身份，同一后端上的管理员配置调整由团队管理。
 4. 预检通过且获得授权后，按需安全暂停，再用 `role set --plan-key KEY --role qa` 写入拟选字段，用 `role show --plan-key KEY` 核对任务配置及交接，再执行 `reverify --run ID`。正式执行持锁重查身份、预算、最新审批、服务端交接、MR 当前头及归属。草稿未处理或候选失效时暂停换通道。成功后新 run 和请求复用同一候选及 MR，重跑必检和独立 QA，旧运行与证据保留。
 
-旧 GitLab 项目若只登记过本机用户名，由维护人按实际凭据属主纠正授权，避免在业务运行中临时增删名单。使用原 QA `resume`、合前确认或降版后恢复，都要求原配置与运行指纹一致。授权变更后按新配置复验，并保持该配置至新运行收尾，按各自运行引用新旧证据。
+旧 GitLab 项目若只登记过本机用户名，由维护人按实际凭据属主纠正授权，避免在业务运行中临时增删名单。使用原 QA `resume`、合前确认或降版后恢复，都要求原配置与运行指纹一致，GitLab 还要求运行仍持有交付归属。授权变更后按新配置复验，并保持该配置至新运行收尾，按各自运行引用新旧证据。
 
 #### SSH 直连
 
@@ -399,3 +399,31 @@ build_checks:
 - [架构蓝图](../architecture/framework-blueprint.md) · [ADR-001 核心决策](../decisions/ADR-001-core-decisions.md) · [ADR-002 交互与运行期演进](../decisions/ADR-002-ux-and-runtime-evolutions.md) · [ADR-003 `v0.5.0` 架构治理](../decisions/ADR-003-v05-architecture-and-governance.md)
 - [能力与实测矩阵](../plans/archive/capability-matrix.md) · [现行执行计划](../plans/archive/active-v0-execution-plan.md)
 - [v3.0 原始终审版](../plans/archive/2026-12-06-final-execution-plan-v3.md) · [历史讨论稿](../plans/archive/) · 旧版基线保留于 Git 历史标签/提交 `upstream-v0.3.2-workflow`（`0bea691`）。
+
+<a id="qa-report-recovery"></a>
+
+## QA 报告恢复
+
+模型可以更换。框架只接受本次请求的结论。检查路线 `route` 和上下文编号 `session_id` 只供模型读取。框架只在顶层值与本轮下发内容完全相同，且原始请求、候选、构建完全匹配时去掉回显。该路径不做近似纠错。日志仅记下移除的字段名。其他额外字段、缺项和无效证据仍会阻止验收。
+
+1. 报告拒收时先查 `status --run ID --summary` 和本轮证据。没有正式报告和封印不能声称通过。任务仍由该运行持有，候选、原配置及授权仍有效时，用 `resume --run ID` 重新取得独立 QA。已完成且固定了脚本版本的 GitLab CI 作业会按同一请求核对，任何不符都应先调查。用日志补写报告或修改回执会破坏验收。
+2. 换模型或变更验证脚本后，先做 `role check --run ID --role qa`。需要重新验收时，经授权用 `reverify --run ID` 对同候选发起新请求，重新执行必检和 QA。以最新运行 ID 为准。GitLab 交接后旧运行失去归属。只验收请求无改代码权限。
+3. 发现真实缺陷时，优先在原授权交付内返修。只验收请求需要另行确定返修路径。先确认是否确需独立修复、能否合回，再建单。不要为报告格式或授权问题另开业务单。由原业务需求汇总进度。
+
+<a id="linked-repair"></a>
+
+## 关联修复合回
+
+`CHILD` 是已通过验收的直接修复运行，`PARENT` 是仍在验收节点暂停的原运行。使用同一受信调度端及原全局配置。修复必须以原开发分支当前候选为基线并以该分支为目标，使用框架生成的分支。两单均需本地已批准记录和当前归属。仅支持同一项目的直接 bug_fix，普通堆叠交付沿用依赖顺序。脚本版本、证据或配置漂移先重新验收修复候选。
+
+```sh
+agent-workflow approve --merge --run CHILD --repair-of PARENT
+# 项目负责人授权本次合回、确认两分支和两个 MR 无并行修改后，使用预检给出的五分钟确认值
+agent-workflow approve --merge --run CHILD --repair-of PARENT --execute --confirm-exclusive VALUE
+# 仅在确认已合回后执行，下面会启动完整必检和独立 QA
+agent-workflow reverify --run PARENT --after-repair CHILD
+```
+
+GitLab 合并请求只传入验过的源提交条件，无法阻止另一人在最后瞬间改目标。预检、执行前后都会复核。不能确认独占时只预检，确认值不能替代项目授权。当前 GitLab 账号须在受信名单中且具有 GitLab 实际合并权限。禁用自动合并的项目不能通过本入口执行。
+
+遇到断线先对账。重新预检显示 `reconcile_only` 时，同一执行命令只确认已有合并，不再发送合并。若远端仍未合并，停下交维护人处理。合回记录在原调度端的修复运行下，保留该目录和支持此版本的 CLI。修复单 `stage:repair-landed` 表示已放回父开发分支，原需求仍待重新验收，不得部署。重复执行重验命令会返回已启动的运行，暂停时查其状态后按原配置续跑。多级修复从最内层开始，每一级拿到新的通过运行后才可成为下一次的 CHILD。合主线仍需正常合前审批。

@@ -31,7 +31,7 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本源码版本为 `fw-v0.5.6`（[FW-0506 QA 切换预检](docs/plans/fw-v0.5.6.md) · [FW-0505 原型范式](docs/plans/fw-v0.5.5.md) · [FW-0504 只读基线包](docs/plans/fw-v0.5.4.md) · [FW-0503 可观测与熔断](docs/plans/fw-v0.5.3.md) · [ADR-003 架构治理](docs/decisions/ADR-003-v05-architecture-and-governance.md)）。Orca 开发与返修会话在超时、异常降级或运行暂停时先将未提交改动快照保存至 `refs/agent-workflow/drafts/<runId>` 再回滚工作树并清理复用记录，无头回退与 Orca 共用同一阶段超时预算。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本源码版本为 `fw-v0.5.7`（[FW-0507 QA 报告与关联修复](docs/plans/fw-v0.5.7.md) · [FW-0506 QA 切换预检](docs/plans/fw-v0.5.6.md) · [FW-0505 原型范式](docs/plans/fw-v0.5.5.md) · [FW-0504 只读基线包](docs/plans/fw-v0.5.4.md) · [FW-0503 可观测与熔断](docs/plans/fw-v0.5.3.md) · [ADR-003 架构治理](docs/decisions/ADR-003-v05-architecture-and-governance.md)）。Orca 开发与返修会话在超时、异常降级或运行暂停时先将未提交改动快照保存至 `refs/agent-workflow/drafts/<runId>` 再回滚工作树并清理复用记录，无头回退与 Orca 共用同一阶段超时预算。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
 
 ```bash
 which agent-workflow
@@ -144,7 +144,9 @@ agent-workflow run delivery --project . --plan-key KEY --probe-qa
 
 使用 `--probe-qa` 前由用户授权模型调用。选择此探测时，探测通过后再启动交付。
 
-已有运行要换 QA 模型或测试位置时，先执行 `agent-workflow role check --run ID --role qa --where team-qa-ci`，按需传入拟用的 `--runtime`、`--model` 或 `--effort`。预检只读检查身份、角色和本地交接，保留原运行和复验次数。预检拒绝或提示等待时保留当前设置，待交接后再查。预检通过并获授权后，按需安全暂停，设置并核对任务级覆盖，再用 `reverify --run ID` 复验同一候选。原运行按原配置核对指纹后可用原 QA 续跑。
+已有运行要换 QA 模型或测试位置时，先执行 `agent-workflow role check --run ID --role qa --where team-qa-ci`，按需传入拟用的 `--runtime`、`--model` 或 `--effort`。预检只读检查身份、角色和本地交接，保留原运行和复验次数。预检拒绝或提示等待时保留当前设置，待交接后再查。预检通过并获授权后，按需安全暂停，设置并核对任务级覆盖，再用 `reverify --run ID` 复验同一候选。只有仍持有交付归属且原配置指纹一致的运行才能按原 QA 续跑。GitLab 复验交接成功后，后续操作使用新的运行 ID。
+
+最终 QA 报告只填报告模板字段。收到原样回传的 `route` 或 `session_id` 时，框架仅在两项与本次实际输入完全一致且请求、候选、构建身份正确时忽略所带的顶层回显，再执行完整验收。若收到格式拒绝或证据缺失，按原请求和配置核对恢复条件。[QA 报告拒收和证据恢复](docs/guides/advanced-reference.md#qa-report-recovery)
 
 新旧 GitLab 项目均须在受信配置的 `allowed_trigger_users` 中显式登记项目 GitLab 凭据属主的用户名。共享凭据只证明其对应账号。纯本地项目仍按本机系统用户名校验。现有 Bot 须刷新托管块后方可使用新版指导。 [身份、配置与恢复步骤](docs/guides/advanced-reference.md#qa-switch-preflight) · [Bot 托管块刷新](docs/guides/orca-bot-playbook.md)
 
@@ -159,6 +161,8 @@ agent-workflow run delivery --project . --plan-key KEY --probe-qa
 ### 交接与环境验收
 
 换工作区时，请 Bot 按原计划或 MR 的[交接快照](docs/guides/advanced-reference.md#handoff-snapshot)核对当前提交和独立 QA。启用 `post_merge_stage` 后，即使本地运行已结束，GitLab 任务仍待环境验收。可直接说“按这次部署的实际版本和实测结果整理一份批次记录，列出能关单的任务，等我确认”。见[批次示例与可选的部署作业核对](docs/guides/advanced-reference.md#deployment-evidence)。
+
+GitLab 关联修复只合回直接父单的开发分支。先用 `approve --merge --run CHILD --repair-of PARENT` 做只读预检。获本次执行授权并确认两条开发分支和两个 MR 可独占后，才加 `--execute --confirm-exclusive VALUE`。合回核实后用 `reverify --run PARENT --after-repair CHILD` 对原单的实际落地提交发起新验收。按原需求汇总，记录合回和父单新验收各自的结果。[关联修复权限、对账和复验](docs/guides/advanced-reference.md#linked-repair)
 
 ### 分别指定开发、验收和返修
 
@@ -223,6 +227,7 @@ qa: { runtime: review, model: review-model, effort: medium }
   2. 多任务默认单轨串行排队。可采用仅作用于本机仓库的无害 Git 传输参数。
   3. 开发集成分支的 MR 已走完交付工作流、必检和独立 QA 均通过、候选与已验 SHA 一致且未触发红灯时，按依赖顺序用 `agent-workflow approve --merge --execute --run ID` 原子合并并按配置清理本单源分支。使用引擎入口，禁止手写合并脚本。若 `gitlab.auto_merge: false`，沿用人工合入后的收尾流程。
   4. 无数据库 SQL 迁移或环境配置变更的常规批次，已获合后验证或批次授权时，自动推进测试验证环境实测，凭验收记录执行 `agent-workflow gitlab close` 并汇总汇报。
+- **关联修复逐次授权**。建单前核对合回条件。只读预检后由总控协调独占安排，执行须单独获准；合回之后核实落地提交，再申请原单重验。普通授权内修复优先沿用原交付返修。
 - **黄灯可原地续跑**。仅因漏填 `test_diff_justification` 或漏列 1～2 个同契约测试文件而暂停时，总控先逐文件只读检查差异，确认符合已批准设计，无删除或替换测试、无新增 `skip`、`only` 或 `t.Skip`，无弱化断言，也不涉及金额、权限、租户、并发或迁移的高风险断言。仅补齐说明或增补遗漏路径，注明“总控按已批准设计复核，交独立 QA 二次校验”，再执行 `agent-workflow resume --run ID --redline-reviewed` 重新过完整静态门禁，最终合并汇报用一句话说明。
   - 若仅因建单漏配一条已有白名单检查命令而使 QA 判为 `inconclusive`，补齐该命令及对应 AC，复用原候选 SHA 重跑验收，并在合并汇报中用一句话说明。
 - **红灯停下请示**。删除或替换测试、新增跳测或聚焦、疑似弱化断言或无法确认影响、高风险核心断言偏离、新需求首次定稿、变更业务口径、功能交互、接口契约或架构、出现 `design_defect`、新增或修改数据库表结构（SQL 迁移）、外部依赖或部署环境配置、未经授权合并生产或发布分支、改受保护分支（绿灯范围内已确认的纯设计文档除外）、删除非本单分支、发布生产环境、使用未授权的付费模型或返修预算耗尽，均须人工决定。
@@ -264,6 +269,7 @@ qa: { runtime: review, model: review-model, effort: medium }
 | 实时查看脱敏运行日志 | `agent-workflow logs --run RUN_ID -f` |
 | 暂停 / 插话纠偏 / 续跑 | `agent-workflow pause --run RUN_ID` → `steer --run RUN_ID --message TEXT` → `resume --run RUN_ID` |
 | 取消运行或合前确认 | `agent-workflow cancel --run RUN_ID` / `agent-workflow approve --merge [--execute] --run RUN_ID` |
+| 关联修复合回预检 / 合回后重验原单 | `agent-workflow approve --merge --run CHILD --repair-of PARENT` / `agent-workflow reverify --run PARENT --after-repair CHILD` |
 | 已配置环境验收的项目获授权后逐单关闭 | `agent-workflow gitlab close --plan-key KEY --evidence FILE` |
 
 ---

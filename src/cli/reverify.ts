@@ -40,7 +40,7 @@ export async function reverifyAuthority(opts: AuthorityOptions) {
   return authority;
 }
 
-async function authorizeReverify(repo: string, original: OriginalRun, authority: Loaded, effective: Loaded['config']): Promise<Authorization> {
+export async function authorizeReverify(repo: string, original: OriginalRun, authority: Loaded, effective: Loaded['config']): Promise<Authorization> {
   const { config } = authority, { recipe } = original.saved;
   const gitlabRun = recipe.gitlabIssue != null;
   if (gitlabRun !== Boolean(config.gitlab) || gitlabRun !== Boolean(effective.gitlab)) {
@@ -139,6 +139,13 @@ async function readCandidateHandoff(repo: string, original: OriginalRun, raw: st
 const handoffFiles = ({ state, store }: OriginalRun) => Promise.all([
   store.readArtifact(state.runId, 'handoff.json'), store.readArtifact(state.runId, 'delivery-input.json'),
 ]);
+
+export async function requireRepairHandoff(repo: string, original: OriginalRun) {
+  await checkRetainedDraft(repo, original, true);
+  const [raw, manifest] = await handoffFiles(original);
+  if (!raw || !manifest) throw new Error(missingHandoff);
+  return readCandidateHandoff(repo, original, raw, manifest);
+}
 
 async function readBudget({ store, state, saved }: OriginalRun, limit: number) {
   const { usedAttempts, damagedRunIds } = await countReverifyAttempts(store, saved.recipe.planKey, state.candidateSha);
@@ -254,8 +261,8 @@ export async function reverify(opts: AuthorityOptions & { overridePath?: string 
   });
 }
 
-async function reserveReverify(repo: string, original: OriginalRun, nextRunId: string, limit: number, force: boolean,
-  beforeReserve?: () => Promise<void>) {
+export async function reserveReverify(repo: string, original: OriginalRun, nextRunId: string, limit: number, force: boolean,
+  beforeReserve?: () => Promise<void>, recoverReservation = false) {
   const { store, state, saved } = original;
   const { planKey } = saved.recipe, { candidateSha, runId } = state;
   const id = 'reverify-' + createHash('sha256').update(JSON.stringify([planKey, candidateSha])).digest('hex').slice(0, 32);
@@ -263,6 +270,17 @@ async function reserveReverify(repo: string, original: OriginalRun, nextRunId: s
   for (;;) {
     try {
       return await withLease(repo, id, async lease => {
+        if (recoverReservation) {
+          const raw = await store.readArtifact(nextRunId, 'reverify-reservation.json');
+          if (raw) {
+            const saved = JSON.parse(raw);
+            if (saved.planKey !== planKey || saved.candidateSha !== candidateSha || saved.reverifyFromRunId !== runId ||
+                !Number.isSafeInteger(saved.reverifyDepth) || !Number.isSafeInteger(saved.reverifyAttempts) ||
+                saved.reverifyAttempts < 1 || saved.reverifyAttempts > limit) throw new Error('Invalid linked QA reservation');
+            await beforeReserve?.();
+            return { reverifyFromRunId: runId, reverifyDepth: saved.reverifyDepth, reverifyAttempts: saved.reverifyAttempts };
+          }
+        }
         const budget = await readBudget(original, limit);
         requireBudget(budget, force);
         // Check the current budget before probing, and charge only after a successful probe and handoff recheck.

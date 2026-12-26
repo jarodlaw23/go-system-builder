@@ -32,6 +32,7 @@ async function harness(t: TestContext, options: {
   offlineDuringFix?: boolean; preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean; stackOnReadyMerge?: boolean;
   removeSourceBranch?: boolean; autoMerge?: boolean; beforeMerge?: () => number | void;
   fastFixOnCheckFailure?: boolean;
+  linked?: { protect?: boolean; mergeCommit?: boolean; wrongProject?: boolean; uncertain?: boolean; interrupt?: string };
   deployment?: { job: Record<string, unknown>; ancestors: string[] };
 } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'gitlab-automr-')));
@@ -75,6 +76,10 @@ async function harness(t: TestContext, options: {
     const route = new URL(req.url!, 'http://127.0.0.1');
     requests.push(`${req.method} ${route.pathname}`);
     const prefix = '/api/v4/projects/team%2Fdemo/';
+    if (options.linked && route.pathname === prefix.slice(0, -1) && req.method === 'GET') {
+      res.writeHead(200).end(JSON.stringify({ id: 12, default_branch: 'feature/test6' }));
+      return;
+    }
     if (route.pathname === '/api/v4/user' && req.method === 'GET' && !options.userUnavailable) {
       const authenticated = req.headers['private-token'] === fixtureToken;
       userRequests.push(authenticated);
@@ -90,6 +95,11 @@ async function harness(t: TestContext, options: {
     const json = (data: unknown) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
     const method = req.method;
     if (method !== 'GET') writes.push(path);
+    if (options.linked && path.startsWith('repository/branches/') && method === 'GET') {
+      const name = decodeURIComponent(path.slice('repository/branches/'.length));
+      const id = git('--git-dir', remoteDir, 'rev-parse', 'refs/heads/' + name);
+      return json({ name, protected: !!options.linked.protect, default: false, commit: { id } });
+    }
 
     const screenshot = /^jobs\/(\d+)\/artifacts\/workflow\/screenshots\.txt$/.exec(path);
     if (screenshot && method === 'GET') {
@@ -218,6 +228,14 @@ async function harness(t: TestContext, options: {
       mr.sha = head;
       mr.state = 'merged';
       mr.merge_commit_sha = head;
+      if (options.linked) {
+        const target = 'refs/heads/' + mr.target_branch;
+        const prev = git('--git-dir', remoteDir, 'rev-parse', target);
+        if (options.linked.mergeCommit) mr.merge_commit_sha = git('--git-dir', remoteDir, ...gitAuthor, 'commit-tree',
+          head + '^{tree}', '-p', prev, '-p', head, '-m', 'Synthetic merge');
+        git('--git-dir', remoteDir, 'update-ref', target, mr.merge_commit_sha, prev);
+        if (options.linked.uncertain) return res.writeHead(503).end();
+      }
       mr.remove_source_branch = Boolean(input.should_remove_source_branch);
       if (mr.remove_source_branch) git('--git-dir', remoteDir, 'update-ref', '-d', sourceRef);
       return json(mr);
@@ -236,7 +254,8 @@ async function harness(t: TestContext, options: {
         return json(mr);
       }
       const head = mr.sha ?? execFileSync('git', ['--git-dir', remoteDir, 'rev-parse', `refs/heads/${mr.source_branch}`], { encoding: 'utf8' }).trim();
-      return json({ ...mr, sha: head, diff_refs: { head_sha: head } });
+      return json({ ...mr, sha: head, diff_refs: { head_sha: head },
+        ...(options.linked ? { source_project_id: options.linked.wrongProject ? 13 : 12, target_project_id: 12 } : {}) });
     }
     res.writeHead(404).end();
   });
@@ -321,7 +340,8 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
 
   const runCli = async (...args: string[]) => {
     try {
-      const { stdout, stderr } = await exec(process.execPath, [cli, ...args, '--project', repo, '--global', configPath], {
+      const hook = options.linked?.interrupt ? ['--import', options.linked.interrupt] : [];
+      const { stdout, stderr } = await exec(process.execPath, [...hook, cli, ...args, '--project', repo, '--global', configPath], {
         cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, AGENT_WORKFLOW_ORCA: '0',
           WORKFLOW_AUTOMR_TOKEN: options.credential?.absent ? undefined : fixtureToken },
       });
@@ -1740,4 +1760,144 @@ test('GitLab QA switch rejects OS fallback and protected configuration substitut
   assert.deepEqual(await snapshotGitLabRuntime(h.repo), before);
   assert.equal((await new GitLabTaskBackend(h.repo, h.gitlab).deliveryOwner('1'))?.runId, original.runId);
   assert.deepEqual(h.issues[0], originalIssue);
+});
+
+test('linked repair merges only into its direct parent, then verifies each new head on the original MR', async t => {
+  const linked = { protect: false, mergeCommit: false, wrongProject: false, uncertain: false, interrupt: '' };
+  const h = await harness(t, { linked, postMergeStage: 'stage:verify-staging' });
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  const store = new FileStateStore(h.repo);
+  const cfg = JSON.parse(await readFile(h.configPath, 'utf8'));
+  const script = cfg.runtimes.codex.node_script_path;
+  const fixture = await readFile(script, 'utf8');
+  await writeFile(script, fixture.replace("writeFileSync('src/app.txt', val);",
+    "writeFileSync('src/app.txt', prompt.task.plan_key === 'LEAF' ? 'ok final' : prompt.task.plan_key);"));
+  const deliver = async (key: string, parent?: DeliveryState) => {
+    await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [{
+      plan_key: key, title: key, depth: parent ? 'bug_fix' : 'feature', risks: [], depends_on: [],
+      write_paths: ['src/app.txt'], acceptance: [{ id: 'AC-1', description: 'Check app output', required: true }],
+    }]);
+    const target = h.mrs.at(-1)?.source_branch ?? h.gitlab.target_branch;
+    await writeFile(join(h.repo, '.workflow', 'delivery.json'), JSON.stringify({
+      planKey: key, developProfile: 'dev', testProfile: 'qa', baseBranch: target, targetBranch: target,
+      baseSha: parent?.candidateSha ?? h.baseSha, selfCheckCommand: 'self', fixedCheckCommands: ['e2e'], supplementCommands: [],
+    }));
+    const ret = await h.runCli('run', 'delivery');
+    assert.ok(ret.stdout.startsWith('{'), ret.stderr);
+    const state = JSON.parse(ret.stdout) as DeliveryState;
+    assert.equal(state.stage, key === 'LEAF' ? 'AwaitingMerge' : 'Paused', ret.stdout);
+    return state;
+  };
+  const root = await deliver('PARENT');
+  const switchResult = await h.runCli('reverify', '--run', root.runId);
+  assert.ok(switchResult.stdout.startsWith('{'), switchResult.stderr);
+  const parent = JSON.parse(switchResult.stdout) as DeliveryState;
+  assert.equal(parent.stage, 'Paused');
+  const middle = await deliver('MIDDLE', parent);
+  const leaf = await deliver('LEAF', middle);
+  const args = ['approve', '--merge', '--run', leaf.runId, '--repair-of', middle.runId];
+  const reject = async (...flags: string[]) => {
+    const n = h.writes.length;
+    const ret = await h.runCli(...flags);
+    assert.notEqual(ret.code, 0, ret.stdout);
+    assert.equal(h.writes.length, n, ret.stderr);
+  };
+  const preview = async (flags: string[]) => {
+    const n = h.writes.length;
+    const ret = await h.runCli(...flags);
+    assert.equal(ret.code, 0, ret.stderr);
+    assert.equal(h.writes.length, n);
+    return JSON.parse(ret.stdout).confirm_exclusive;
+  };
+  const token = await preview(args);
+  await reject(...args, '--override', h.configPath);
+  await reject(...args, '--close');
+  await reject(...args, '--execute');
+  await reject(...args, '--execute', '--confirm-exclusive', 'invalid');
+  await reject(...args.slice(0,-1), parent.runId);
+  await reject(...args.slice(0,4));
+  const mr = h.mrs[2]!;
+  const target = mr.target_branch;
+  mr.target_branch = h.gitlab.target_branch;
+  await reject(...args);
+  await reject(...args.slice(0,4), '--execute');
+  mr.target_branch = target;
+  h.mrs[1]!.sha = h.baseSha;
+  await reject(...args, '--execute', '--confirm-exclusive', token);
+  delete h.mrs[1]!.sha;
+  linked.protect = true;
+  await reject(...args);
+  linked.protect = false;
+  linked.wrongProject = true;
+  await reject(...args);
+  linked.wrongProject = false;
+  const seal = await store.readArtifact(leaf.runId, 'result-seal.json');
+  await store.writeArtifact(leaf.runId, 'result-seal.json', '{}');
+  await reject(...args);
+  await store.writeArtifact(leaf.runId, 'result-seal.json', seal!);
+  await writeFile(h.configPath, JSON.stringify({ ...cfg, max_reverify: 5 }));
+  await reject(...args);
+  await writeFile(h.configPath, JSON.stringify(cfg));
+  assert.equal(h.mergeAttempts.length, 0);
+  const verify = async (old: DeliveryState, child: DeliveryState) => {
+    const cmd = ['reverify', '--run', old.runId, '--after-repair', child.runId];
+    const result = await h.runCli(...cmd);
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+    const fresh = JSON.parse(result.stdout) as DeliveryState;
+    assert.equal(fresh.stage, 'AwaitingMerge');
+    assert.notEqual(fresh.requestId, old.requestId);
+    assert.notEqual(fresh.candidateSha, old.candidateSha);
+    assert.ok(fresh.history.includes('SelfChecking'));
+    const telemetry = JSON.parse((await store.readArtifact(fresh.runId, 'telemetry.json'))!);
+    assert.ok(telemetry.checks.some((r: {stage: string}) => r.stage === 'SelfChecking'));
+    assert.ok(telemetry.checks.some((r: {stage: string}) => r.stage === 'ReadyForTest'));
+    assert.ok(telemetry.stages.some((r: {stage: string}) => r.stage === 'test'));
+    const n = h.writes.length;
+    assert.equal(JSON.parse((await h.runCli(...cmd)).stdout).runId, fresh.runId);
+    assert.equal(h.writes.length, n);
+    return fresh;
+  };
+  linked.uncertain = true;
+  const execute = [...args, '--execute', '--confirm-exclusive', token];
+  assert.equal((await h.runCli(...execute)).code, 1);
+  linked.uncertain = false;
+  const recovered = await h.runCli(...execute);
+  assert.equal(recovered.code, 0, recovered.stderr);
+  assert.equal(h.mergeAttempts.length, 1);
+  assert.equal(h.mrs[1]!.state, 'opened');
+  assert.deepEqual(h.issues[2]!.labels, ['stage:repair-landed']);
+  await reject('reverify', '--run', middle.runId);
+  // Kill the synthetic CLI between its durable reservation and the transfer of ownership.
+  linked.interrupt = join(h.root, 'interrupt-claim.mjs');
+  await writeFile(linked.interrupt, `
+    import { FileStateStore } from '${new URL('../dist/engine/store.js', import.meta.url).href}';
+    const save = FileStateStore.prototype.writeState;
+    FileStateStore.prototype.writeState = async function(id, state) {
+      if (id.startsWith('gitlab-delivery-') && state.reverifyFrom) process.exit(76);
+      return save.call(this, id, state);
+    };
+  `);
+  const interrupted = await h.runCli('reverify', '--run', middle.runId, '--after-repair', leaf.runId);
+  assert.equal(interrupted.code, 76, interrupted.stderr);
+  linked.interrupt = '';
+  const ticket = JSON.parse((await store.readArtifact(leaf.runId, 'linked-repair.json'))!).next;
+  assert.ok(await store.readArtifact(ticket.run, 'reverify-reservation.json'));
+  assert.equal(await store.readState(ticket.run), undefined);
+  const newMiddle = await verify(middle, leaf);
+  assert.equal(newMiddle.runId, ticket.run);
+  assert.equal(newMiddle.requestId, ticket.request);
+  assert.equal(newMiddle.reverifyAttempts, 1);
+  assert.equal(newMiddle.candidateSha, leaf.candidateSha);
+  linked.mergeCommit = true;
+  const up = ['approve', '--merge', '--run', newMiddle.runId, '--repair-of', parent.runId];
+  const second = await h.runCli(...up, '--execute', '--confirm-exclusive', await preview(up));
+  assert.equal(second.code, 0, second.stderr);
+  const newParent = await verify(parent, newMiddle);
+  assert.equal(newParent.candidateSha, h.mrs[1]!.merge_commit_sha);
+  assert.notEqual(newParent.candidateSha, newMiddle.candidateSha);
+  assert.equal(h.mrs.length, 3);
+  assert.equal(h.mrs[0]!.state, 'opened');
+  assert.deepEqual(h.mergeAttempts.map(a => a.targetBranch), [target, h.mrs[0]!.source_branch]);
+  assert.deepEqual(h.issues[0]!.labels, ['stage:ready-merge']);
+  assert.equal((await h.runCli('approve','--merge','--run',newParent.runId)).code, 0);
 });

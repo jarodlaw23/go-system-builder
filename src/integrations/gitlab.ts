@@ -501,6 +501,22 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     return this.store.readState<{ runId: string; reverifyFrom?: string }>(this.key('delivery', gitlabId(issue)));
   }
 
+  // Only existing local approvals qualify. getEntry() can initialize a publication
+  // cache, which would make a merge preview a write and trust the current issue.
+  async readRepairIssue(issue: string) {
+    const iid = gitlabId(issue);
+    const item = handoff(await this.request<Issue>(issuePath(iid)));
+    const published = await this.store.readState(this.key('approval', iid));
+    if (!item || item.id !== iid || item.issue.state !== 'opened' ||
+        item.issue.labels.some(label => label.startsWith('claimed:')) ||
+        !isDeepStrictEqual(published, { task: item.task, approval: item.approval })) {
+      throw new Error('Cannot verify the original GitLab approval or claim for linked repair');
+    }
+    return item;
+  }
+
+  deliveryKey(issue: string) { return this.key('delivery', gitlabId(issue)); }
+
   async ownsDelivery(issue: string, runId: string): Promise<boolean> {
     return this.matchesDeliveryOwner(await this.deliveryOwner(issue), runId);
   }
@@ -514,7 +530,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   async withDeliveryLease<T>(binding: {
     planKey: string; gitlabIssue?: string | null; candidateSha?: string; mrIid?: number; workBranch?: string;
   }, runId: string, resume: boolean, work: () => Promise<T>, request?: TestRequest, options?: {
-    reverifyFrom?: { runId: string; requestId: string; specRevision: string };
+    reverifyFrom?: { runId: string; requestId: string; specRevision: string; repairBase?: string };
     preflight?: () => Promise<void>;
     beforeClaim?: (checkHandoff: () => Promise<void>) => Promise<void>;
   }): Promise<T> {
@@ -546,8 +562,9 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         }>(reverify.runId);
         if (resume || request || reverify.runId === runId || !await this.matchesDeliveryOwner(owner, reverify.runId) ||
             !prior || prior.requestId !== reverify.requestId || prior.specRevision !== reverify.specRevision ||
-            item.approval.specRevision !== reverify.specRevision || prior.candidateSha !== binding.candidateSha ||
-            routing.candidate_sha !== binding.candidateSha || !binding.mrIid || routing.mr_iid !== binding.mrIid ||
+            item.approval.specRevision !== reverify.specRevision ||
+            prior.candidateSha !== (reverify.repairBase ?? binding.candidateSha) ||
+            routing.candidate_sha !== prior.candidateSha || !binding.mrIid || routing.mr_iid !== binding.mrIid ||
             (routing.request_id && ![reverify.runId, reverify.requestId, prior.retryFromRequestId].includes(routing.request_id))) {
           throw new Error('Reverify requires the current GitLab delivery owner and candidate handoff');
         }
@@ -602,9 +619,12 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
           }
         } catch { /* An unreadable journal cannot authorize another remote candidate. */ }
       }
+      // An interrupted first self-check can still have the old Issue handoff.
+      // The live MR must always match the new candidate, never the previous SHA.
+      const predecessor = reverify?.repairBase ?? (resume && previous ? await this.repairPredecessor(runId, previous.candidateSha) : undefined);
       if ((binding.mrIid && routing.mr_iid && binding.mrIid !== routing.mr_iid) ||
           (binding.workBranch && routing.work_branch && binding.workBranch !== routing.work_branch) ||
-          (routing.candidate_sha && !allowedRemoteCandidates.has(routing.candidate_sha))) {
+          (routing.candidate_sha && routing.candidate_sha !== predecessor && !allowedRemoteCandidates.has(routing.candidate_sha))) {
         throw new Error(`GitLab handoff is stale (#${iid}, MR !${routing.mr_iid ?? '?'}, candidate ${routing.candidate_sha ?? 'unknown'}). ` +
           'Check the bound MR, branch and candidate. A different candidate requires a new QA request.');
       }
@@ -643,6 +663,13 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         throw error;
       }
     });
+  }
+
+  private async repairPredecessor(runId: string, candidate: string): Promise<string | undefined> {
+    const raw = await this.store.readArtifact(runId, 'repair-source.json');
+    if (!raw) return;
+    const source = JSON.parse(raw);
+    if (source.landed === candidate && exact(sha, source.previous)) return source.previous;
   }
 
   private async assertPublished(item: LocalTask, issue?: Issue): Promise<void> {

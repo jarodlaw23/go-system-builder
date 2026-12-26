@@ -104,6 +104,25 @@ async function fixture(t: TestContext, reply = 'fenced') {
     "  if (reply === 'optional') result.acceptance.push({ ...result.acceptance[0],",
     "    acceptance_id: 'AC-2', executed: false, status: 'not_run', evidence_ref: null });",
     "  if (reply === 'extra-key') result.unexpected = true;",
+    "  if (reply.startsWith('echo-')) {",
+    "    if (reply !== 'echo-session') result.route = prompt.directives.route;",
+    "    if (reply !== 'echo-route') result.session_id = prompt.directives.session_id;",
+    "    if (reply === 'echo-bad-route') result.route.evidenceLevel = 999;",
+    "    if (reply === 'echo-bad-session' || (reply === 'echo-retry' && firstQa)) result.session_id = 'not-this-session';",
+    "    if (reply === 'echo-extra') result.unexpected = 'never print this value';",
+    "    if (reply === 'echo-nested') result.acceptance[0].route = result.route;",
+    "    if (reply === 'echo-missing') delete result.acceptance[0].executed;",
+    "    if (reply === 'echo-invalid') result.status = 'approved';",
+    "    if (reply === 'echo-commit') result.tested_commit = prompt.candidate_sha.slice(0, 8);",
+    "    if (reply === 'echo-request') result.request_id += 'a';",
+    "    if (reply === 'echo-evidence') result.acceptance[0].evidence_ref = evidence_ref.replace(/([a-f0-9])\\.json$/, (_, x) => (x === 'f' ? '0' : 'f') + '.json');",
+    "    if (reply === 'echo-duplicate') result.acceptance.push(result.acceptance[0]);",
+    "    if (reply === 'echo-unexecuted') Object.assign(result.acceptance[0], { executed:false, status:'not_run', evidence_ref:null });",
+    "    if (reply === 'echo-empty') result.acceptance = [];",
+    "    if (reply === 'echo-failed') Object.assign(result, {status:'failed',failure_kind:'test_defect'});",
+    "    if (reply === 'echo-blocked') Object.assign(result, {status:'blocked',failure_kind:'quota'});",
+    "    if (reply === 'echo-inconclusive') Object.assign(result, {status:'inconclusive',failure_kind:'insufficient_evidence'});",
+    "  }",
     "  if (reply === 'wrong-build') result.build_id = 'unrelated-build';",
     "  if (reply === 'wrong-request' || (reply === 'retry-qa' && firstQa)) result.request_id = 'other-request';",
     "  const sha = prompt.candidate_sha;",
@@ -239,6 +258,50 @@ for (const [mode, expected] of [
     assert.equal(state.paused_from_stage, 'Testing');
     assert.match(state.reason!, expected);
     assert.equal(await f.store.readArtifact(state.runId, 'result.json'), undefined);
+  });
+}
+
+for (const mode of ['route','session','both','retry','failed','blocked','inconclusive']) {
+  test('QA input echo preserves verdict, proof and request: ' + mode, async t => {
+    const f = await fixture(t, 'echo-' + mode);
+    await f.approve();
+    const delivery = await f.run('run', 'delivery');
+    let state: DeliveryState = JSON.parse(delivery.stdout);
+    if (mode === 'retry') {
+      assert.equal(state.stage, 'Paused');
+      assert.match(state.reason!, /session_id/);
+      const resumed = await f.run('resume', '--run', state.runId);
+      const next = JSON.parse(resumed.stdout);
+      assert.equal(next.requestId, state.requestId);
+      state = next;
+    }
+    const verdict = ['failed','blocked','inconclusive'].includes(mode) ? mode : 'passed';
+    assert.equal(state.stage, verdict === 'passed' ? 'AwaitingMerge' : 'Paused', state.reason);
+    const report = JSON.parse((await f.store.readArtifact(state.runId, 'result.json'))!);
+    assert.equal(report.status, verdict);
+    assert.equal(report.route, undefined);
+    assert.equal(report.session_id, undefined);
+    assert.equal(JSON.parse((await f.store.readArtifact(state.runId, 'result-seal.json'))!).requestId, state.requestId);
+    assert.match((await f.store.readArtifact(state.runId, 'transcript.jsonl'))!, /QA input echo removed/);
+  });
+}
+
+for (const [mode, reason] of [
+  ['bad-route', /\/route/], ['bad-session', /\/session_id/], ['extra', /\/unexpected/],
+  ['nested', /\/acceptance\/0\/route/], ['missing', /\/acceptance\/0\/executed/],
+  ['invalid', /Invalid result/], ['commit', /identity drift/], ['request', /identity drift/],
+  ['evidence', /evidence/i], ['duplicate', /acceptance|duplicate/i], ['empty', /Invalid result/],
+  ['unexecuted', /acceptance|required/i],
+] as const) {
+  test('QA echoed context cannot excuse ' + mode, async t => {
+    const f = await fixture(t, 'echo-' + mode);
+    await f.approve();
+    const delivery = await f.run('run', 'delivery');
+    const state = JSON.parse(delivery.stdout);
+    assert.equal(state.stage, 'Paused');
+    assert.match(state.reason, reason);
+    assert.doesNotMatch(state.reason, /never print this value/);
+    assert.equal(await f.store.readArtifact(state.runId, 'result-seal.json'), undefined);
   });
 }
 

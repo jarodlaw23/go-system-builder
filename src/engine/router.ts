@@ -90,7 +90,7 @@ export function routeTest(input: {
 }
 
 export interface EvidenceRef { level: EvidenceLevel; path: string; acceptanceId?: string }
-export type LoadedEvidence = EvidenceRef & { text: string };
+export type LoadedEvidence = EvidenceRef & { text: string; truncated?: boolean };
 
 function clipUtf8(value: string, limit: number): string {
   let size = 0;
@@ -143,8 +143,9 @@ export async function loadEvidence(
         continue;
       }
       if (text.includes('\0')) continue;
-      text = clipUtf8(redactText(text, secrets), remainder);
-      evidence.push({ ...ref, text });
+      const clean = redactText(text, secrets);
+      text = clipUtf8(clean, remainder);
+      evidence.push({ ...ref, text, ...(text.length < clean.length ? { truncated: true } : {}) });
       remainder -= Buffer.byteLength(text);
       if (!remainder) break;
     } finally {

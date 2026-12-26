@@ -28,7 +28,13 @@ export function validateContract(name: ContractName, value: unknown): void {
     validators.set(name, validate);
   }
   if (!validate(value)) {
-    const details = validate.errors?.map(({ instancePath, message }) => `${instancePath || '/'} ${message}`);
+    const details = validate.errors?.slice(0, 12).map(({ instancePath, message, params }) => {
+      const field = params.additionalProperty ?? params.missingProperty;
+      const label = typeof field !== 'string' ? '' :
+        /^[a-zA-Z_][a-zA-Z0-9_]{0,47}$/.test(field) && !/token|secret|password|credential|private_key/i.test(field)
+          ? '/' + field : '/[hidden]';
+      return `${(instancePath + label).slice(0, 120) || '/'} ${message}`;
+    });
     throw new Error(`Invalid ${name}: ${details?.join('; ')}`);
   }
   if (name === 'agent-config') validateProfileReferences(value as AgentConfigReferences);

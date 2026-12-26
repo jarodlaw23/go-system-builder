@@ -43,7 +43,8 @@ export { formatBusinessHandoff, formatExecutionTopology, formatTopologySummary }
 export interface DeliveryRecipe { planKey: string; gitlabIssue?: string | null; developProfile: string; testProfile: string; fixProfile?: string;
   baseSha?: string; baseBranch?: string; finalTargetBranch?: string; targetBranch?: string; workBranch?: string; candidateSha?: string; mrIid?: number;
   developer?: DeliveryInput['developer']; mergeRef?: string; selfCheckCommand: string; supplementCommands: string[];
-  fixedCheckCommands?: string[]; allowedFiles?: string[]; verificationOnly?: boolean; reverify?: boolean; }
+  fixedCheckCommands?: string[]; allowedFiles?: string[]; verificationOnly?: boolean; reverify?: boolean;
+  repairHosts?: string[]; }
 
 const tokenFields = ['inputTokens', 'outputTokens', 'cachedInputTokens'] as const;
 type TokenTotals = Pick<AgentUsage, typeof tokenFields[number]>;
@@ -111,6 +112,7 @@ function boundedEditDistance(a: string, b: string, max = 2): number {
 
 type QaReportIdentity = {
   requestId: string; candidateSha: string; baseSha: string; buildId: string;
+  context?: { route: ReturnType<typeof routeTest>; session_id: string };
   receipts: readonly { evidence_ref: string; producer: string; exit_code: number; command_id?: string }[];
   acceptance?: TaskSpec['acceptance'];
 };
@@ -129,6 +131,15 @@ export function normalizeQaReportIdentity(body: unknown, expected: QaReportIdent
   const report = { ...body };
   const tested = body.tested_commit;
   const { baseSha, candidateSha, requestId } = expected;
+  // An exact echo of input metadata is not evidence. Never combine this path with typo repair.
+  const echoed = (['route', 'session_id'] as const).filter(key => Object.hasOwn(body, key));
+  if (echoed.length) {
+    if (!expected.context || body.request_id !== requestId || tested !== candidateSha ||
+        !echoed.every(key => isDeepStrictEqual(body[key], expected.context![key]))) return { body, notes };
+    for (const key of echoed) delete report[key];
+    notes.push('QA input echo removed: ' + echoed.join(', '));
+    return { body: report, notes };
+  }
   if (typeof tested === 'string' && tested !== candidateSha && isSha(candidateSha) &&
       (baseSha === candidateSha || (!baseSha.startsWith(tested) && boundedEditDistance(tested, baseSha) > 2)) &&
       ((tested.length >= 7 && candidateSha.startsWith(tested)) ||
@@ -1011,6 +1022,7 @@ export async function deliveryRecipe(
       const shortSha = ctx.candidateSha.slice(0, 8);
       if (backend instanceof GitLabTaskBackend && recipe.reverify) {
         await backend.updateHandoffRouting(approved.id, { request_id: ctx.requestId, passed_qa_sha: undefined,
+          ...(recipe.repairHosts?.length ? { candidate_sha: ctx.candidateSha } : {}),
           last_test_host: undefined, last_test_model: undefined }, { signal: ctx.signal, passedAcceptanceIds: [] });
       }
       const saved = backend instanceof GitLabTaskBackend && !recipe.verificationOnly
@@ -1145,6 +1157,7 @@ export async function deliveryRecipe(
     expectedRefSha: qaTarget.kind === 'gitlab-ci' ? qaTarget.expected_ref_sha : undefined,
     beforeQa(handoff) {
       assertIndependentQaHost(config, handoff.actual_host);
+      for (const host of recipe.repairHosts ?? []) assertIndependentQaHost(config, host);
     },
     async test(ctx) {
       await store.appendTranscript(ctx.runId, { type: 'workflow', text: `[stage:Testing] ${recipe.planKey} · ${qaLabel}`,
@@ -1274,6 +1287,7 @@ export async function deliveryRecipe(
               : route.supplementCommandIds.length
                 ? ' Supplement rounds are exhausted; do NOT return {"supplement_commands":...}. You MUST return the final QA verdict JSON matching directives.required_result_shape now.'
                 : ''),
+          input_only: 'Omit route and session_id. Never infer counts from truncated evidence.',
           required_result_shape: {
             request_id: ctx.requestId, tested_commit: ctx.candidateSha, build_id: ctx.buildId,
             status: '<passed | failed | blocked | inconclusive>',
@@ -1317,6 +1331,7 @@ export async function deliveryRecipe(
           reply = await report([...ctx.fixedEvidence, ...supplementProofs.values()], allowSupplement);
         }
         const normalized = normalizeQaReportIdentity(reply.body, {
+          context: { route, session_id: ctx.sessionId },
           requestId: ctx.requestId, candidateSha: ctx.candidateSha, baseSha: input.baseSha, buildId: ctx.buildId,
           receipts: [...ctx.fixedEvidence, ...supplementProofs.values()], acceptance: ctx.task.acceptance,
         });
@@ -1479,7 +1494,8 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
 export async function beginDelivery(repo: string, config: AgentConfig, configHash: string, recipe: DeliveryRecipe,
   execution: { runId?: string; requestId?: string; signal?: AbortSignal; recoverUnstarted?: boolean;
     overrideSnapshot?: Record<string, unknown>; probe?: boolean | (() => Promise<void>); timeouts?: ReturnType<typeof resolveEffectiveTimeouts>;
-    reverifyFrom?: { runId: string; requestId: string; specRevision: string; task: TaskSpec; approval: DesignApproval };
+    reverifyFrom?: { runId: string; requestId: string; specRevision: string; task: TaskSpec; approval: DesignApproval;
+      repairBase?: string };
     reserveReverify?: (runId: string, beforeReserve?: () => Promise<void>) =>
       Promise<Pick<DeliveryInput, 'reverifyFromRunId' | 'reverifyDepth' | 'reverifyAttempts'>> } = {},
   request?: TestRequest) {
