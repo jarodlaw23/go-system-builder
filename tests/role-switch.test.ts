@@ -333,3 +333,228 @@ test('QA preflight fences pipeline dispatch and reverify creates fresh evidence 
   assert.equal(runs.length, pipelineCount);
   assert.equal(await readFile(trace, 'utf8'), priorTrace);
 });
+
+async function localRoleCheckFixture(t: import('node:test').TestContext) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workflow-local-role-check-')));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const repo = join(root, 'project'), store = new FileStateStore(repo);
+  await mkdir(join(repo, '.workflow'), { recursive: true });
+  await git(repo, ['init', '--quiet', '--initial-branch=main']);
+  await writeFile(join(repo, 'design.md'), '# Approved review fixture\n');
+  await writeFile(join(repo, 'feature.txt'), 'Before development\n');
+  await git(repo, ['add', 'design.md', 'feature.txt']);
+  const tree = (await git(repo, ['write-tree'])).trim();
+  const base = (await git(repo, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgSign=false', 'commit-tree', tree, '-m', 'Approved design'])).trim();
+  await git(repo, ['update-ref', 'refs/heads/main', base]);
+  const planKey = 'local-qa-switch';
+  await new LocalTaskBackend(repo).syncPlanByKey({ designRef: 'design.md', specRevision: base }, [{
+    plan_key: planKey, depth: 'feature', risks: [], depends_on: [], write_paths: ['feature.txt'],
+    acceptance: [{ id: 'AC-1', required: true, description: 'Verify the development handoff', command: 'fixed-e2e' }],
+  }]);
+
+  const release = join(root, 'release-development'), trace = join(root, 'runtime-events');
+  const script = join(root, 'agent.mjs');
+  await writeFile(script, `
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { setTimeout } from 'node:timers/promises';
+const raw = readFileSync(0, 'utf8');
+const trace = ${JSON.stringify(trace)};
+if (!raw.startsWith('{')) {
+  appendFileSync(trace, 'probe\\n');
+  throw new Error('Unexpected probe');
+}
+const p = JSON.parse(raw);
+const { actual_runtime, actual_model, actual_host: runner_host } = p.identity;
+appendFileSync(trace, p.stage + ':' + actual_model + '\\n');
+if (p.stage === 'develop') {
+  while (!existsSync(${JSON.stringify(release)})) await setTimeout(25);
+  writeFileSync('feature.txt', 'Candidate from developer\\n');
+  writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], '{"completed":true}');
+} else {
+  const proof = p.directives.evidence.find(item => item.command_id === 'fixed-e2e' && item.exit_code === 0);
+  const result = { request_id: p.request_id, tested_commit: p.candidate_sha, build_id: p.directives.build_id,
+    status: 'passed', summary: 'The fixed check passed', acceptance: [{ acceptance_id: 'AC-1',
+      status: 'passed', executed: true, producer: proof.producer, evidence_ref: proof.evidence_ref,
+      runner_host, actual_runtime, actual_model }] };
+  console.log(JSON.stringify({ type: 'result', is_error: false, result: JSON.stringify(result) }));
+}
+`);
+  const localActor = userInfo().username, global = join(root, 'global.json');
+  const fixedCheck = [process.execPath, '-e',
+    'require("node:fs").appendFileSync(process.argv[1], "fixed-check\\n")', trace];
+  await writeFile(global, JSON.stringify({
+    dev: { runtime: 'codex', model: 'fixture-developer' },
+    qa: { runtime: 'claude', model: 'default-reviewer', effort: 'high' },
+    runtimes: { codex: { kind: 'codex', node_script_path: script }, claude: { kind: 'claude', node_script_path: script },
+      secondary: { kind: 'claude', node_script_path: script } },
+    checks: { 'self-check': [process.execPath, '--version'], 'fixed-e2e': fixedCheck },
+    execution_targets: { 'second-test-location': { kind: 'local', commands: {
+      'fixed-e2e': { binary_path: fixedCheck[0], args: fixedCheck.slice(1) },
+    } } },
+  }));
+  const setConfig = (patch: object = {}) => writeFile(join(repo, '.workflow/project.yaml'), JSON.stringify({
+    allowed_trigger_users: [localActor], max_reverify: 1, ...patch,
+  }));
+  await setConfig();
+  const run = (...args: string[]) => exec(process.execPath, [cli, ...args, '--project', repo, '--global', global], {
+    env: { ...process.env, HOME: root, AGENT_WORKFLOW_ORCA: '0', AGENT_WORKFLOW_PROGRESS: '0' },
+    timeout: 25_000,
+  });
+  const setQa = (model: string) => run('role', 'set', '--plan-key', planKey, '--role', 'qa', '--model', model, '--json');
+  await setQa('original-reviewer');
+  const start = () => run('run', 'delivery', '--plan-key', planKey).then(({ stdout }) => JSON.parse(stdout));
+  const check = (id: string, ...args: string[]) => run('role', 'check', '--run', id, '--role', 'qa', '--json', ...args);
+  const releaseDevelopment = () => writeFile(release, 'go\n');
+  return { root, repo, store, planKey, localActor, trace, run, setQa, setConfig, start, check, releaseDevelopment };
+}
+
+async function roleCheckSnapshot(root: string) {
+  const { readdir } = await import('node:fs/promises');
+  const entries = await readdir(root, { recursive: true });
+  return Promise.all(entries.sort().map(async entry => {
+    const path = join(root, entry), stat = await lstat(path);
+    const digest = stat.isFile() ? createHash('sha256').update(await readFile(path)).digest('hex') : undefined;
+    return [entry, stat.ino, stat.mode, stat.mtimeMs, digest];
+  }));
+}
+
+test('local role check previews the stored QA and pending choice during active development and after handoff', async t => {
+  const f = await localRoleCheckFixture(t);
+  const delivery = f.start();
+  let deliveryFailure: unknown;
+  void delivery.catch(error => { deliveryFailure = error; });
+  const { setTimeout: delay } = await import('node:timers/promises');
+  try {
+    const started = Date.now();
+    while (!(await readFile(f.trace, 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return '';
+    })).includes('develop:fixture-developer')) {
+      if (deliveryFailure) throw deliveryFailure;
+      if (Date.now() - started > 10_000) assert.fail('Fixture developer did not start');
+      await delay(25);
+    }
+    const [runId] = await f.store.listRunIds();
+    assert.ok(runId);
+    const active = await f.store.readState<{ stage: string }>(runId);
+    assert.equal(active?.stage, 'Developing');
+    assert.equal(await f.store.readArtifact(runId, 'handoff.json'), undefined);
+    await f.setQa('pending-reviewer');
+    const before = await roleCheckSnapshot(f.root);
+    const pending = JSON.parse((await f.check(runId)).stdout);
+    assert.equal(pending.originalQa.model, 'original-reviewer');
+    assert.equal(pending.proposedQa.model, 'pending-reviewer');
+    assert.deepEqual([pending.authorization.source, pending.authorization.actor, pending.authorization.allowed],
+      ['local', f.localActor, true]);
+    assert.equal(pending.handoff.status, 'waiting');
+    const preview = JSON.parse((await f.check(runId, '--runtime', 'secondary', '--where', 'second-test-location',
+      '--effort', 'default')).stdout);
+    assert.deepEqual([preview.proposedQa.runtime, preview.proposedQa.model, preview.proposedQa.where,
+      preview.proposedQa.requestedEffort], ['secondary', 'pending-reviewer', 'second-test-location', null]);
+    assert.equal(preview.handoff.status, 'waiting');
+    await assert.rejects(f.check(runId, '--effort', 'minimal'), /框架支持/);
+    await assert.rejects(f.check(runId, '--where', 'unknown-location'), /execution_target/);
+    await assert.rejects(f.check(runId, '--model', 'invalid\nmodel'));
+    await assert.rejects(f.check(runId, '--plan-key', f.planKey));
+    await assert.rejects(f.check(runId, '--apply'));
+    await assert.rejects(f.check('../invalid'));
+    await assert.rejects(f.check('missing-run'));
+    assert.deepEqual(await roleCheckSnapshot(f.root), before);
+  } finally {
+    await f.releaseDevelopment();
+    await delivery.catch(() => {});
+  }
+
+  const original = await delivery;
+  assert.equal(original.stage, 'AwaitingMerge');
+  const before = await roleCheckSnapshot(f.root);
+  const ready = JSON.parse((await f.check(original.runId, '--model', 'proposed-reviewer')).stdout);
+  assert.deepEqual([ready.originalQa.model, ready.proposedQa.model, ready.handoff.status],
+    ['original-reviewer', 'proposed-reviewer', 'ready']);
+  assert.deepEqual([ready.budget.usedAttempts, ready.budget.limit], [0, 1]);
+  assert.match(await readFile(f.trace, 'utf8'), /test:original-reviewer/);
+  assert.deepEqual(await roleCheckSnapshot(f.root), before);
+
+  const draftRef = `refs/agent-workflow/drafts/${original.runId}`;
+  await git(f.repo, ['update-ref', draftRef, original.candidateSha]);
+  const beforeDraftCheck = await roleCheckSnapshot(f.root);
+  try {
+    await assert.rejects(f.check(original.runId), (error: { code: number; stdout: string }) => {
+      assert.equal(error.code, 1);
+      assert.match(JSON.parse(error.stdout).handoff.detail, /unsubmitted work/);
+      return true;
+    });
+    assert.deepEqual(await roleCheckSnapshot(f.root), beforeDraftCheck);
+    await assert.rejects(f.run('reverify', '--run', original.runId, '--probe-qa'), /unsubmitted work/);
+    assert.equal(await git(f.repo, ['rev-parse', draftRef]), original.candidateSha + '\n');
+  } finally {
+    await git(f.repo, ['update-ref', '-d', draftRef]);
+  }
+
+  const handoff = await f.store.readArtifact(original.runId, 'handoff.json');
+  assert.ok(handoff);
+  await f.store.writeArtifact(original.runId, 'handoff.json', JSON.stringify({
+    ...JSON.parse(handoff), candidate_sha: 'f'.repeat(40),
+  }));
+  const beforeInvalid = await roleCheckSnapshot(f.root);
+  await assert.rejects(f.check(original.runId), (error: { code: number; stdout: string }) => {
+    assert.equal(error.code, 1);
+    assert.equal(JSON.parse(error.stdout).handoff.status, 'invalid');
+    return true;
+  });
+  assert.deepEqual(await roleCheckSnapshot(f.root), beforeInvalid);
+});
+
+test('local role check rejects unapproved system accounts and exhausted candidates without reserving evidence', async t => {
+  const f = await localRoleCheckFixture(t);
+  await f.releaseDevelopment();
+  const original = await f.start();
+  assert.equal(original.stage, 'AwaitingMerge');
+  const runId = original.runId;
+  const runs = join(f.repo, '.agent-runtime', 'runs');
+  const originalTrace = await readFile(f.trace, 'utf8');
+  const priorEvidence = await roleCheckSnapshot(runs);
+  const rejected = async (command: Promise<{ stdout: string; stderr: string }>) => {
+    try { await command; } catch (error) {
+      const result = error as { code: number; stdout: string; stderr: string };
+      assert.equal(result.code, 1, result.stderr);
+      return result;
+    }
+    assert.fail('Expected the command to reject the switch');
+  };
+
+  await f.setConfig({ allowed_trigger_users: [f.localActor + '-other'] });
+  const readonly = await roleCheckSnapshot(f.root);
+  const unauthorized = JSON.parse((await rejected(f.check(runId))).stdout);
+  assert.deepEqual([unauthorized.authorization.source, unauthorized.authorization.actor, unauthorized.authorization.allowed],
+    ['local', f.localActor, false]);
+  assert.deepEqual(await roleCheckSnapshot(f.root), readonly);
+  assert.match((await rejected(f.run('reverify', '--run', runId, '--force-reverify', '--probe-qa'))).stderr,
+    /authorized trigger user/);
+  assert.deepEqual(await roleCheckSnapshot(runs), priorEvidence);
+  assert.equal(await readFile(f.trace, 'utf8'), originalTrace);
+
+  await f.setConfig({ qa: { effort: 'low' } });
+  await f.setQa('next-reviewer');
+  const stale = JSON.parse((await f.check(runId)).stdout);
+  assert.equal(stale.originalQa, null);
+  assert.equal(stale.proposedQa.model, 'next-reviewer');
+  await assert.rejects(f.run('approve', '--merge', '--run', runId), /Run configuration changed/);
+  await f.setConfig();
+  const fresh = JSON.parse((await f.run('reverify', '--run', runId)).stdout);
+  assert.equal(fresh.stage, 'AwaitingMerge');
+  assert.equal(fresh.candidateSha, original.candidateSha);
+  assert.equal(fresh.reverifyAttempts, 1);
+  assert.notEqual(fresh.requestId, original.requestId);
+  const beforeLimit = await roleCheckSnapshot(f.root);
+  const limited = JSON.parse((await rejected(f.check(runId))).stdout);
+  assert.equal(limited.authorization.allowed, true);
+  assert.equal(limited.handoff.status, 'limit');
+  assert.deepEqual([limited.budget.usedAttempts, limited.budget.limit], [1, 1]);
+  assert.deepEqual(await roleCheckSnapshot(f.root), beforeLimit);
+  const beforeExecution = await roleCheckSnapshot(runs);
+  assert.match((await rejected(f.run('reverify', '--run', runId, '--probe-qa'))).stderr, /\[AW_REVERIFY_LIMIT\]/);
+  assert.deepEqual(await roleCheckSnapshot(runs), beforeExecution);
+  assert.equal(await readFile(f.trace, 'utf8'), originalTrace + 'fixed-check\ntest:next-reviewer\n');
+});

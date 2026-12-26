@@ -6,9 +6,10 @@ import { optionError } from '../adapters/options.js';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
 import { loadConfig, type ConfigOptions } from '../config/loader.js';
 import { requireCredentialFree, updateExternalProject, verifyExternalBinding } from '../config/registry.js';
-import { clearTaskOverrides, roles, updateTaskOverrides, writeAtomic, type Role, type RolePatch } from '../config/overrides.js';
+import { clearTaskOverrides, readTaskOverrides, roles, updateTaskOverrides, writeAtomic, type Role, type RolePatch } from '../config/overrides.js';
 import { errorCode, withLease, type Lease } from '../engine/lease.js';
 import type { Profile } from '../types/index.js';
+import { checkReverify, readReverifyRun, reverifyAuthority } from './reverify.js';
 
 type Loaded = Awaited<ReturnType<typeof loadConfig>>;
 const aliases: Record<string, string> = { local: 'project-local', ssh: 'ssh-isolated', 'gitlab-ci': 'gitlab-ci-isolated' };
@@ -193,6 +194,8 @@ async function projectDefault(root: string, opts: ConfigOptions, role: Role, pat
 export async function roleCli([command, ...args]: string[]): Promise<number> {
   if (!command || command === '--help') {
     console.log('agent-workflow role show|set|clear|default [--project DIR] [--plan-key KEY | --run ID] [--role dev|qa|fix] [--json]');
+    console.log('agent-workflow role check --run ID --role qa [--project DIR] [--global FILE] [--runtime R --model M --effort E --where TARGET] [--json]');
+    console.log('只读检查原 QA、拟选 QA、授权和交接。可选字段仅用于本次检查。');
     return 0;
   }
   const { values } = parseArgs({ args, options: {
@@ -220,6 +223,40 @@ export async function roleCli([command, ...args]: string[]): Promise<number> {
     }),
   ) as RolePatch;
   const hasPatch = Object.keys(patch).length > 0;
+  if (command === 'check') {
+    if (!values.run || selected !== 'qa' || planKey !== undefined || values.override !== undefined || values.apply || values['also-fix']) {
+      throw new Error('Use role check with --run ID --role qa and optional role fields');
+    }
+    const original = await readReverifyRun(root, values.run);
+    const authority = await reverifyAuthority(opts);
+    const plan = original.saved.recipe.planKey;
+    const previous = hasPatch ? await readTaskOverrides(root, plan) : undefined;
+    const loaded = await loadConfig(hasPatch
+      ? { ...opts, override: { ...previous, qa: { ...previous?.qa, ...patch } } }
+      : { ...opts, planKey: plan });
+    if (hasPatch) {
+      validateRoles(loaded);
+      loaded.overrideSnapshot();
+    }
+    const result = await checkReverify(opts, original, authority, loaded);
+    if (values.json) print(result);
+    else {
+      const roleLine = (label: string, qa: typeof result.originalQa) => qa
+        ? `${label} ${qa.runtime}:${qa.model} · ${qa.where} · ${qa.environment} · ${qa.host} · 强度 ${qa.requestedEffort ?? '默认'}`
+        : `${label} ${result.originalQaDetail}`;
+      const { authorization, handoff, budget } = result;
+      const source = authorization.source === 'gitlab' ? 'GitLab 凭据属主' : '本机系统用户';
+      console.log(redactText([
+        `运行 ${result.runId} · ${result.planKey} · ${result.stage}`,
+        roleLine('原 QA', result.originalQa), roleLine('拟选 QA', result.proposedQa),
+        `${source} ${authorization.actor ?? '未知'} · ${authorization.allowed ? '已授权' : '未授权'}`,
+        authorization.diagnostic, handoff.detail,
+        budget && `复验次数 ${budget.usedAttempts}/${budget.limit}`,
+        result.detail,
+      ].filter(Boolean).join('\n'), environmentSecrets()));
+    }
+    return result.authorization.allowed && ['ready', 'waiting'].includes(result.handoff.status) ? 0 : 1;
+  }
   if (values.apply && command !== 'default' || values['also-fix'] && (command !== 'set' || selected !== 'dev') ||
       command !== 'show' && (values.run !== undefined || values.override !== undefined) ||
       (command === 'show' || command === 'clear') && hasPatch) throw new Error('Role options do not match the subcommand');

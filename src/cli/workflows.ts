@@ -3,9 +3,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { basename, resolve } from 'node:path';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import type { AgentUsage, TranscriptEntry } from '../adapters/interface.js';
-import { runtimeAdvice, type RuntimeFailure } from '../adapters/options.js';
+import { optionError, runtimeAdvice, type RuntimeFailure } from '../adapters/options.js';
 import { createAgentAdapter } from '../adapters/index.js';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
 import { assertAgentHost, loadConfig, loadOptionalApproveConfig, loadTaskBackendConfig, loadTriggerActors, quotaAdvice, readData, type AgentConfig } from '../config/loader.js';
@@ -517,7 +517,7 @@ export async function publishDelivery(
       `- **${passed || report?.status === 'failed' ? '实测' : '当前'}完整 SHA**：\`${state.candidateSha}\` · 状态 \`${state.stage}\``,
       ...(savedRec?.recipe.baseSha ? [`- **代码起点**：\`${savedRec.recipe.baseSha}\``] : []),
       ...(passed && !savedRec?.recipe.mrIid && item.task.task_mode === 'test_only' ? ['- 纯验证单未关联 MR，本结论仅覆盖测试。'] : []),
-      ...(report?.failure_kind === 'quota' ? ['- 额度恢复后可继续原运行。切换已授权 QA 通道时，可先用 role set 再执行 reverify，或在 reverify 时提供 --override。'] : []),
+      ...(report?.failure_kind === 'quota' ? ['- 额度恢复后可按原配置继续原运行。切换前用 role check --run ID --role qa 预检。获授权且交接就绪后可用 role set 再执行 reverify，或在 reverify 时通过 --override 提供相同的 QA 选择。'] : []),
       ...(report?.status === 'failed' && state.reason ? [`- **暂停原因**：${line(state.reason)}`] : []),
       topology, identity,
     ].filter(Boolean).join('\n');
@@ -609,6 +609,28 @@ function deliveryProfiles(config: AgentConfig, recipe: DeliveryRecipe) {
   if (!devProfile) throw new Error('Unknown develop profile');
   if (!qaProfile || qaProfile.persist_session) throw new Error(!qaProfile ? 'Unknown QA profile' : 'Independent QA cannot enable persist_session');
   return { devProfile, qaProfile };
+}
+
+export function validateReverifyQa(config: AgentConfig, profileName: string) {
+  const qa = Object.hasOwn(config.profiles, profileName) ? config.profiles[profileName] : undefined;
+  if (!qa) throw new Error('Unknown QA profile');
+  const tools = config.tool_profiles[qa.tool_profile]!.allowed_tools;
+  if (qa.persist_session || tools.some(tool => !['Read', 'Glob', 'Grep'].includes(tool))) {
+    throw new Error('Independent QA requires read-only tools and persist_session disabled');
+  }
+  if (config.execution_targets[qa.execution_target]!.kind === 'mock' ||
+      config.environment_targets[qa.environment_target]!.kind !== 'isolated_test') {
+    throw new Error('Delivery requires a Local/SSH/GitLab CI executor and isolated_test environment');
+  }
+  assertAgentHost(config.agent_hosts[qa.agent_host]!);
+  const reason = optionError(config.runtimes[qa.runtime]!, qa.effort, tools, qa.model);
+  if (reason) throw new Error('qa: ' + reason);
+}
+
+export function assertIndependentQaHost(config: AgentConfig, developerHost: string) {
+  if (config.gitlab?.require_different_host && [hostname(), defaultHostLabel(config.gitlab.host_label)].includes(developerHost)) {
+    throw new Error('Independent QA requires a different host from last_dev_host');
+  }
 }
 
 export async function deliveryRecipe(
@@ -877,7 +899,7 @@ export async function deliveryRecipe(
     if (profile.persist_session && output.sessionId && !output.sessionId.startsWith('orca:')) {
       await ctx.recordSession?.(runtime.kind, output.sessionId);
     }
-    if (output.runtimeFailure === 'quota') throw new Error(quotaAdvice(config, profileName, stage === 'test'));
+    if (output.runtimeFailure === 'quota') throw new Error(quotaAdvice(config, profileName, stage === 'test', ctx.runId));
     if (output.runtimeFailure) throw new Error(runtimeAdvice[output.runtimeFailure]);
     if (output.timedOut) throw new Error(`${stage} runtime timed out`);
     if (output.exitCode !== 0 || output.aborted || !output.fileOut) throw new Error(`${stage} runtime failed`);
@@ -1122,7 +1144,7 @@ export async function deliveryRecipe(
     parallelChecks: qaTarget.kind === 'gitlab-ci' ? qaTarget.parallel_checks : undefined,
     expectedRefSha: qaTarget.kind === 'gitlab-ci' ? qaTarget.expected_ref_sha : undefined,
     beforeQa(handoff) {
-      if (config.gitlab?.require_different_host && [hostname(), hostTag].includes(handoff.actual_host)) throw new Error('Independent QA requires a different host from last_dev_host');
+      assertIndependentQaHost(config, handoff.actual_host);
     },
     async test(ctx) {
       await store.appendTranscript(ctx.runId, { type: 'workflow', text: `[stage:Testing] ${recipe.planKey} · ${qaLabel}`,
@@ -1457,14 +1479,15 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
 export async function beginDelivery(repo: string, config: AgentConfig, configHash: string, recipe: DeliveryRecipe,
   execution: { runId?: string; requestId?: string; signal?: AbortSignal; recoverUnstarted?: boolean;
     overrideSnapshot?: Record<string, unknown>; probe?: boolean | (() => Promise<void>); timeouts?: ReturnType<typeof resolveEffectiveTimeouts>;
-    reverifyFrom?: { runId: string; requestId: string; specRevision: string };
-    reserveReverify?: (runId: string) => Promise<Pick<DeliveryInput, 'reverifyFromRunId' | 'reverifyDepth' | 'reverifyAttempts'>> } = {},
+    reverifyFrom?: { runId: string; requestId: string; specRevision: string; task: TaskSpec; approval: DesignApproval };
+    reserveReverify?: (runId: string, beforeReserve?: () => Promise<void>) =>
+      Promise<Pick<DeliveryInput, 'reverifyFromRunId' | 'reverifyDepth' | 'reverifyAttempts'>> } = {},
   request?: TestRequest) {
   if (Boolean(execution.reverifyFrom) !== Boolean(recipe.reverify) ||
       Boolean(execution.reserveReverify) !== Boolean(recipe.reverify)) {
     throw new Error('Use the authorized reverify command');
   }
-  const { timeouts = resolveEffectiveTimeouts(config), reserveReverify, ...runOptions } = execution;
+  const { timeouts = resolveEffectiveTimeouts(config), reverifyFrom, reserveReverify, ...runOptions } = execution;
   const { devProfile, qaProfile } = deliveryProfiles(config, recipe);
   validateRecipeTargetCommands(recipe, config.execution_targets[devProfile.execution_target]!, config.execution_targets[qaProfile.execution_target]!);
   const runId = execution.runId ?? randomUUID();
@@ -1475,10 +1498,23 @@ export async function beginDelivery(repo: string, config: AgentConfig, configHas
   }
   const preflight = typeof execution.probe === 'function' ? execution.probe : execution.probe
     ? () => requireQaProbe(config, repo, recipe.testProfile, execution.signal) : undefined;
+  const prepare = () => deliveryRecipe(repo, config, recipe, true, { timeouts });
+  let prepared: Awaited<ReturnType<typeof prepare>> | undefined;
+  let reservation: Awaited<ReturnType<NonNullable<typeof reserveReverify>>> | undefined;
+  const prepareReverify = async (checkHandoff?: () => Promise<void>) => {
+    reservation = await reserveReverify!(runId, async () => {
+      await preflight?.();
+      prepared = await prepare();
+      if (!isDeepStrictEqual(prepared.input.task, reverifyFrom!.task) ||
+          !isDeepStrictEqual(prepared.input.approval, reverifyFrom!.approval)) {
+        throw new Error('Approved design or task changed since the candidate handoff');
+      }
+      await checkHandoff?.();
+    });
+  };
   const start = async () => {
-    const { input, actions, resolvedRecipe, settleOrca, stopProgress } = await deliveryRecipe(repo, config, recipe, true, { timeouts });
+    const { input, actions, resolvedRecipe, settleOrca, stopProgress } = prepared ?? await prepare();
     try {
-      const reservation = await reserveReverify?.(runId);
       const state = await runDelivery({ ...input, ...runOptions, ...reservation, runId, configHash, recipe: resolvedRecipe }, actions);
       if (state.stage === 'Cancelled') await clearTaskOverrides(repo, recipe.planKey);
       await publishDelivery(repo, config, recipe.planKey, state);
@@ -1489,9 +1525,12 @@ export async function beginDelivery(repo: string, config: AgentConfig, configHas
     }
   };
   if (backend instanceof GitLabTaskBackend) {
-    return backend.withDeliveryLease(recipe, runId, false, start, request, { reverifyFrom: execution.reverifyFrom, preflight });
+    return backend.withDeliveryLease(recipe, runId, false, start, request, {
+      reverifyFrom, ...(reserveReverify ? { beforeClaim: prepareReverify } : { preflight }),
+    });
   }
-  await preflight?.();
+  if (reserveReverify) await prepareReverify();
+  else await preflight?.();
   return start();
 }
 

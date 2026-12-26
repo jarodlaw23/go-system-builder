@@ -462,6 +462,7 @@ export async function loadConfig(options: ConfigOptions) {
 
 async function resolveDeliveryConfig(options: ConfigOptions,
   { raw, sources, selected, selectedProject }: Awaited<ReturnType<typeof readDeliveryConfig>>) {
+  const explicitTriggerUsers = triggerActors(raw);
   let inheritedFixEnvironment: string | undefined;
   const fix = sources.get('fix'), dev = sources.get('dev');
   if (fix?.inheritsDev && fix.execution_target === 'override' && dev?.execution_target === 'override') {
@@ -510,11 +511,11 @@ async function resolveDeliveryConfig(options: ConfigOptions,
     !fixOrigin?.runtime || !fixOrigin?.model;
   const projectSource: ProjectSource = selectedProject.projectSource ??
     (selectedProject.name === 'external-project' ? { kind: 'external' } : await inRepoProjectSource(options.projectRoot));
-  return { config, config_hash: hash, sources, fixInheritsDev, projectSource, overrideKind: selected.kind,
+  return { config, config_hash: hash, sources, fixInheritsDev, projectSource, explicitTriggerUsers, overrideKind: selected.kind,
     overrideSnapshot: () => selected.kind === 'default' ? undefined : snapshotOverrides(selected.data) };
 }
 
-export function quotaAdvice(config: AgentConfig, profileName: string, qa = profileName === 'qa'): string {
+export function quotaAdvice(config: AgentConfig, profileName: string, qa = profileName === 'qa', runId?: string): string {
   const current = config.profiles[profileName];
   const opposite = qa ? [config.profiles.dev, config.profiles.fix] : [config.profiles.qa];
   const candidate = current && Object.values(config.profiles).find(other => {
@@ -526,7 +527,8 @@ export function quotaAdvice(config: AgentConfig, profileName: string, qa = profi
       !optionError(runtime, current.effort, config.tool_profiles[current.tool_profile]!.allowed_tools, other.model);
   });
   const alternative = candidate ? `可考虑 ${candidate.runtime}:${candidate.model}（访问权限和额度未验证）` : '选择有额度的通道';
-  return redactText(`模型额度不足，请等待恢复后按原配置重试。新任务${alternative}，用 --override 修改 profiles.${profileName} 的 runtime 和 model，或用 role set 后核对分工。`, environmentSecrets());
+  const existing = qa && runId ? `如需切换已有运行，先用 role check --run ${runId} --role qa 预检。获授权且交接就绪后再设置任务级 QA 并复验。` : '';
+  return redactText(`模型额度不足，额度恢复后可按原配置重试。${existing}新任务${alternative}，用 --override 修改 profiles.${profileName} 的 runtime 和 model，或用 role set 后核对分工。`, environmentSecrets());
 }
 
 export function assertAgentHost(host: AgentHost): void {

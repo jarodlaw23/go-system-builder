@@ -36,7 +36,8 @@ import { ops } from './ops.js';
 const usage = `agent-workflow --version
 agent-workflow project show|list|bind|unbind [--project DIR] [--global FILE]
 agent-workflow role show|set|clear|default [--project DIR]
-agent-workflow reverify --run ID [--project DIR] [--probe-qa] [--force-reverify]
+agent-workflow role check --run ID --role qa [--project DIR] [--global FILE] [--runtime R --model M --effort E --where TARGET] [--json]
+agent-workflow reverify --run ID [--project DIR] [--global FILE] [--override FILE] [--probe-qa] [--force-reverify]
 agent-workflow doctor [--project DIR] [--plan-key KEY | --run ID] [--global FILE] [--override FILE] [--check-remote] [--probe-qa]
 agent-workflow validate CONTRACT FILE
 agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix] [--orca-bot NAME [--project DIR]]

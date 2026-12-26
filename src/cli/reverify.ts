@@ -1,0 +1,283 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
+import { userInfo } from 'node:os';
+import { resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { loadConfig, type ConfigOptions } from '../config/loader.js';
+import { handoffGate } from '../engine/gates.js';
+import { assertDispatcherHost, errorCode, isSafeId, readLeaseOwner, withLease } from '../engine/lease.js';
+import type { DeliveryInput, DeliveryState } from '../engine/runner-delivery.js';
+import { countReverifyAttempts, resolveReverifyDepth } from '../engine/run-observability.js';
+import { FileStateStore } from '../engine/store.js';
+import { assertCleanCandidate, git, isSha, resolveCommit } from '../integrations/git.js';
+import { GitLabTaskBackend } from '../integrations/gitlab.js';
+import { assertIsolatedWorktree } from '../integrations/worktree.js';
+import { assertIndependentQaHost, beginDelivery, deriveDeliveryRecipe, savedRecipe, taskBackend, validateReverifyQa, type DeliveryRecipe } from './workflows.js';
+
+type Loaded = Awaited<ReturnType<typeof loadConfig>>;
+type AuthorityOptions = Pick<ConfigOptions, 'projectRoot' | 'globalPath'>;
+type OriginalRun = { store: FileStateStore; state: DeliveryState; saved: Awaited<ReturnType<typeof savedRecipe>> };
+type HandoffManifest = Pick<DeliveryInput, 'task' | 'approval' | 'expectedBuildId'> & { base: string };
+type Authorization = { source: 'gitlab' | 'local'; actor: string | null; allowed: boolean; diagnostic?: string };
+const authorityLocation = '请在受信调度端核对全局配置、项目配置或外部项目绑定，并沿用原运行的 --global 来源。';
+const resumeAdvice = '恢复原配置及其指纹后，可在可续跑节点按原 QA resume。';
+const missingHandoff = 'Reverify requires a complete, approved candidate handoff';
+const unsubmitted = 'Retained worktree has unsubmitted work or could not be verified. Save and submit your work or resume with the original configuration.';
+const invalidStage = (stage: DeliveryState['stage']) => ['Done', 'Cancelled', 'PausedDesign', 'PausedRedline'].includes(stage);
+
+export async function readReverifyRun(repo: string, runId: string): Promise<OriginalRun> {
+  if (!isSafeId(runId)) throw new Error('Invalid run ID');
+  const store = new FileStateStore(repo);
+  const state = await store.readState<DeliveryState>(runId);
+  if (!state?.stage || state.runId !== runId) throw new Error('Delivery run not found');
+  return { store, state, saved: await savedRecipe(repo, runId) };
+}
+
+export async function reverifyAuthority(opts: AuthorityOptions) {
+  const authority = await loadConfig({ projectRoot: opts.projectRoot, globalPath: opts.globalPath });
+  assertDispatcherHost(authority.config.dispatcher_host);
+  return authority;
+}
+
+async function authorizeReverify(repo: string, original: OriginalRun, authority: Loaded, effective: Loaded['config']): Promise<Authorization> {
+  const { config } = authority, { recipe } = original.saved;
+  const gitlabRun = recipe.gitlabIssue != null;
+  if (gitlabRun !== Boolean(config.gitlab) || gitlabRun !== Boolean(effective.gitlab)) {
+    throw new Error('[AW_REVERIFY_BACKEND] Reverify requires the original task backend. ' + authorityLocation + resumeAdvice);
+  }
+  if (!config.gitlab) {
+    const actor = userInfo().username;
+    const allowed = config.allowed_trigger_users.includes(actor);
+    return { source: 'local', actor, allowed, ...(!allowed && {
+      diagnostic: '[AW_REVERIFY_LOCAL_ACTOR] Reverify requires an authorized trigger user. 本机系统用户 ' +
+        actor + ' 不在权威配置的 allowed_trigger_users 中。' + authorityLocation + resumeAdvice,
+    }) };
+  }
+  if (!isDeepStrictEqual(config.gitlab, effective.gitlab) ||
+      !isDeepStrictEqual(config.allowed_trigger_users, effective.allowed_trigger_users) ||
+      config.dispatcher_host !== effective.dispatcher_host || config.max_reverify !== effective.max_reverify) {
+    throw new Error('[AW_REVERIFY_OVERRIDE] GitLab 复验的任务覆盖不能更改 GitLab 后端或授权策略。' + authorityLocation + resumeAdvice);
+  }
+
+  const backend = new GitLabTaskBackend(repo, config.gitlab, authority.explicitTriggerUsers);
+  if (typeof recipe.gitlabIssue !== 'string' || !await backend.ownsDelivery(recipe.gitlabIssue, original.state.runId)) {
+    throw new Error('[AW_REVERIFY_GITLAB_OWNER] Reverify requires the current GitLab delivery owner and candidate handoff. ' +
+      '请核对原项目 API、项目标识、Issue 和调度端的归属记录。' + authorityLocation + resumeAdvice);
+  }
+  if (!authority.explicitTriggerUsers?.length) {
+    return { source: 'gitlab', actor: null, allowed: false,
+      diagnostic: '[AW_REVERIFY_GITLAB_ALLOWLIST] Reverify requires an authorized trigger user. 请由管理员在权威配置显式填写 GitLab 用户名 allowed_trigger_users。' +
+        authorityLocation + resumeAdvice };
+  }
+
+  let username: string;
+  try {
+    username = await backend.credentialUsername();
+  } catch (error) {
+    return { source: 'gitlab', actor: null, allowed: false, diagnostic: (error as Error).message + resumeAdvice };
+  }
+  const allowed = authority.explicitTriggerUsers.includes(username);
+  const actor = backend.redact(username);
+  return { source: 'gitlab', actor, allowed, ...(!allowed && {
+    diagnostic: '[AW_REVERIFY_GITLAB_ACTOR] Reverify requires an authorized trigger user. GitLab 凭据属主 ' +
+      actor + ' 不在权威配置的 allowed_trigger_users 中。' + authorityLocation + resumeAdvice,
+  }) };
+}
+
+async function checkRetainedDraft(repo: string, { state, store }: OriginalRun, readOnly: boolean) {
+  const draft = resolve(repo, '.agent-runtime/worktrees', state.runId);
+  try {
+    const ref = 'refs/agent-workflow/drafts/' + state.runId;
+    const [info, orcaDraft, draftRefs] = await Promise.all([
+      lstat(draft).catch(error => {
+        if (errorCode(error) !== 'ENOENT') throw error;
+        return undefined;
+      }),
+      store.readArtifact(state.runId, 'orca-draft.json'),
+      git(repo, ['for-each-ref', '--format=%(refname)', ref]),
+    ]);
+    if (draftRefs.split('\n').includes(ref) ||
+        (orcaDraft !== undefined && !isDeepStrictEqual(JSON.parse(orcaDraft), {}))) throw new Error(unsubmitted);
+    if (!info && !state.worktreePreserved) return;
+    if (readOnly) {
+      // Inspect the registry without creating or acquiring its write lease.
+      const listing = await git(repo, ['worktree', 'list', '--porcelain', '-z']);
+      const entry = listing.split('\0\0').map(fields => fields.split('\0')).find(([path]) => path === 'worktree ' + draft);
+      if (!info?.isDirectory() || !entry?.includes('detached') ||
+          entry.some(value => value.startsWith('locked') || value.startsWith('prunable'))) throw new Error('Unverified worktree');
+    } else {
+      await assertIsolatedWorktree(draft);
+    }
+    await assertCleanCandidate(draft, state.candidateSha);
+  } catch {
+    throw new Error(unsubmitted);
+  }
+}
+
+async function readCandidateHandoff(repo: string, original: OriginalRun, raw: string, manifest: string): Promise<HandoffManifest> {
+  const { state, saved: { recipe } } = original;
+  if (!state.developer || !state.requestId || !state.specRevision || !isSha(state.candidateSha)) throw new Error(missingHandoff);
+  const handoff = JSON.parse(raw), prior = JSON.parse(manifest) as HandoffManifest;
+  const phase = state.stage === 'Paused' ? state.paused_from_stage : state.stage;
+  // A crash may leave a Testing or ReadyForTest candidate without a live lease.
+  const handoffRequest = phase === 'Testing' && state.retryFromRequestId && handoff.request_id === state.retryFromRequestId
+    ? state.retryFromRequestId : state.requestId;
+  handoffGate(handoff, { requestId: handoffRequest, candidateSha: state.candidateSha, specRevision: state.specRevision,
+    planKey: recipe.planKey, expectedBuildId: prior.expectedBuildId });
+  for (const key of ['actual_runtime', 'actual_model', 'actual_host'] as const) {
+    if (handoff[key] !== state.developer[key]) throw new Error('Developer identity no longer matches the candidate handoff');
+  }
+  if (!recipe.baseSha || prior.base !== recipe.baseSha || prior.task?.plan_key !== recipe.planKey ||
+      prior.approval?.specRevision !== state.specRevision ||
+      await resolveCommit(repo, state.candidateSha) !== state.candidateSha) {
+    throw new Error('Reverify requires the original candidate and baseline');
+  }
+  return prior;
+}
+
+const handoffFiles = ({ state, store }: OriginalRun) => Promise.all([
+  store.readArtifact(state.runId, 'handoff.json'), store.readArtifact(state.runId, 'delivery-input.json'),
+]);
+
+async function readBudget({ store, state, saved }: OriginalRun, limit: number) {
+  const { usedAttempts, damagedRunIds } = await countReverifyAttempts(store, saved.recipe.planKey, state.candidateSha);
+  return { limit, usedAttempts, damagedRunCount: damagedRunIds.length };
+}
+
+type Budget = Awaited<ReturnType<typeof readBudget>>;
+const budgetWarning = ({ damagedRunCount }: Budget) => damagedRunCount ? ` · 存疑运行记录 ${damagedRunCount} 份` : '';
+const limitMessage = (budget: Budget) => `[AW_REVERIFY_LIMIT] 同一候选已使用 ${budget.usedAttempts} 次复验，上限 ${budget.limit}${budgetWarning(budget)}。需要人工授权后使用 --force-reverify。`;
+const requireBudget = (budget: Budget, force: boolean) => {
+  if (budget.usedAttempts >= budget.limit && !force) throw new Error(limitMessage(budget));
+};
+
+function qaDescription(loaded: Loaded, name: string) {
+  const config = loaded.config;
+  const profile = Object.hasOwn(config.profiles, name) ? config.profiles[name] : undefined;
+  return profile ? { profile: name, runtime: profile.runtime, model: profile.model, requestedEffort: profile.effort ?? null,
+    where: profile.execution_target, environment: profile.environment_target, host: profile.agent_host,
+    allowedTools: config.tool_profiles[profile.tool_profile]!.allowed_tools } : null;
+}
+
+export async function checkReverify(opts: AuthorityOptions, original: OriginalRun, authority: Loaded, effective: Loaded) {
+  const { projectRoot: repo } = opts;
+  const { state, saved } = original;
+  const authorization = await authorizeReverify(repo, original, authority, effective.config);
+  const proposedName = effective.config.profiles.qa ? 'qa' : effective.config.default_profile;
+  validateReverifyQa(effective.config, proposedName);
+  const old = await loadConfig({ ...opts, runId: state.runId }).catch(() => undefined);
+  const originalQa = old?.config_hash === saved.configHash ? qaDescription(old, saved.recipe.testProfile) : null;
+  const readiness = await checkHandoff();
+  return {
+    runId: state.runId, planKey: saved.recipe.planKey, stage: state.stage, originalQa,
+    originalQaDetail: originalQa ? '已按运行快照和原配置指纹还原。' : '无法按原指纹还原原 QA。请核对原运行的配置和快照。',
+    proposedQa: qaDescription(effective, proposedName), authorization, ...readiness,
+    detail: '预检只读，未切换 QA。模型访问、额度和 QA 结果均未验证。正式执行仍须在锁内重新鉴权并核对最新审批、归属和 GitLab MR。',
+  };
+
+  async function checkHandoff(): Promise<{ handoff: { status: 'waiting' | 'ready' | 'invalid' | 'limit'; detail: string }; budget: Budget | null }> {
+    const result = (status: 'waiting' | 'ready' | 'invalid' | 'limit', detail: string, budget: Budget | null = null) =>
+      ({ handoff: { status, detail }, budget });
+    if (invalidStage(state.stage)) return result('invalid', missingHandoff);
+    try {
+      const lease = await readLeaseOwner(repo, state.runId);
+      if (lease.status === 'invalid') return result('invalid', '无法核对原运行的锁。请在原调度端查看运行状态。');
+      if (lease.status === 'live' || lease.status === 'unknown_host') {
+        return result('waiting', '原运行仍持锁。请等待安全交接节点并保留当前设置。');
+      }
+      const [raw, manifest] = await handoffFiles(original);
+      const phase = state.stage === 'Paused' ? state.paused_from_stage : state.stage;
+      if (!raw && ['ReadyForDev', 'Developing', 'StaticGating', 'SelfChecking', 'FixingProduct', 'FixingTest'].includes(phase ?? '')) {
+        return result('waiting', '开发交接尚未完成。请保留当前设置并在交接后重新预检。');
+      }
+      if (!raw || !manifest) return result('invalid', missingHandoff);
+      try {
+        await checkRetainedDraft(repo, original, true);
+      } catch {
+        return result('invalid', unsubmitted);
+      }
+      const prior = await readCandidateHandoff(repo, original, raw, manifest);
+      try {
+        assertIndependentQaHost(effective.config, state.developer!.actual_host);
+      } catch {
+        return result('invalid', '项目要求开发与 QA 分属不同主机。请在符合要求且持有原归属的受信调度端复验。');
+      }
+      deriveDeliveryRecipe(effective.config, saved.recipe.planKey, { task: prior.task }, state.candidateSha, { skipSelfCheck: true });
+      const budget = await readBudget(original, authority.config.max_reverify ?? 2);
+      if (budget.usedAttempts >= budget.limit) return result('limit', limitMessage(budget), budget);
+      return result('ready', '本地候选和开发交接可核对。请在正式复验前确认原运行仍处于可切换节点。', budget);
+    } catch {
+      return result('invalid', '本地交接、候选、保留草稿或拟选检查配置无法核实。请核对原运行的交接与配置。');
+    }
+  }
+}
+
+export async function reverify(opts: AuthorityOptions & { overridePath?: string }, runId: string, probe: boolean, force: boolean) {
+  const repo = opts.projectRoot;
+  return withLease(repo, runId, async () => {
+    const original = await readReverifyRun(repo, runId);
+    const { state, saved } = original;
+    const authority = await reverifyAuthority(opts);
+    await checkRetainedDraft(repo, original, false);
+    const [raw, manifest] = await handoffFiles(original);
+    if (invalidStage(state.stage) || !raw || !manifest) throw new Error(missingHandoff);
+    const prior = await readCandidateHandoff(repo, original, raw, manifest);
+
+    const { config, config_hash, overrideSnapshot } = await loadConfig({ ...opts, planKey: saved.recipe.planKey });
+    const authorization = await authorizeReverify(repo, original, authority, config);
+    if (!authorization.allowed) throw new Error(authorization.diagnostic);
+    const limit = authority.config.max_reverify ?? 2;
+    assertIndependentQaHost(config, state.developer!.actual_host);
+    requireBudget(await readBudget(original, limit), force);
+
+    const backend = taskBackend(repo, config);
+    const approved = await backend.assertReady(saved.recipe.planKey);
+    if (!isDeepStrictEqual(approved.task, prior.task) || !isDeepStrictEqual(approved.approval, prior.approval)) {
+      throw new Error('Approved design or task changed since the candidate handoff');
+    }
+    if (saved.recipe.gitlabIssue && saved.recipe.gitlabIssue !== approved.id) throw new Error('Reverify requires the original task backend');
+    const selected = deriveDeliveryRecipe(config, saved.recipe.planKey, { task: approved.task }, state.candidateSha, { skipSelfCheck: true });
+    validateReverifyQa(config, selected.testProfile);
+    const recipe: DeliveryRecipe = {
+      ...saved.recipe, testProfile: selected.testProfile,
+      fixedCheckCommands: selected.fixedCheckCommands, supplementCommands: selected.supplementCommands,
+      candidateSha: state.candidateSha, developer: state.developer, fixProfile: undefined, verificationOnly: true, reverify: true,
+    };
+    const next = await beginDelivery(repo, config, config_hash, recipe, {
+      requestId: randomUUID(), overrideSnapshot: overrideSnapshot(), probe,
+      reverifyFrom: { runId, requestId: state.requestId!, specRevision: state.specRevision!, task: prior.task, approval: prior.approval },
+      reserveReverify: (nextRunId, beforeReserve) => reserveReverify(repo, original, nextRunId, limit, force, beforeReserve),
+    });
+    console.log(JSON.stringify(next, null, 2));
+    return next.exitCode;
+  });
+}
+
+async function reserveReverify(repo: string, original: OriginalRun, nextRunId: string, limit: number, force: boolean,
+  beforeReserve?: () => Promise<void>) {
+  const { store, state, saved } = original;
+  const { planKey } = saved.recipe, { candidateSha, runId } = state;
+  const id = 'reverify-' + createHash('sha256').update(JSON.stringify([planKey, candidateSha])).digest('hex').slice(0, 32);
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      return await withLease(repo, id, async lease => {
+        const budget = await readBudget(original, limit);
+        requireBudget(budget, force);
+        // Check the current budget before probing, and charge only after a successful probe and handoff recheck.
+        await beforeReserve?.();
+        const warning = budgetWarning(budget);
+        if (warning) console.error('复验次数核对' + warning);
+        const attempt = { reverifyFromRunId: runId, reverifyDepth: await resolveReverifyDepth(store, runId) + 1,
+          reverifyAttempts: budget.usedAttempts + 1 };
+        await lease.fenced(() => store.writeArtifact(nextRunId, 'reverify-reservation.json',
+          JSON.stringify({ planKey, candidateSha, ...attempt })));
+        return attempt;
+      });
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== `Lease ${id} is already held` || Date.now() >= deadline) throw error;
+      await delay(25);
+    }
+  }
+}

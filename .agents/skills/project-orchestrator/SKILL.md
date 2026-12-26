@@ -22,7 +22,7 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 1. 若全局或项目尚未接入，经用户确认后执行 `agent-workflow setup --dev <runtime:model> --qa <runtime:model> --auto-fix`（一次性写入全局默认，已有时可用 `--force` 更新）与 `agent-workflow init . --minimal`。若 `init` 或 `doctor` 探测到旧版 `loop-harness` 残留，只用一句话提示用户先运行 `agent-workflow migrate --cleanup-legacy --project . --dry-run` 核对待清理与待抢救业务资产清单，**经人工确认后再执行 `--apply`**（仅在确认旧基线分支已在 Git 历史留存时才追加 `--purge-evidence`），迁移手册位于框架源码仓的 `docs/guides/migration-from-legacy.md`。
 2. 与用户只确认关心的选型（其余由引擎自动展开）：
    - `dev` / `qa` / `fix` 的客户端、模型与可选 `effort`（若已在全局 `~/.config/agent-workflow/config.yaml` 配好默认模型，项目 `.workflow/project.yaml` **可免写模型**，临时切换用 `role set --plan-key KEY`，恢复与合前确认读取运行快照）；
-   - 默认沿用项目的测试位置。用户指定 `where` 时只从受信项目的已登记目标选择，核对执行目标与隔离环境。用 `role set --plan-key KEY --role qa --where 目标名` 单次覆盖，前提是该项目已给目标绑定环境。区分客户端主机和检查位置。旧目标无绑定时同时核对角色环境。连通检查不代表验收通过。
+   - 默认沿用项目的测试位置。用户指定 `where` 时只从受信项目的已登记目标选择，核对执行目标与隔离环境。未启动的任务用 `role set --plan-key KEY --role qa --where 目标名` 单次覆盖，前提是该项目已给目标绑定环境。已有运行先做 QA 切换预检。区分客户端主机和检查位置。旧目标无绑定时同时核对角色环境。连通检查不代表验收通过。
    - 测试命令 `checks`（如 `self-check`、`fixed-e2e`）及是否启用自动返修 `auto_fix`。
 3. 在 `.workflow/project.yaml` 原有角色下只改用户指定的字段，沿用 `profiles` 或简写，保留权限、主机、检查和环境。用 `agent-workflow doctor --project .` 核对角色、强度来源和客户端探测结果。区分额度、限流与权限错误。新 QA 通道经授权可用 `doctor --probe-qa` 做真实只读探测，可能消耗额度。不同别名可能共用额度，未经同意不切换。首次接入 GitLab 时，按授权用 `agent-workflow gitlab bootstrap --project .` 补齐阶段标签与看板列。
 4. 若用户在 Orca 中使用常驻 Bot 调度（多个独立主力业务项目推荐**一项目一 Bot** 防串台与记忆污染），可执行 `agent-workflow setup --orca-bot <bot名> [--project <项目目录>]` 首次生成单项目专管骨架或按托管标记块无损刷新 `~/.orca/bots/<name>/SOUL.md`（保留顶部自定义项目绑定、默认 UI 原型模型偏好与人设）。
@@ -84,7 +84,9 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 
 ## 用户要求切换角色时
 
-- 用 `role show --plan-key KEY` 或 `role show --run ID` 核对当前分工、执行位置和来源。可替代配置的额度和访问权限需要验证。
-- 将“只切开发”“仅改返修强度”“QA 用客户端默认”“换 QA 目标”映射为 `role set` 的对应角色字段。用户同时指定开发和返修时加 `--also-fix`。将“恢复本单默认”映射为 `role clear`。
+- 用 `role show --plan-key KEY` 或 `role show --run ID` 核对当前分工、执行位置和来源。未启动任务可以离线使用 `role set` 设置指定角色字段。用户同时指定开发和返修时加 `--also-fix`。将“恢复本单默认”映射为 `role clear`。
+- 已有运行换 QA 模型、强度或测试位置时，先用 `role check --run ID --role qa`，按需附上拟用的 `--runtime`、`--model`、`--effort`、`--where`。预检只读，核对原角色、所选角色、身份和本地交接，模型访问、额度和 QA 结论需另行验证。拒绝时保留当前覆盖和运行状态。交接未完成或运行仍活跃时等待合适节点，切换前重新检查。
+- 预检和复验沿用原单的受信全局配置来源（原单显式使用 `--global` 时沿用同一文件），拒绝临时指定的授权文件。GitLab 新旧项目均以项目凭据属主和显式 `allowed_trigger_users` 授权，纯本地任务沿用系统用户名。共享凭据只证明对应账号，名单问题交维护人核对。[身份与恢复说明](../../references/gitlab-and-remote-ci.md#切换-qa-通道与复验)
+- 预检通过且获授权后，按需安全暂停，用 `role set --plan-key KEY --role qa` 写入对应字段，再用 `role show --plan-key KEY` 核对设置，确认交接与候选后用 `reverify --run ID` 发起新请求。原运行按原指纹和原 QA 续跑，存在未提交草稿时先按原配置处理。
 - 长期配置用 `role default` 预览，用户确认后加 `--apply`。由 Bot 管理临时任务配置。
-- 用户授权模型探测后，可选择 `doctor --probe-qa` 单独探测，或用 `run delivery --probe-qa`、`dispatch --once --probe-qa` 在远端 CI 前检查。已有完整候选且需换 QA 通道时，先核对运行、交接和候选，再用 `reverify --run ID` 发起新请求。原运行的指纹和证据保留，存在未提交草稿时先按原配置处理。
+- 真实模型探测需单独授权。可用 `doctor --probe-qa` 单独探测，或在交付、单次派发和复验时加 `--probe-qa`，探测可能消耗额度。

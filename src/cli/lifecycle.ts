@@ -1,22 +1,22 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { lstat, realpath } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
 import { hostname, userInfo } from 'node:os';
 import { resolve } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { clearTaskOverrides } from '../config/overrides.js';
 import { loadConfig, readData } from '../config/loader.js';
 import { consumeTestRequest, dispatchOnce, type Consume, type TestNote, type TestRequest } from '../engine/dispatcher.js';
-import { handoffGate, mergeHeadGate } from '../engine/gates.js';
-import { assertDispatcherHost, errorCode, isSafeId, requestLeaseCancellation, requestLeasePause, withLease } from '../engine/lease.js';
+import { mergeHeadGate } from '../engine/gates.js';
+import { isSafeId, requestLeaseCancellation, requestLeasePause, withLease } from '../engine/lease.js';
 import { assertManifestTimeoutsMatch, type DeliveryInput, type DeliveryState, runDelivery, runSnapshot, sessionSummary, verifySealedPass } from '../engine/runner-delivery.js';
-import { assertObservabilityOptions, countReverifyAttempts, formatRunSummary, readRunObservability, resolveReverifyDepth } from '../engine/run-observability.js';
+import { assertObservabilityOptions, formatRunSummary, readRunObservability } from '../engine/run-observability.js';
 import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
 import { FileStateStore } from '../engine/store.js';
-import { assertCleanCandidate, isAncestor, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
+import { isAncestor, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
 import { GitLabHttpError, GitLabTaskBackend } from '../integrations/gitlab.js';
-import { assertIsolatedWorktree, assertWorktreeCapability, recoverOwnedWorktree } from '../integrations/worktree.js';
+import { assertWorktreeCapability, recoverOwnedWorktree } from '../integrations/worktree.js';
 import { clearOrcaDraft, finalizeOrcaRun } from '../integrations/orca.js';
+import { reverify } from './reverify.js';
 import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, requireQaProbe, resolveApprovedTask, resolveEffectiveTimeouts, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
 export function assertMergeExecuteOption(command: string | undefined, argv: string[]): void {
@@ -183,71 +183,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     console.log('Cancelled'); return 0;
   }
 
-  if (command === 'reverify') {
-    return withLease(repo, runId, async () => {
-      const state = await read();
-      const { recipe: original } = await savedRecipe(repo, runId);
-      const draft = resolve(repo, '.agent-runtime/worktrees', runId);
-      const hasDraft = await lstat(draft).then(() => true, error => {
-        if (errorCode(error) === 'ENOENT') return false;
-        throw error;
-      });
-      if (hasDraft || state.worktreePreserved) {
-        try {
-          await assertIsolatedWorktree(draft);
-          await assertCleanCandidate(draft, state.candidateSha);
-        } catch {
-          throw new Error('Retained worktree has unsubmitted work or could not be verified. Save and submit your work or resume with the original configuration.');
-        }
-      }
-      const phase = state.stage === 'Paused' ? state.paused_from_stage : state.stage;
-      if (['Done', 'Cancelled', 'PausedDesign', 'PausedRedline'].includes(state.stage) ||
-          !state.developer || !state.requestId || !state.specRevision || !isSha(state.candidateSha)) {
-        throw new Error('Reverify requires a complete, approved candidate handoff');
-      }
-      const raw = await store.readArtifact(runId, 'handoff.json');
-      const manifest = await store.readArtifact(runId, 'delivery-input.json');
-      if (!raw || !manifest) throw new Error('Reverify requires a complete, approved candidate handoff');
-      const handoff = JSON.parse(raw), prior = JSON.parse(manifest);
-      // A crash may leave a Testing or ReadyForTest candidate without a live lease.
-      const handoffRequest = phase === 'Testing' && state.retryFromRequestId && handoff.request_id === state.retryFromRequestId
-        ? state.retryFromRequestId : state.requestId;
-      handoffGate(handoff, { requestId: handoffRequest, candidateSha: state.candidateSha, specRevision: state.specRevision,
-        planKey: original.planKey, expectedBuildId: prior.expectedBuildId });
-      for (const key of ['actual_runtime', 'actual_model', 'actual_host'] as const) {
-        if (handoff[key] !== state.developer[key]) throw new Error('Developer identity no longer matches the candidate handoff');
-      }
-      if (!original.baseSha || prior.base !== original.baseSha || await resolveCommit(repo, state.candidateSha) !== state.candidateSha) {
-        throw new Error('Reverify requires the original candidate and baseline');
-      }
-
-      const { config, config_hash, overrideSnapshot } = await loadConfig({ ...opts, planKey: original.planKey });
-      const authority = (await loadConfig({ projectRoot: repo, globalPath: values.global })).config;
-      assertDispatcherHost(authority.dispatcher_host);
-      if (!authority.allowed_trigger_users.includes(userInfo().username)) throw new Error('Reverify requires an authorized trigger user');
-      const backend = taskBackend(repo, config);
-      const approved = await backend.assertReady(original.planKey);
-      if (!isDeepStrictEqual(approved.task, prior.task) || !isDeepStrictEqual(approved.approval, prior.approval) ||
-          approved.approval.specRevision !== state.specRevision) throw new Error('Approved design or task changed since the candidate handoff');
-      if (Boolean(original.gitlabIssue) !== (backend instanceof GitLabTaskBackend) ||
-          (original.gitlabIssue && original.gitlabIssue !== approved.id)) throw new Error('Reverify requires the original task backend');
-      const selected = deriveDeliveryRecipe(config, original.planKey, { task: approved.task }, state.candidateSha, { skipSelfCheck: true });
-      const recipe: DeliveryRecipe = {
-        ...original, testProfile: selected.testProfile,
-        fixedCheckCommands: selected.fixedCheckCommands, supplementCommands: selected.supplementCommands,
-        candidateSha: state.candidateSha, developer: state.developer, fixProfile: undefined, verificationOnly: true, reverify: true,
-      };
-      const timeouts = resolveEffectiveTimeouts(config);
-      const next = await beginDelivery(repo, config, config_hash, recipe, {
-        requestId: randomUUID(), overrideSnapshot: overrideSnapshot(), probe: values['probe-qa'], timeouts,
-        reverifyFrom: { runId, requestId: state.requestId, specRevision: state.specRevision },
-        reserveReverify: nextRunId => reserveReverify(repo, store, original.planKey, state.candidateSha,
-          runId, nextRunId, authority.max_reverify ?? 2, values['force-reverify'] === true),
-      });
-      console.log(JSON.stringify(next, null, 2));
-      return next.exitCode;
-    });
-  }
+  if (command === 'reverify') return reverify(opts, runId, values['probe-qa'] === true, values['force-reverify'] === true);
 
   const saved = await savedRecipe(repo, runId);
   const { config, config_hash } = await configured();
@@ -432,36 +368,4 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     }
   };
   return backend instanceof GitLabTaskBackend ? backend.withDeliveryLease(saved.recipe, runId, true, resume) : resume();
-}
-
-async function reserveReverify(
-  repo: string, store: FileStateStore, planKey: string, candidateSha: string,
-  parentRunId: string, nextRunId: string, limit: number, force: boolean,
-) {
-  const id = 'reverify-' + createHash('sha256').update(JSON.stringify([planKey, candidateSha])).digest('hex').slice(0, 32);
-  const deadline = Date.now() + 5_000;
-  // The lease rejects concurrent callers immediately. Wait only for this brief local scan and reservation.
-  for (;;) {
-    try {
-      return await withLease(repo, id, async lease => {
-        const { usedAttempts, damagedRunIds } = await countReverifyAttempts(store, planKey, candidateSha);
-        const warning = damagedRunIds.length ? ` · 存疑运行记录 ${damagedRunIds.length} 份` : '';
-        if (usedAttempts >= limit && !force) {
-          throw new Error(`[AW_REVERIFY_LIMIT] 同一候选已使用 ${usedAttempts} 次复验，上限 ${limit}${warning}。需要人工授权后使用 --force-reverify。`);
-        }
-        if (warning) console.error(`复验次数核对${warning}`);
-        const attempt = {
-          reverifyFromRunId: parentRunId,
-          reverifyDepth: await resolveReverifyDepth(store, parentRunId) + 1,
-          reverifyAttempts: usedAttempts + 1,
-        };
-        await lease.fenced(() => store.writeArtifact(nextRunId, 'reverify-reservation.json',
-          JSON.stringify({ planKey, candidateSha, ...attempt })));
-        return attempt;
-      });
-    } catch (error) {
-      if (!(error instanceof Error) || error.message !== `Lease ${id} is already held` || Date.now() >= deadline) throw error;
-      await delay(25);
-    }
-  }
 }

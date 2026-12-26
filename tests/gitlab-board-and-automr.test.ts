@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { hostname, tmpdir, userInfo } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -21,10 +21,14 @@ import { GitLabTaskBackend, parseIssueHandoffHeader } from '../dist/integrations
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
 const gitAuthor = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false'];
+const fixtureToken = 'synthetic-automr-credential';
+const fixtureGitLabUser = userInfo().username === 'automr-reviewer' ? 'automr-reviewer-alt' : 'automr-reviewer';
 type MrNote = { id: number; iid: number; body: string; author: { id: number } };
+type FixtureCredential = { user: unknown; status?: number; absent?: boolean };
 
 async function harness(t: TestContext, options: {
   mrNotes?: MrNote[]; screenshotJobs?: string[]; userUnavailable?: boolean;
+  credential?: FixtureCredential; allowedTriggerUsers?: string[];
   offlineDuringFix?: boolean; preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean; stackOnReadyMerge?: boolean;
   removeSourceBranch?: boolean; autoMerge?: boolean; beforeMerge?: () => number | void;
   fastFixOnCheckFailure?: boolean;
@@ -63,13 +67,19 @@ async function harness(t: TestContext, options: {
   }[] = [];
 
   const writes: string[] = [];
+  const requests: string[] = [];
+  const userRequests: boolean[] = [];
   const mergeAttempts: { iid: number; targetBranch: string; body: unknown }[] = [];
   const mrNotes = options.mrNotes ?? [];
   const server = createServer(async (req, res) => {
     const route = new URL(req.url!, 'http://127.0.0.1');
+    requests.push(`${req.method} ${route.pathname}`);
     const prefix = '/api/v4/projects/team%2Fdemo/';
     if (route.pathname === '/api/v4/user' && req.method === 'GET' && !options.userUnavailable) {
-      res.writeHead(200).end(JSON.stringify({ id: 101 }));
+      const authenticated = req.headers['private-token'] === fixtureToken;
+      userRequests.push(authenticated);
+      const { status = 200, user = authenticated ? { id: 101, username: fixtureGitLabUser } : { id: 101 } } = options.credential ?? {};
+      res.writeHead(status).end(JSON.stringify(user));
       return;
     }
     if (!route.pathname.startsWith(prefix)) { res.writeHead(404).end(); return; }
@@ -281,7 +291,8 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
   const noop = { command: process.execPath, args: ['--version'] };
   const configPath = join(root, 'global.json');
   await writeFile(configPath, JSON.stringify({
-    default_profile: 'dev', dispatcher_host: hostname(), allowed_trigger_users: [userInfo().username], auto_fix: true,
+    default_profile: 'dev', dispatcher_host: hostname(),
+    allowed_trigger_users: options.allowedTriggerUsers ?? [userInfo().username, fixtureGitLabUser], auto_fix: true,
     ...(options.fastFixOnCheckFailure === undefined ? {} : { fast_fix_on_check_failure: options.fastFixOnCheckFailure }),
     gitlab,
     profiles: {
@@ -311,7 +322,8 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
   const runCli = async (...args: string[]) => {
     try {
       const { stdout, stderr } = await exec(process.execPath, [cli, ...args, '--project', repo, '--global', configPath], {
-        cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, AGENT_WORKFLOW_ORCA: '0' },
+        cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, AGENT_WORKFLOW_ORCA: '0',
+          WORKFLOW_AUTOMR_TOKEN: options.credential?.absent ? undefined : fixtureToken },
       });
       return { code: 0, stdout, stderr };
     } catch (error) {
@@ -320,7 +332,8 @@ if (prompt.stage === 'develop' || prompt.stage === 'fix') {
       return failure;
     }
   };
-  return { root, remoteDir, repo, git, baseSha, gitlab, writes, labels, boards, issues, notes, mrs, mergeAttempts, configPath, runCli };
+  return { root, remoteDir, repo, git, baseSha, gitlab, writes, requests, userRequests,
+    labels, boards, issues, notes, mrs, mergeAttempts, configPath, runCli };
 }
 
 test('GitLab handoff template uses plain pre-merge notes', async () => {
@@ -1473,4 +1486,258 @@ test('the CLI rejects --execute outside approve --merge', async () => {
       code: 1, stderr: /--execute is only supported by approve --merge/,
     });
   }
+});
+
+async function snapshotGitLabRuntime(repo: string) {
+  const root = join(repo, '.agent-runtime');
+  const entries = await readdir(root, { recursive: true, withFileTypes: true });
+  return Object.fromEntries(await Promise.all(entries.map(async entry => {
+    const path = join(entry.parentPath, entry.name);
+    const fingerprint = entry.isFile() ? createHash('sha256').update(await readFile(path)).digest('hex')
+      : entry.isDirectory() ? 'directory' : 'other';
+    return [relative(root, path), fingerprint];
+  })));
+}
+
+test('GitLab QA switch preflight is read-only and reverify rechecks the credential owner on the same candidate', async t => {
+  const account = { id: 101, username: fixtureGitLabUser };
+  const credential = { user: account };
+  const h = await harness(t, { credential, allowedTriggerUsers: [account.username] });
+  const config = JSON.parse(await readFile(h.configPath, 'utf8'));
+  await writeFile(h.configPath, JSON.stringify({ ...config, max_reverify: 1,
+    tool_profiles: { ...config.tool_profiles, read: { allowed_tools: ['Read'] } } }));
+  const agent = join(h.root, 'agent.mjs'), invocations = join(h.root, 'agent-invocations');
+  const probeStarted = join(h.root, 'probe-started'), probeRelease = join(h.root, 'probe-release');
+  const fixture = await readFile(agent, 'utf8');
+  const probeFixture = fixture.replace("const prompt = JSON.parse(readFileSync(0, 'utf8'));", `
+const raw = readFileSync(0, 'utf8');
+if (raw.startsWith('Read only')) {
+  writeFileSync(${JSON.stringify(probeStarted)}, 'started');
+  const deadline = Date.now() + 20000;
+  while (!existsSync(${JSON.stringify(probeRelease)})) {
+    if (Date.now() > deadline) throw new Error('Fixture probe did not resume');
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  const result = JSON.stringify({value: readFileSync('probe.txt', 'utf8')});
+  console.log(JSON.stringify({type: 'result', is_error: false, result}));
+  process.exit(0);
+}
+const prompt = JSON.parse(raw);`);
+  await writeFile(agent, `import { appendFileSync, existsSync } from 'node:fs';\n` +
+    `appendFileSync(${JSON.stringify(invocations)}, 'invoked\\n');\n` + probeFixture);
+  const original = await deliverForMerge(h);
+  const store = new FileStateStore(h.repo), backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  const mr = h.mrs[0]!;
+  const mrRefs = () => h.git('ls-remote', 'origin', `refs/heads/${mr.source_branch}`);
+  const beforeRefs = mrRefs();
+  const readEvidence = async (runId: string) => {
+    const result = await store.readArtifact(runId, 'result.json');
+    const seal = await store.readArtifact(runId, 'result-seal.json');
+    assert.ok(result && seal);
+    assert.equal(JSON.parse(seal).digest, createHash('sha256').update(result).digest('hex'));
+    return { result, seal, handoff: await store.readArtifact(runId, 'handoff.json'),
+      manifest: await store.readArtifact(runId, 'delivery-input.json'), recipe: await store.readArtifact(runId, 'local-recipe.json') };
+  };
+  const originalEvidence = await readEvidence(original.runId);
+  const check = (...args: string[]) => h.runCli('role', 'check', '--run', original.runId, '--role', 'qa', '--json', ...args);
+  const beforeCheck = await snapshotGitLabRuntime(h.repo);
+  const beforeInvocations = await readFile(invocations, 'utf8');
+  const beforeRequests = h.requests.length;
+  const beforeUserRequests = h.userRequests.length;
+  const proposed = await check('--model', 'replacement-reviewer');
+  assert.equal(proposed.code, 0, proposed.stderr || proposed.stdout);
+  const info = JSON.parse(proposed.stdout);
+  assert.equal(info.originalQa.model, 'claude-test');
+  assert.equal(info.proposedQa.model, 'replacement-reviewer');
+  assert.equal(info.proposedQa.where, 'local');
+  assert.equal(info.authorization.source, 'gitlab');
+  assert.equal(info.authorization.actor, account.username);
+  assert.notEqual(info.authorization.actor, userInfo().username);
+  assert.equal(info.authorization.allowed, true);
+  assert.equal(info.handoff.status, 'ready');
+  assert.equal(info.budget.usedAttempts, 0);
+  assert.deepEqual(h.requests.slice(beforeRequests), ['GET /api/v4/user']);
+  assert.deepEqual(h.userRequests.slice(beforeUserRequests), [true]);
+  assert.deepEqual(await snapshotGitLabRuntime(h.repo), beforeCheck);
+  assert.equal(await readFile(invocations, 'utf8'), beforeInvocations);
+
+  const set = await h.runCli('role', 'set', '--plan-key', 'merge-candidate', '--role', 'qa', '--model', 'replacement-reviewer');
+  assert.equal(set.code, 0, set.stderr);
+  const beforeRetry = await snapshotGitLabRuntime(h.repo);
+  const pending = await check();
+  assert.equal(pending.code, 0, pending.stderr || pending.stdout);
+  assert.equal(JSON.parse(pending.stdout).originalQa.model, 'claude-test');
+  assert.equal(JSON.parse(pending.stdout).proposedQa.model, 'replacement-reviewer');
+  credential.user = { ...account, username: account.username.toUpperCase() };
+  const beforeDenial = h.writes.length, beforeReauth = h.userRequests.length;
+  const denied = await h.runCli('reverify', '--run', original.runId, '--probe-qa', '--force-reverify');
+  assert.equal(denied.code, 1, denied.stdout);
+  assert.match(denied.stderr, /Reverify requires an authorized trigger user.*GitLab/s);
+  assert.deepEqual(h.userRequests.slice(beforeReauth), [true]);
+  assert.equal(h.writes.length, beforeDenial);
+  assert.deepEqual(await snapshotGitLabRuntime(h.repo), beforeRetry);
+  assert.equal(await readFile(invocations, 'utf8'), beforeInvocations);
+  assert.equal((await backend.deliveryOwner('1'))?.runId, original.runId);
+
+  credential.user = account;
+  let probeOutcome: Awaited<ReturnType<typeof h.runCli>> | undefined;
+  const inFlight = h.runCli('reverify', '--run', original.runId, '--probe-qa').then(result => (probeOutcome = result));
+  const oldLabels = h.issues[0]!.labels;
+  try {
+    const deadline = Date.now() + 15000;
+    while (!await readFile(probeStarted, 'utf8').catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return '';
+    })) {
+      if (probeOutcome) assert.fail(probeOutcome.stderr || probeOutcome.stdout || 'Fixture exited before probing');
+      if (Date.now() > deadline) assert.fail('Fixture probe did not start');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    h.issues[0]!.labels = [...oldLabels, 'claimed:other-host'];
+    await writeFile(probeRelease, 'go');
+    const drift = await inFlight;
+    assert.equal(drift.code, 1, drift.stdout);
+    assert.match(drift.stderr, /GitLab delivery already claimed or advanced/);
+    assert.equal(h.writes.length, beforeDenial);
+    assert.equal(await readFile(invocations, 'utf8'), beforeInvocations + 'invoked\n');
+    assert.deepEqual(await snapshotGitLabRuntime(h.repo), beforeRetry);
+    assert.equal((await backend.deliveryOwner('1'))?.runId, original.runId);
+  } finally {
+    await writeFile(probeRelease, 'go');
+    await inFlight;
+    h.issues[0]!.labels = oldLabels;
+  }
+  const retest = await h.runCli('reverify', '--run', original.runId);
+  assert.equal(retest.code, 0, retest.stderr || retest.stdout);
+  const next = JSON.parse(retest.stdout) as DeliveryState;
+  const evidence = await readEvidence(next.runId);
+  assert.equal(next.stage, 'AwaitingMerge');
+  assert.equal(next.qa, 'passed');
+  assert.equal(next.candidateSha, original.candidateSha);
+  assert.equal(next.passedQaSha, original.candidateSha);
+  assert.deepEqual(next.developer, original.developer);
+  assert.notEqual(next.runId, original.runId);
+  assert.notEqual(next.requestId, original.requestId);
+  assert.equal(next.reverifyAttempts, 1);
+  assert.equal(h.mrs.length, 1);
+  assert.equal(JSON.parse(evidence.recipe!).recipe.mrIid, mr.iid);
+  assert.equal(mrRefs(), beforeRefs);
+  assert.equal(parseIssueHandoffHeader(h.issues[0]!.description)?.request_id, next.requestId);
+  assert.equal((await backend.deliveryOwner('1'))?.runId, next.runId);
+  const qa = JSON.parse(evidence.result);
+  assert.equal(qa.actual_model, 'replacement-reviewer');
+  assert.equal(qa.request_id, next.requestId);
+  assert.equal(qa.tested_commit, original.candidateSha);
+  assert.ok(Object.keys(JSON.parse(evidence.seal).proofs).length > 0);
+  assert.deepEqual(await readEvidence(original.runId), originalEvidence);
+  assert.deepEqual(await store.readState(original.runId), original);
+
+  const atLimit = await snapshotGitLabRuntime(h.repo);
+  const beforeLimit = h.writes.length, beforeLimitInvocations = await readFile(invocations, 'utf8');
+  const limitCheck = await h.runCli('role', 'check', '--run', next.runId, '--role', 'qa', '--json');
+  assert.equal(limitCheck.code, 1, limitCheck.stderr || limitCheck.stdout);
+  assert.equal(JSON.parse(limitCheck.stdout).handoff.status, 'limit');
+  assert.equal(JSON.parse(limitCheck.stdout).budget.usedAttempts, 1);
+  const overBudget = await h.runCli('reverify', '--run', next.runId, '--probe-qa');
+  assert.equal(overBudget.code, 1, overBudget.stdout);
+  assert.match(overBudget.stderr, /\[AW_REVERIFY_LIMIT\]/);
+  assert.equal(h.writes.length, beforeLimit);
+  assert.equal(await readFile(invocations, 'utf8'), beforeLimitInvocations);
+  assert.deepEqual(await snapshotGitLabRuntime(h.repo), atLimit);
+});
+
+test('GitLab QA switch rejects OS fallback and protected configuration substitutions before changing the run', async t => {
+  const systemUser = userInfo().username;
+  const credential: FixtureCredential = { user: { id: 101, username: fixtureGitLabUser } };
+  const otherAllowedUser = 'other-allowlisted-reviewer';
+  const h = await harness(t, { credential, allowedTriggerUsers: [systemUser, otherAllowedUser] });
+  const original = await deliverForMerge(h);
+  const config = JSON.parse(await readFile(h.configPath, 'utf8'));
+  const before = await snapshotGitLabRuntime(h.repo), beforeWrites = h.writes.length;
+  const originalIssue = structuredClone(h.issues[0]);
+  const reverify = (...args: string[]) => h.runCli('reverify', '--run', original.runId, '--force-reverify', ...args);
+  const preflight = await h.runCli('role', 'check', '--run', original.runId, '--role', 'qa', '--json');
+  assert.equal(preflight.code, 1, preflight.stderr || preflight.stdout);
+  assert.equal(JSON.parse(preflight.stdout).authorization.allowed, false);
+  const denied = await reverify();
+  assert.equal(denied.code, 1, denied.stdout);
+  assert.match(denied.stderr, /Reverify requires an authorized trigger user.*GitLab/s);
+  assert.ok(denied.stderr.includes(fixtureGitLabUser));
+  assert.ok(!denied.stderr.includes(otherAllowedUser));
+
+  const responseMarker = 'untrusted-identity-response-body';
+  for (const variant of [
+    { user: { id: 101, body: responseMarker } },
+    { user: { id: 0, username: systemUser } },
+    { user: { id: '101', username: systemUser } },
+    { user: { id: 101, username: `${systemUser}\n`, body: responseMarker } },
+    { user: { id: 101, username: systemUser, body: responseMarker }, status: 403 },
+    { user: { id: 101, username: systemUser }, absent: true },
+  ]) {
+    credential.user = variant.user;
+    credential.status = variant.status;
+    credential.absent = variant.absent;
+    const refused = await reverify('--probe-qa');
+    assert.equal(refused.code, 1, refused.stdout);
+    assert.match(refused.stderr, /GitLab.*(?:身份|凭据|identity|credential)|(?:身份|凭据|identity|credential).*GitLab/s);
+    assert.ok(!refused.stderr.includes(responseMarker));
+    assert.ok(!refused.stderr.includes(fixtureToken));
+  }
+  credential.user = { id: 101, username: systemUser };
+  credential.status = undefined;
+  credential.absent = false;
+
+  const overridePath = join(h.root, 'qa-override.json');
+  const alternativeApi = h.gitlab.api_base_url.replace(/\/api\/v4$/, '/alternative/api/v4');
+  const rejectedBeforeRequest = async (run: () => ReturnType<typeof reverify>) => {
+    const beforeRequests = h.requests.length;
+    const failure = await run();
+    assert.equal(failure.code, 1, failure.stdout);
+    assert.match(failure.stderr, /GitLab|AW_WRONG_DISPATCHER_HOST/);
+    assert.equal(h.requests.length, beforeRequests);
+  };
+  for (const override of [
+    { allowed_trigger_users: [fixtureGitLabUser] },
+    { dispatcher_host: 'untrusted-dispatcher.invalid' },
+    { max_reverify: 10 },
+    { gitlab: { api_base_url: alternativeApi } },
+    { gitlab: { project_id: 'team/replacement' } },
+    { gitlab: { token_env: 'OTHER_FIXTURE_CREDENTIAL' } },
+  ]) {
+    await writeFile(overridePath, JSON.stringify(override));
+    await rejectedBeforeRequest(() => reverify('--override', overridePath));
+  }
+
+  const { allowed_trigger_users: _actors, ...withoutAllowlist } = config;
+  await writeFile(h.configPath, JSON.stringify({ ...withoutAllowlist, qa: { model: 'claude-test' } }));
+  await rejectedBeforeRequest(reverify);
+  for (const changes of [{ api_base_url: alternativeApi }, { project_id: 'team/replacement' }]) {
+    await writeFile(h.configPath, JSON.stringify({ ...config, gitlab: { ...config.gitlab, ...changes } }));
+    await rejectedBeforeRequest(reverify);
+    await rejectedBeforeRequest(() => h.runCli('role', 'check', '--run', original.runId, '--role', 'qa', '--json'));
+  }
+
+  credential.user = { id: 101, username: fixtureGitLabUser };
+  await writeFile(h.configPath, JSON.stringify({ ...config, allowed_trigger_users: [fixtureGitLabUser],
+    gitlab: { ...config.gitlab, require_different_host: true } }));
+  const sameHost = await h.runCli('role', 'check', '--run', original.runId, '--role', 'qa', '--json');
+  assert.equal(sameHost.code, 1, sameHost.stderr || sameHost.stdout);
+  assert.match(JSON.parse(sameHost.stdout).handoff.detail, /不同主机/);
+  const refusedHost = await reverify('--probe-qa');
+  assert.equal(refusedHost.code, 1, refusedHost.stdout);
+  assert.match(refusedHost.stderr, /different host from last_dev_host/);
+  await writeFile(h.configPath, JSON.stringify({ ...config, allowed_trigger_users: [fixtureGitLabUser] }));
+  const afterPolicyChange = await h.runCli('role', 'check', '--run', original.runId, '--role', 'qa', '--json');
+  assert.equal(afterPolicyChange.code, 0, afterPolicyChange.stderr || afterPolicyChange.stdout);
+  assert.equal(JSON.parse(afterPolicyChange.stdout).originalQa, null);
+  assert.equal(JSON.parse(afterPolicyChange.stdout).proposedQa.model, 'claude-test');
+  for (const args of [['resume'], ['approve', '--merge']]) {
+    const priorRun = await h.runCli(...args, '--run', original.runId);
+    assert.equal(priorRun.code, 1, priorRun.stdout);
+    assert.match(priorRun.stderr, /Run configuration changed/);
+  }
+  assert.equal(h.writes.length, beforeWrites);
+  assert.deepEqual(await snapshotGitLabRuntime(h.repo), before);
+  assert.equal((await new GitLabTaskBackend(h.repo, h.gitlab).deliveryOwner('1'))?.runId, original.runId);
+  assert.deepEqual(h.issues[0], originalIssue);
 });

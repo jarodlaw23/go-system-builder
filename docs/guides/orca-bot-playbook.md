@@ -18,7 +18,7 @@
 3. **一需求一独立会话**：
    - 每个独立业务功能或专项修复建议在 Bot 下新开一个 Chat 会话；`Home` 会话留作跨任务总控看板（查询进度、汇总批次环境验收）。
 
-已登记仓外项目的 Bot 按自定义区指定的主检出运行 `agent-workflow project show --project DIR --orca-bot NAME`。报告列出安装版本、配置来源、受管规则和 Skill 遮蔽项。Bot 托管块与当前安装包匹配时显示 `current`，旧版显示 `outdated`。损坏标记退出 1，先检查自定义区和标记，再授权刷新。给业务仓接入私有配置时，`project bind` 先预览，确认后才加 `--apply`。[仓外绑定操作参考](advanced-reference.md#external-project)
+已登记仓外项目的 Bot 按自定义区指定的主检出运行 `agent-workflow project show --project DIR --orca-bot NAME`。报告列出安装版本、配置来源、受管规则和 Skill 遮蔽项。Bot 托管块与当前安装包匹配时显示 `current`，旧版显示 `outdated`。升级到 `fw-v0.5.6` 后，现有 Bot 需另行运行 `agent-workflow setup --orca-bot NAME` 刷新托管块，才能读取新版 QA 切换步骤。损坏标记退出 1，先检查自定义区和标记，再授权刷新。给业务仓接入私有配置时，`project bind` 先预览，确认后才加 `--apply`。[仓外绑定操作参考](advanced-reference.md#external-project)
 
 ---
 
@@ -61,18 +61,20 @@ Bot 锁设计 SHA → 建单 → 自动调度隔离开发 + 自测 + 独立只�
 
 ## 三、一句话切换模型与额度救急话术速查
 
-任何时候想换开发、QA、返修模型，或者某个供应商额度用光了，直接告诉 Bot。Bot 会调用 `agent-workflow role`、`doctor --probe-qa` 或 `reverify`，并在任务结束后清理临时角色配置。
+未启动的任务可以离线设置单次角色覆盖。已有运行需要换 QA 时，Bot 先查候选通道和复验权限，再按预检结果和用户授权处理。真实模型探测可能消耗额度，需要单独授权。
 
 | 你想做的事 | 直接对 Bot 说的话（示例） | Bot 后台自动执行 |
 | --- | --- | --- |
 | 查看当前各角色用的什么模型与测试环境 | “看一下当前模型分工和测试目标” | `role show` |
 | 单次只调整这单的开发模型或推理强度 | “这单开发用 codex，强度调到 ultra，返修不变” | `role set --plan-key KEY --role dev ...` |
 | 单次同时调整开发和返修 | “这单开发和返修都用 high 强度” | `role set --role dev ... --also-fix` |
-| 单次只换 QA 模型（例如原通道没额度了） | “QA 没额度了，帮我看下备用通道，这单 QA 换成 claude-b 并先预检一下” | 核对备用 `runtimes` → `role set --role qa` → `doctor --probe-qa` |
-| 代码和远程 CI 已经跑完，仅 QA 模型断了要换模型重审 | “候选不用重跑开发了，QA 换成 claude-b 对当前运行重新做独立验收” | `role set --role qa` → `reverify --run RUN_ID` |
-| 单次把远程 QA 临时切回本机跑 | “今天内网维护，这单 QA 改用本地测试目标” | `role set --plan-key KEY --role qa --where <本地目标>` |
+| 预检已在运行的任务改用备用 QA | “QA 没额度了，先查这单能否改用 claude-b” | 核对登记通道 → `role check --run ID --role qa --runtime claude-b` |
+| 已有完整候选，换 QA 后重新验收 | “同一个候选，换 claude-b 重做独立验收” | 先 `role check --run ID --role qa`，核对交接并获授权后按需安全暂停，再用 `role set --plan-key KEY --role qa ...`、`role show --plan-key KEY`、`reverify --run ID` |
+| 单次把远程 QA 临时切回本机跑 | “今天内网维护，这单 QA 改用本地测试目标” | 已有运行先 `role check --run ID --role qa --where <本地目标>`。未启动任务可直接按授权设置任务覆盖 |
 | 撤销这单的临时调整，恢复项目默认 | “这单恢复项目默认模型配置” | `role clear --plan-key KEY` |
 | 永久修改本项目的默认角色模型 | “以后这个项目的 QA 默认都改成 claude-b，先给我预览一下” | 先 `role default` 预览 diff，你确认后加 `--apply` 落盘 |
+
+预检报告原 QA、拟用 QA、测试位置、权限和交接状态。拒绝或仍需等待时，Bot 保留当前角色和运行状态，交接后在切换前再查。GitLab 项目按受信项目配置中的凭据属主和显式 `allowed_trigger_users` 验证，纯本地项目沿用本机系统用户名。共享凭据对应共享账号。Bot 使用原单的受信全局来源，旧项目名单由维护人核对。原运行按原配置指纹核对后用原 QA `resume`。正式复验重新检查权限并生成新请求，保留原候选、MR 和旧证据。 [完整预检、权限和恢复步骤](advanced-reference.md#qa-switch-preflight)
 
 ---
 

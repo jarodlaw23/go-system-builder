@@ -31,7 +31,7 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。当前本地正式标签为 `fw-v0.5.5`（[FW-0505 原型范式](docs/plans/fw-v0.5.5.md) · [FW-0504 只读基线包](docs/plans/fw-v0.5.4.md) · [FW-0503 可观测与熔断](docs/plans/fw-v0.5.3.md) · [ADR-003 架构治理](docs/decisions/ADR-003-v05-architecture-and-governance.md)）。Orca 开发与返修会话在超时、异常降级或运行暂停时先将未提交改动快照保存至 `refs/agent-workflow/drafts/<runId>` 再回滚工作树并清理复用记录，无头回退与 Orca 共用同一阶段超时预算。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本源码版本为 `fw-v0.5.6`（[FW-0506 QA 切换预检](docs/plans/fw-v0.5.6.md) · [FW-0505 原型范式](docs/plans/fw-v0.5.5.md) · [FW-0504 只读基线包](docs/plans/fw-v0.5.4.md) · [FW-0503 可观测与熔断](docs/plans/fw-v0.5.3.md) · [ADR-003 架构治理](docs/decisions/ADR-003-v05-architecture-and-governance.md)）。Orca 开发与返修会话在超时、异常降级或运行暂停时先将未提交改动快照保存至 `refs/agent-workflow/drafts/<runId>` 再回滚工作树并清理复用记录，无头回退与 Orca 共用同一阶段超时预算。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
 
 ```bash
 which agent-workflow
@@ -142,7 +142,11 @@ agent-workflow role show --project . --plan-key KEY
 agent-workflow run delivery --project . --plan-key KEY --probe-qa
 ```
 
-使用 `--probe-qa` 前由用户授权模型调用。探测通过后才启动交付。已有完整候选时，Bot 使用 `reverify --run ID` 发起独立复验。原运行继续使用自己的配置快照。
+使用 `--probe-qa` 前由用户授权模型调用。选择此探测时，探测通过后再启动交付。
+
+已有运行要换 QA 模型或测试位置时，先执行 `agent-workflow role check --run ID --role qa --where team-qa-ci`，按需传入拟用的 `--runtime`、`--model` 或 `--effort`。预检只读检查身份、角色和本地交接，保留原运行和复验次数。预检拒绝或提示等待时保留当前设置，待交接后再查。预检通过并获授权后，按需安全暂停，设置并核对任务级覆盖，再用 `reverify --run ID` 复验同一候选。原运行按原配置核对指纹后可用原 QA 续跑。
+
+新旧 GitLab 项目均须在受信配置的 `allowed_trigger_users` 中显式登记项目 GitLab 凭据属主的用户名。共享凭据只证明其对应账号。纯本地项目仍按本机系统用户名校验。现有 Bot 须刷新托管块后方可使用新版指导。 [身份、配置与恢复步骤](docs/guides/advanced-reference.md#qa-switch-preflight) · [Bot 托管块刷新](docs/guides/orca-bot-playbook.md)
 
 维护人可在 QA 目标下配置 [`build_checks`](docs/guides/advanced-reference.md#build-checks)，按实际改动先构建再跑原有必检，并根据[要验证的业务行为](docs/guides/advanced-reference.md#integration-checks)选择数据库、浏览器或部署验证。
 
@@ -253,7 +257,7 @@ qa: { runtime: review, model: review-model, effort: medium }
 | 项目体检 / 远端连通自检 / QA 只读通道预检 | `agent-workflow doctor --project . [--check-remote] [--probe-qa]` |
 | 只读盘点运行态、孤立工作树与草稿引用 | `agent-workflow gc --project . --json` |
 | 旧框架只读预览与迁移清理 | `agent-workflow migrate --cleanup-legacy --project . --dry-run`（确认后加 `--apply`） |
-| 查询 / 单次切换 / 恢复 / 修改默认角色模型 | `agent-workflow role show` / `role set --plan-key KEY --role <dev\|qa\|fix> ...` / `role clear` / `role default [--apply]` |
+| 查询 / 已有运行换 QA 预检 / 单次切换 / 恢复 / 修改默认角色模型 | `agent-workflow role show` / `role check --run ID --role qa` / `role set --plan-key KEY --role <dev\|qa\|fix> ...` / `role clear` / `role default [--apply]` |
 | 查看最近运行列表与状态 | `agent-workflow runs --limit 10` / `agent-workflow status --run RUN_ID [--summary]` |
 | 初始化 GitLab 看板与盘点分支 | `agent-workflow gitlab bootstrap` / `agent-workflow gitlab branches` |
 | 免胶水交付 / 已有候选换 QA 复验 / 队列领单 | `agent-workflow run delivery --plan-key KEY` / `agent-workflow reverify --run RUN_ID` / `agent-workflow gitlab next [--run [--drain]]` |

@@ -149,9 +149,27 @@ export class GitLabClient {
   }
 
   // The token owner is an API-level resource. Keep caller-supplied paths project-scoped.
+  private async authenticatedUserBody(): Promise<string> {
+    return (await this.readUrl(new URL('../../user', this.url), {})).body;
+  }
+
   protected async authenticatedUserId(): Promise<string> {
-    const { body } = await this.readUrl(new URL('../../user', this.url), {});
-    return gitlabId(this.json<{ id: number }>(body).id);
+    return gitlabId(this.json<{ id: number }>(await this.authenticatedUserBody()).id);
+  }
+
+  async credentialUsername(): Promise<string> {
+    if (!process.env[this.config.token_env]?.trim()) {
+      throw new Error('[AW_GITLAB_IDENTITY] 缺少项目 GitLab 凭据。请在受信调度端检查项目配置 gitlab.token_env 指定的环境变量。');
+    }
+    try {
+      const user = JSON.parse(await this.authenticatedUserBody()) as { id?: unknown; username?: unknown } | null;
+      if (typeof user?.id !== 'number' || !Number.isSafeInteger(user.id) || user.id <= 0 ||
+          !exact(/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}$/, user.username) ||
+          /(?:\.|\.git|\.atom)$/i.test(user.username)) throw new Error('Invalid GitLab user');
+      return user.username;
+    } catch {
+      throw new Error('[AW_GITLAB_IDENTITY] 无法取得有效的 GitLab 凭据属主。请检查受信项目配置 gitlab 的连接、凭据有效期和账号读取权限。');
+    }
   }
 
   async text(path: string, options: RequestOptions = {}): Promise<string> {
@@ -483,25 +501,38 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     return this.store.readState<{ runId: string; reverifyFrom?: string }>(this.key('delivery', gitlabId(issue)));
   }
 
+  async ownsDelivery(issue: string, runId: string): Promise<boolean> {
+    return this.matchesDeliveryOwner(await this.deliveryOwner(issue), runId);
+  }
+
+  private async matchesDeliveryOwner(owner: Awaited<ReturnType<GitLabTaskBackend['deliveryOwner']>>, runId: string): Promise<boolean> {
+    return owner?.runId === runId ||
+      (owner?.reverifyFrom === runId && !await this.store.readState(owner.runId));
+  }
+
   // One dispatcher directory. The run lease alone cannot exclude a second run ID.
   async withDeliveryLease<T>(binding: {
     planKey: string; gitlabIssue?: string | null; candidateSha?: string; mrIid?: number; workBranch?: string;
   }, runId: string, resume: boolean, work: () => Promise<T>, request?: TestRequest, options?: {
     reverifyFrom?: { runId: string; requestId: string; specRevision: string };
     preflight?: () => Promise<void>;
+    beforeClaim?: (checkHandoff: () => Promise<void>) => Promise<void>;
   }): Promise<T> {
     const iid = binding.gitlabIssue ?? (await this.getEntry(binding.planKey))?.id;
     if (!iid) throw new Error('Missing approved GitLab issue');
     const key = this.key('delivery', gitlabId(iid));
     return withLease(this.repo, key, async lease => {
-      const item = handoff(await this.request<Issue>(issuePath(iid)));
-      if (!item || item.id !== iid || item.task.plan_key !== binding.planKey ||
-          (item.issue.state && item.issue.state !== 'opened')) throw new Error('Stale GitLab issue binding');
-      await this.assertPublished(item, item.issue);
-      const { stage, routing, issue } = item;
+      const readBoundIssue = async () => {
+        const item = handoff(await this.request<Issue>(issuePath(iid)));
+        if (!item || item.id !== iid || item.task.plan_key !== binding.planKey ||
+            (item.issue.state && item.issue.state !== 'opened')) throw new Error('Stale GitLab issue binding');
+        await this.assertPublished(item, item.issue);
+        return item;
+      };
+      const item = await readBoundIssue();
+      const { routing } = item;
       const owner = await this.deliveryOwner(iid);
       const local = 'claimed:' + defaultHostLabel(this.config.host_label);
-      const claims = issue.labels.filter(l => l.startsWith('claimed:'));
       const allowed = ['stage:ready-dev', 'stage:ready-test', 'stage:rework'];
       // Only the dispatcher supplies an authenticated request, never the project recipe.
       const reverify = options?.reverifyFrom;
@@ -513,8 +544,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         const prior = await this.store.readState<{
           requestId?: string; retryFromRequestId?: string; candidateSha: string; specRevision?: string;
         }>(reverify.runId);
-        const unstarted = owner?.reverifyFrom === reverify.runId && !await this.store.readState(owner.runId);
-        if (resume || request || reverify.runId === runId || (owner?.runId !== reverify.runId && !unstarted) ||
+        if (resume || request || reverify.runId === runId || !await this.matchesDeliveryOwner(owner, reverify.runId) ||
             !prior || prior.requestId !== reverify.requestId || prior.specRevision !== reverify.specRevision ||
             item.approval.specRevision !== reverify.specRevision || prior.candidateSha !== binding.candidateSha ||
             routing.candidate_sha !== binding.candidateSha || !binding.mrIid || routing.mr_iid !== binding.mrIid ||
@@ -533,13 +563,17 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
             routing.passed_qa_sha === request.candidate_sha) allowed.push('stage:ready-merge');
       }
       if (resume) allowed.push('stage:blocked', 'stage:in-dev', 'stage:in-test', 'stage:developing', 'stage:testing');
-      if (!allowed.includes(stage) || (resume && owner && owner.runId !== runId) ||
-          claims.some(label => (!resume && !reverify) || label !== local)) {
-        const current = owner && exact(id, owner.runId) ? owner.runId : 'unknown';
-        const hosts = claims.map(label => exact(id, label.slice(8)) ? label : 'claimed:unknown');
-        throw new Error(this.redact(`GitLab delivery already claimed or advanced (#${iid}, ${stage}, owner run ${current}, ${hosts.join(', ') || 'unclaimed'}). ` +
-          'Check status --run for the current owner on its dispatcher. Resume only that run with its original configuration.'));
-      }
+      const assertAvailable = ({ stage, issue }: Entry) => {
+        const claims = issue.labels.filter(l => l.startsWith('claimed:'));
+        if (!allowed.includes(stage) || (resume && owner && owner.runId !== runId) ||
+            claims.some(label => (!resume && !reverify) || label !== local)) {
+          const current = owner && exact(id, owner.runId) ? owner.runId : 'unknown';
+          const hosts = claims.map(label => exact(id, label.slice(8)) ? label : 'claimed:unknown');
+          throw new Error(this.redact(`GitLab delivery already claimed or advanced (#${iid}, ${stage}, owner run ${current}, ${hosts.join(', ') || 'unclaimed'}). ` +
+            'Check status --run for the current owner on its dispatcher. Resume only that run with its original configuration.'));
+        }
+      };
+      assertAvailable(item);
       const previous = resume ? await this.store.readState<{
         candidateSha: string; stage: string; paused_from_stage?: string; requestId?: string; retryFromRequestId?: string;
       }>(runId) : undefined;
@@ -588,6 +622,17 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         await options.preflight();
         await checkHead();
       }
+      await options?.beforeClaim?.(async () => {
+        const latest = await readBoundIssue();
+        assertAvailable(latest);
+        if (!isDeepStrictEqual(latest.task, item.task) || !isDeepStrictEqual(latest.approval, item.approval) ||
+            latest.routing.request_id !== routing.request_id || latest.routing.mr_iid !== routing.mr_iid ||
+            latest.routing.candidate_sha !== routing.candidate_sha || latest.routing.work_branch !== routing.work_branch ||
+            latest.routing.last_dev_host !== routing.last_dev_host) {
+          throw new Error('Reverify requires the current GitLab delivery owner and candidate handoff');
+        }
+        await checkHead();
+      });
       // Pin before execution, so even a process death after the first state write is resumable.
       await lease.fenced(() => this.store.writeState(key, { runId, reverifyFrom: reverify?.runId }));
       try { return await work(); }
