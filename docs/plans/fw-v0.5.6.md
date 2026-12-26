@@ -38,4 +38,14 @@
 
 ## 交付记录
 
-只读基线预检完成。上轮 398 通过、1 默认跳过。Node 22、TypeScript、Git、本机隔离构建入口齐备。run design 命中 A、B、C 和 lightweight-ddd，doctor 核实本机工具入口。待填交付结果。
+只读基线预检完成。上轮 398 通过、1 默认跳过。Node 22、TypeScript、Git、本机隔离构建入口齐备。run design 命中 A、B、C 和 lightweight-ddd，doctor 核实本机工具入口。
+
+### 2026-12-26 本机验收与安装
+
+- 仓库 go-system-builder，分支 codex/workflow-lightweight。批准设计 d3c799fbf46cc0e54b39d721ee62940353a2b98d。使用 fw-v0.5.5 执行 `agent-workflow approve --brief` 和 `agent-workflow run delivery --plan-key FW-0506`。本机调度材料在 output/fw0506，含 design.json、config.json 和 check.cjs。构建环境为 macOS x64、Node v22.22.2。
+- 首轮 b207fc2d34356f7cee0f9b906b447bb775632e2b 通过静态门禁与构建。fixed-e2e 为 401 通过、1 失败、1 默认跳过。额度提示遗漏原文“等待”，引擎未启动首轮 QA，直接派单返修。仅在 src/config/loader.ts 恢复原提示。保留原测试和预检指引，返修定向 31 项通过。
+- **交接快照**　任务 FW-0506 · 运行 f34527f1-c239-442e-9988-0e7cd9e21ec5 · 本地 · MR 未绑定 · 候选 69169f51bf01b23b401bc089908e62e300912292 · 独立 QA 通过 · 请求 23092604-c57c-4428-9d1f-16daa9030c61 · 证据 result.json、result-seal.json · 首份回执 fixed-client-71d5cf32e18bd9f566c1a37b18d5d107.json
+- AC-1 通过，构建和版本核对成功。AC-2 第二轮 45 文件、403 项，402 通过、0 失败、0 取消、1 既有真实 CLI 冒烟默认跳过。独立只读 QA 由 Claude 适配器运行，报告模型 glm-5.4。按用户确认执行 `agent-workflow approve --merge --run f34527f1-c239-442e-9988-0e7cd9e21ec5 --override output/fw0506/config.json`，封印和原提交一致，状态 Done。仅本地快进到已验候选，未推送。
+- 按用户确认，使用已验提交的干净归档运行 npm ci、npm run build 和 npm pack。临时试装后以 npm install --global 安装本机 fw-v0.5.6，新登录终端亦已核验。新包 output/releases/agent-workflow-0.5.6.tgz 的 116 个文件与安装内容逐一一致。已验证旧包 output/releases/agent-workflow-0.5.5.tgz 的 115 个文件和升级前安装内容一致。需要回退时从仓库根目录执行 `npm install --global --offline --ignore-scripts ./output/releases/agent-workflow-0.5.5.tgz`，再核对版本和原配置。
+- 额外实测使用既有隔离夹具。首轮临时观测将模拟任务启动时的两次写入计入预检，在开发客户端已就绪后重新采样。确认 GitLab 活跃期预检显示授权与等待并无写入，交接后预检和 role set 对应。已安装 CLI 对 local、ssh、gitlab-ci 三个别名的预检和实际设置均匹配，预检前后临时项目快照一致。
+- 未执行真实 GitLab、远程检查机和业务模型切换。未更改业务项目、在途运行和已安装 Bot。旧项目内的技能与 Bot 托管说明需另行同步才能自动采用新版操作顺序。
