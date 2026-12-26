@@ -528,7 +528,7 @@ export function quotaAdvice(config: AgentConfig, profileName: string, qa = profi
   });
   const alternative = candidate ? `可考虑 ${candidate.runtime}:${candidate.model}（访问权限和额度未验证）` : '选择有额度的通道';
   const existing = qa && runId ? `如需切换已有运行，先用 role check --run ${runId} --role qa 预检。获授权且交接就绪后再设置任务级 QA 并复验。` : '';
-  return redactText(`模型额度不足，额度恢复后可按原配置重试。${existing}新任务${alternative}，用 --override 修改 profiles.${profileName} 的 runtime 和 model，或用 role set 后核对分工。`, environmentSecrets());
+  return redactText(`模型额度不足，请等待恢复后按原配置重试。${existing}新任务${alternative}，用 --override 修改 profiles.${profileName} 的 runtime 和 model，或用 role set 后核对分工。`, environmentSecrets());
 }
 
 export function assertAgentHost(host: AgentHost): void {
