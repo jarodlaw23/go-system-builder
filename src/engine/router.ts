@@ -1,3 +1,4 @@
+import { withoutDocRefs } from './quick-fix.js';
 import { constants } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
@@ -44,7 +45,7 @@ export const hasUiIntent = (task: DesignInput) => mentionsUi(taskFields(task));
 
 export function routeDesign(task: DesignInput) {
   const fields = taskFields(task);
-  const text = fields.join(' ');
+  const text = [task.title, withoutDocRefs(task.description ?? ''), ...task.risks].join(' ');
   const transactional = finance.test(text);
   const restricted = access.test(text);
   const critical = transactional || restricted;
@@ -76,12 +77,12 @@ export function routeDesign(task: DesignInput) {
 
 export function routeTest(input: {
   requiredAcceptanceIds: readonly string[];
-  risks?: readonly string[];
+  risks?: readonly string[]; escalated?: boolean;
   supplementCommandIds?: readonly string[];
 }) {
   const risks = input.risks ?? [];
   const text = risks.join(' ');
-  const riskLevel = finance.test(text) || access.test(text) ? 'high' : mentionsUi(risks) || workflow.test(text) ? 'medium' : 'low';
+  const riskLevel = input.escalated || finance.test(text) || access.test(text) ? 'high' : mentionsUi(risks) || workflow.test(text) ? 'medium' : 'low';
   const evidenceLevel: EvidenceLevel = riskLevel === 'high' ? 4 : riskLevel === 'medium' ? 3 : 2;
   return {
     riskLevel, evidenceLevel, requiredAcceptanceIds: [...new Set(input.requiredAcceptanceIds)],

@@ -7,6 +7,15 @@
   "required": ["plan_key", "depth", "risks", "depends_on", "write_paths"],
   "properties": {
     "plan_key": { "$ref": "#/definitions/key" },
+    "hotfix": {
+      "type": "object", "additionalProperties": false,
+      "required": ["production_branch", "deployed_sha", "rollback_ref"],
+      "properties": {
+        "production_branch": { "$ref": "#/definitions/path" },
+        "deployed_sha": { "$ref": "#/definitions/sha" },
+        "rollback_ref": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/+@:-]{0,159}$" }
+      }
+    },
     "depth": { "enum": ["system", "module", "feature", "arch", "quick_change", "bug_fix"] },
     "title": { "$ref": "#/definitions/text" },
     "description": { "$ref": "#/definitions/text" },

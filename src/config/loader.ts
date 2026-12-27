@@ -10,6 +10,8 @@ import { configDirectoryError, optionError, resolveConfigDirectory } from '../ad
 import { environmentSecrets, protectProcessEnvironment, redactText } from '../adapters/process-tree.js';
 import { validateContract, validateGitLabConfig, validateGitLabTarget } from '../contracts/validator.js';
 import type { ExecutionTarget } from '../executors/interface.js';
+import { assertSafeBranchName } from '../integrations/git.js';
+import type { QuickFixPolicy } from '../engine/quick-fix.js';
 import type { GitLabConfig } from '../integrations/gitlab.js';
 import type { AgentHost, EnvironmentTarget, Profile, RuntimeSpec, ToolProfile } from '../types/index.js';
 
@@ -17,7 +19,13 @@ const frameworkRoot = new URL('../../', import.meta.url);
 const reserved = new Set(['__proto__', 'prototype', 'constructor']);
 type RecordValue = Record<string, unknown>;
 
+export interface DeliveryPolicy {
+  quick_fix?: QuickFixPolicy & { standard_checks?: string[] };
+  hotfix?: { production_branch: string; staging_branch: string; environment: string };
+  priority_queue?: boolean;
+}
 export interface AgentConfig {
+  delivery_policy?: DeliveryPolicy;
   default_profile: string; dispatcher_host: string; gitlab?: GitLabConfig; auto_fix?: boolean; keep_skills?: string[];
   stage_timeout_ms?: number; check_timeout_ms?: number; min_free_disk_mb?: number;
   stage_stall_timeout_ms?: number; fast_fix_on_check_failure?: boolean; max_reverify?: number;
@@ -144,7 +152,15 @@ async function readEffectiveConfig(options: ConfigOptions, sources?: ProfileSour
   let raw: RecordValue = {};
   let authorityHost: unknown;
   for (const [name, layer] of Object.entries(layers)) {
-    if (name === 'override') authorityHost = raw.dispatcher_host;
+    if ((name === 'override' || name === 'global') && Object.hasOwn(layer, 'delivery_policy')) {
+      throw new Error('delivery_policy must be registered in the project configuration');
+    }
+    if (name === 'override') {
+      authorityHost = raw.dispatcher_host;
+      if (raw.delivery_policy && ['gitlab', 'allowed_trigger_users', 'dispatcher_host'].some(k => Object.hasOwn(layer, k))) {
+        throw new Error('Delivery policy forbids overriding GitLab or dispatcher authority');
+      }
+    }
     if (sources) {
       const record = (role: string, spec: unknown) => {
         if (!isRecord(spec)) return;
@@ -184,11 +200,12 @@ function gitLabProject(api: string, project: unknown): string {
 }
 
 export async function loadTaskBackendConfig(options: ConfigOptions, auditBranches = false):
-    Promise<{ gitlab?: GitLabConfig; protectedRefs?: string[] }> {
+    Promise<{ gitlab?: GitLabConfig; protectedRefs?: string[]; priorityQueue?: boolean }> {
   const { raw } = await readEffectiveConfig(options);
   const gitlab = taskBackendGitLab(raw);
   if (!gitlab) return {};
-  if (!auditBranches) return { gitlab };
+  const priority = priorityOptions(raw);
+  if (!auditBranches) return { gitlab, ...priority };
   const refs = [gitlab.base_branch, gitlab.target_branch, gitlab.deployment_job?.ref];
   const project = gitLabProject(gitlab.api_base_url, gitlab.project_id);
   for (const target of Object.values(isRecord(raw.execution_targets) ? raw.execution_targets : {})) {
@@ -196,7 +213,11 @@ export async function loadTaskBackendConfig(options: ConfigOptions, auditBranche
     validateGitLabTarget(target);
     if (gitLabProject(target.api_base_url as string, target.project_id) === project) refs.push(target.ref as string);
   }
-  return { gitlab, protectedRefs: refs.filter((ref): ref is string => !!ref) };
+  const hotfix = isRecord(raw.delivery_policy) && raw.delivery_policy.hotfix;
+  if (isRecord(hotfix)) {
+    for (const key of ['production_branch', 'staging_branch']) refs.push(nonEmpty(hotfix[key], 'Invalid hotfix branch'));
+  }
+  return { gitlab, ...priority, protectedRefs: refs.filter((ref): ref is string => !!ref) };
 }
 
 export async function loadTriggerActors(options: ConfigOptions): Promise<string[] | undefined> {
@@ -226,11 +247,15 @@ export async function loadGitLabDispatchAuthority(options: ConfigOptions): Promi
   return dispatcherHost(authorityHost);
 }
 
+function priorityOptions(raw: RecordValue): { priorityQueue?: boolean } {
+  return isRecord(raw.delivery_policy) && raw.delivery_policy.priority_queue === true ? { priorityQueue: true } : {};
+}
+
 export async function loadGitLabDispatchConfig(options: ConfigOptions) {
   const { raw, authorityHost } = await readEffectiveConfig(options);
   const gitlab = taskBackendGitLab(raw);
   if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml (or external project binding)');
-  return { gitlab, actors: triggerActors(raw), authorityHost: dispatcherHost(authorityHost) };
+  return { gitlab, ...priorityOptions(raw), actors: triggerActors(raw), authorityHost: dispatcherHost(authorityHost) };
 }
 
 const designConfigKeys = ['gitlab', 'allowed_trigger_users', 'dispatcher_host', 'keep_skills', 'min_free_disk_mb'];
@@ -492,6 +517,17 @@ async function resolveDeliveryConfig(options: ConfigOptions,
   fillProfileDefaults(effective);
   validateContract('agent-config', effective);
   const config = effective as unknown as AgentConfig;
+  const hotfix = config.delivery_policy?.hotfix;
+  if (hotfix) {
+    const integration = config.gitlab?.target_branch;
+    const branches = [hotfix.production_branch, hotfix.staging_branch, integration];
+    if (!integration || new Set(branches.map(b => b?.toLowerCase())).size !== 3 ||
+        config.gitlab?.base_branch?.toLowerCase() === hotfix.production_branch.toLowerCase() ||
+        !explicitTriggerUsers?.length || !hotfix.environment.trim()) {
+      throw new Error('Hotfix requires distinct production, staging and integration branches and explicit GitLab actors');
+    }
+    for (const branch of branches) assertSafeBranchName(branch!);
+  }
   const tokenNames = Object.values(config.execution_targets).flatMap(target => target.kind === 'gitlab-ci' ? [target.token_env] : []);
   if (config.gitlab) tokenNames.push(config.gitlab.token_env);
   protectProcessEnvironment(tokenNames);

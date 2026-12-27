@@ -11,6 +11,7 @@ import type { WorkflowTask } from '../types/index.js';
 
 export type { DesignApproval } from '../engine/gates.js';
 export interface TaskSpec extends WorkflowTask {
+  hotfix?: { production_branch: string; deployed_sha: string; rollback_ref: string };
   depth: DesignDepth; title?: string; description?: string; risks: string[]; depends_on: string[];
   write_paths: string[]; forbidden_paths?: string[]; priority?: 'p0' | 'p1' | 'p2' | 'p3';
   task_mode?: 'dev_and_test' | 'test_only'; environment_note?: string; spec_revision?: string;
@@ -55,6 +56,10 @@ export function validatePlan(approval: DesignApproval, tasks: readonly TaskSpec[
   const accepted = new Set<string>();
   for (const task of tasks) {
     validateContract('task', task);
+    if (task.hotfix && (task.depends_on.length || task.task_mode === 'test_only' ||
+        !['quick_change', 'bug_fix'].includes(task.depth))) {
+      throw new Error('Hotfix requires a standalone development fix');
+    }
     if (accepted.has(task.plan_key)) throw new Error(`Duplicate plan_key: ${task.plan_key}`);
     accepted.add(task.plan_key);
     const ids = task.acceptance?.map(ac => ac.id) ?? [];

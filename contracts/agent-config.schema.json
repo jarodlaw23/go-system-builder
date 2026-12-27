@@ -12,6 +12,35 @@
     "default_profile": { "$ref": "#/definitions/key" },
     "dispatcher_host": { "$ref": "#/definitions/text" },
     "auto_fix": { "type": "boolean" },
+    "delivery_policy": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "priority_queue": { "type": "boolean" },
+        "quick_fix": {
+          "type": "object", "additionalProperties": false, "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "dev_effort": { "enum": ["low", "medium"] },
+            "qa_effort": { "enum": ["low", "medium"] },
+            "checks_by_path": {
+              "type": "object", "maxProperties": 128,
+              "propertyNames": { "pattern": "^(?!/)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//)[^:\\\\\\u0000-\\u001f*?]+$" },
+              "additionalProperties": { "$ref": "#/definitions/policyChecks" }
+            },
+            "standard_checks": { "$ref": "#/definitions/policyChecks" }
+          }
+        },
+        "hotfix": {
+          "type": "object", "additionalProperties": false,
+          "required": ["production_branch", "staging_branch", "environment"],
+          "properties": {
+            "production_branch": { "$ref": "#/definitions/text" },
+            "staging_branch": { "$ref": "#/definitions/text" },
+            "environment": { "$ref": "#/definitions/text" }
+          }
+        }
+      }
+    },
     "fast_fix_on_check_failure": { "type": "boolean" },
     "max_reverify": { "type": "integer", "minimum": 0, "maximum": 10 },
     "stage_timeout_ms": { "type": "integer", "minimum": 10000, "maximum": 7200000 },
@@ -68,6 +97,7 @@
     }
   },
   "definitions": {
+    "policyChecks": { "type": "array", "uniqueItems": true, "maxItems": 64, "items": { "$ref": "#/definitions/key" } },
     "key": {
       "type": "string",
       "pattern": "^(?!(?:constructor|prototype|__proto__)$)[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"

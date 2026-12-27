@@ -12,6 +12,8 @@ import {
   acceptanceGate, assertDesignUnchanged, checkStaticDelta, designGate, evidenceReceiptGate,
   handoffGate, mergeHeadGate, selfCheckGate, testRepairPaths,
 } from './gates.js';
+import { quickDecision } from './quick-fix.js';
+import type { DeliveryPolicy } from '../config/loader.js';
 import { FileStateStore } from './store.js';
 import { ManualPause, withCancellation, withLease, type Lease } from './lease.js';
 import { clipUtf8, safePromptText, stripRedactedKeyPrefixes } from './prompt-builder.js';
@@ -31,6 +33,7 @@ export type DeliveryContext = {
   runId: string; stage: DeliveryStage; lease: Lease;
   failureKind?: FixKind | 'self_check'; retryFromRequestId?: string;
   qaRepairAttempt?: number;
+  selection?: ReturnType<typeof quickDecision>;
   humanInterventions?: string[]; worktreeWipSummary?: string;
   designResume?: {
     priorCandidateSha: string; priorBaseSha?: string; priorSpecRevision: string;
@@ -81,6 +84,7 @@ export interface DeliveryInput extends ReverifyLineage {
   devExpectedBuildId?: string; stageTimeoutMs?: number; checkTimeoutMs?: number; stageStallTimeoutMs?: number;
   selfCheckCommand: string; supplementCommands: readonly string[]; fixedCheckCommands?: readonly string[];
   buildChecks?: BuildChecks;
+  quickFixPolicy?: DeliveryPolicy['quick_fix'];
   runId?: string; candidateSha?: string; developer?: AgentIdentity; allowedFiles?: readonly string[];
   signal?: AbortSignal; requestId?: string; configHash?: string; recipe?: object; backend?: TaskBackend;
   resumeStage?: PauseSource | 'ReadyForDev'; recoverUnstarted?: boolean;
@@ -156,22 +160,32 @@ export function deliveryClientId(requestId: string, stage: string, command: stri
 
 // A repair's gateBase covers only the last edit. Recompute against the locked task
 // baseline on every attempt, including a replay of a previously sealed QA report.
-async function candidateChecks(input: Pick<DeliveryInput, 'repo' | 'buildChecks' | 'fixedCheckCommands' | 'supplementCommands'>, base: string, candidate: string) {
-  const fixed = input.fixedCheckCommands ?? [];
-  const supplements = input.supplementCommands;
+async function candidateChecks(input: Pick<DeliveryInput, 'repo' | 'task' | 'quickFixPolicy' | 'buildChecks' | 'fixedCheckCommands' | 'supplementCommands'>,
+  base: string, state: Pick<DeliveryState, 'candidateSha' | 'productFixes' | 'testFixes' | 'selfFixes'>) {
+  const candidate = state.candidateSha, policy = input.quickFixPolicy;
   const builds = new Set<string>();
+  const changes = input.buildChecks || policy ? await gitDiffEntries(input.repo, base, candidate) : [];
   if (input.buildChecks) {
-    const changes = await gitDiffEntries(input.repo, base, candidate);
     for (const [command, paths] of Object.entries(input.buildChecks)) {
       if (paths.some(rule => changes.some(({ path }) => rule.endsWith('/') ? path.startsWith(rule) : path === rule))) {
         builds.add(command);
       }
     }
   }
-  return {
-    fixedCheckCommands: [...new Set([...builds, ...fixed])],
-    supplementCommands: supplements.filter(id => !builds.has(id)),
-  };
+  let selection: ReturnType<typeof quickDecision> | undefined;
+  if (policy) {
+    // Never persist the patch. An unreadable or oversized diff requires the standard checks.
+    const diff = await git(input.repo, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '-U0', base, candidate, '--'])
+      .catch(() => undefined);
+    selection = quickDecision(input.task, policy, {
+      paths: changes.map(({ path }) => path), patch: diff?.slice(0, 65536) ?? '',
+      truncated: diff === undefined || diff.length > 65536,
+      fixes: state.productFixes + state.testFixes + state.selfFixes,
+    });
+  }
+  const standard = selection?.mode === 'standard' ? policy?.standard_checks ?? [] : [];
+  const fixed = new Set([...builds, ...input.fixedCheckCommands ?? [], ...selection?.checks ?? [], ...standard]);
+  return { selection, fixedCheckCommands: [...fixed], supplementCommands: input.supplementCommands.filter(id => !fixed.has(id)) };
 }
 
 // Bind both new and legacy seals to the command that produced the receipt, even when
@@ -336,12 +350,12 @@ type SnapshotState = Pick<DeliveryState, 'runId' | 'candidateSha' | 'requestId' 
 // A linked merge transfers code between two tasks. Recheck the issued receipts as
 // well as the report seal without creating an evidence directory in preflight.
 export async function checkRepairEvidence(repo: string, store: FileStateStore, state: DeliveryState,
-  input: Pick<DeliveryInput, 'task' | 'expectedBuildId' | 'buildChecks' | 'fixedCheckCommands' | 'supplementCommands'> &
+  input: Pick<DeliveryInput, 'task' | 'expectedBuildId' | 'buildChecks' | 'quickFixPolicy' | 'fixedCheckCommands' | 'supplementCommands'> &
     { base: string }, expectedRefSha?: string) {
   const pass = await verifySealedPass(store, state);
   if (!pass.ok || !pass.seal || !state.requestId) throw new Error('Missing or mismatched repair QA seal');
   const { runId, requestId, candidateSha } = state;
-  const commands = await candidateChecks({ ...input, repo }, input.base, candidateSha);
+  const commands = await candidateChecks({ ...input, repo }, input.base, state);
   const proofs = await verifiedProofs({ runId, requestId, candidateSha }, store, commands, pass.seal, expectedRefSha, input.expectedBuildId);
   const criteria = input.task.acceptance ?? [];
   await assertPassingDeliveryEvidence(pass.result, {
@@ -625,7 +639,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     stageTimeoutMs: input.stageTimeoutMs, checkTimeoutMs: input.checkTimeoutMs, stageStallTimeoutMs: input.stageStallTimeoutMs,
     selfCheckCommand: input.selfCheckCommand, fastFixOnCheckFailure: input.fastFixOnCheckFailure,
     supplementCommands: input.supplementCommands, fixedCheckCommands: input.fixedCheckCommands,
-    buildChecks: input.buildChecks, allowedFiles: input.allowedFiles, configHash: input.configHash, reverify: input.reverify,
+    buildChecks: input.buildChecks, quickFixPolicy: input.quickFixPolicy, allowedFiles: input.allowedFiles, configHash: input.configHash, reverify: input.reverify,
     ...lineage });
   const old = previous ? await store.readArtifact(runId, 'delivery-input.json') : undefined;
   assertManifestTimeoutsMatch(old, input);
@@ -921,7 +935,10 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         } catch (error) { await pause(error); break; }
         await mark('ReadyForTest');
       }
-      const checks = await candidateChecks(input, base, state.candidateSha);
+      const checks = await candidateChecks(input, base, state);
+      if (checks.selection) await artifact('check-selection.json', JSON.stringify({
+        candidate: state.candidateSha, ...checks.selection, checks: checks.fixedCheckCommands,
+      }));
       if (state.stage === 'ReadyForTest' && !checks.fixedCheckCommands.length) await mark('Testing');
       const handoffBody = await store.readArtifact(runId, 'handoff.json');
       if (!handoffBody) throw new Error('Missing persisted handoff');
@@ -1007,7 +1024,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
                   if (continueAt === 'ReadyForTest' && await readFastFix(store, state)) await artifact('fast-fix.json', '{}');
                   await mark('Testing');
                 }
-                raw = await actions.test({ ...context(qaCwd), buildId: expectedBuildId, sessionId: randomUUID(),
+                raw = await actions.test({ ...context(qaCwd), selection: checks.selection, buildId: expectedBuildId, sessionId: randomUUID(),
                   evidenceRoot, handoff, fixedEvidence, supplement, supplementCommands: checks.supplementCommands });
               }
             }

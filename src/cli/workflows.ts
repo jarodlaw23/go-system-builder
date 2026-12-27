@@ -12,6 +12,7 @@ import { assertAgentHost, loadConfig, loadOptionalApproveConfig, loadTaskBackend
 import { clearTaskOverrides } from '../config/overrides.js';
 import { probeQa } from './probe-qa.js';
 import { runDesign } from '../engine/runner-design.js';
+import { quickDecision } from '../engine/quick-fix.js';
 import { routeTest, loadEvidence, type EvidenceRef } from '../engine/router.js';
 import { assembleStageContext, safePromptText } from '../engine/prompt-builder.js';
 import { prepareQaBaselineBundle, type QaBaselineMetadata } from '../engine/qa-baseline.js';
@@ -21,7 +22,7 @@ import { cancelRemoteIntent, runRemoteIntent, type RemoteIntentRequest, type Rem
 import { withLease } from '../engine/lease.js';
 import { FileStateStore, transcriptSink } from '../engine/store.js';
 import { evidenceReceiptGate } from '../engine/gates.js';
-import { formatDiagnostic, validateRecipeTargetCommands, validateRecipeTaskCoverage, validateTaskAcceptanceChecks } from '../engine/recipe-checks.js';
+import { assertKnownTargetCommand, formatDiagnostic, validateRecipeTargetCommands, validateRecipeTaskCoverage, validateTaskAcceptanceChecks } from '../engine/recipe-checks.js';
 import { GitLabCIExecutor, screenshotLink } from '../executors/gitlab-ci.js';
 import type { ExecutionRequest, ExecutionResult, ExecutionTarget, RemoteStatus } from '../executors/interface.js';
 import { GitLabTaskBackend, defaultHostLabel, publicText, type GitLabRouting } from '../integrations/gitlab.js';
@@ -293,6 +294,12 @@ export function deriveDeliveryRecipe(
     }
     fixedCheckCommands = [...fixed];
     supplementCommands = [...supplements].filter(id => !fixed.has(id));
+  }
+  if (entry && config.delivery_policy?.quick_fix?.enabled) {
+    const decision = quickDecision(entry.task, config.delivery_policy.quick_fix);
+    const additions = decision.mode === 'standard' ? config.delivery_policy.quick_fix.standard_checks ?? [] : [];
+    fixedCheckCommands = [...new Set([...fixedCheckCommands, ...decision.checks, ...additions])];
+    supplementCommands = supplementCommands.filter(id => !fixedCheckCommands.includes(id));
   }
   const recipe = {
     planKey, developProfile, testProfile, ...(fixProfile && entry?.task.task_mode !== 'test_only' && entry?.stage !== 'stage:ready-test' ? { fixProfile } : {}),
@@ -664,6 +671,21 @@ export async function deliveryRecipe(
   if (backend instanceof GitLabTaskBackend) validateGitLabRef(recipe);
   const approved = await backend.assertReady(recipe.planKey);
   if (starting) validateRecipeTaskCoverage(recipe, approved.task, qaTarget);
+  const quick = config.delivery_policy?.quick_fix;
+  const quickFixPolicy = quick?.enabled ? quick : undefined;
+  const initial = quickFixPolicy && quickDecision(approved.task, quickFixPolicy);
+  if (quickFixPolicy && initial) {
+    // All approved commands and base checks remain mandatory even for a custom recipe.
+    const defaults = deriveDeliveryRecipe(config, recipe.planKey, { task: approved.task }, recipe.candidateSha, { skipSelfCheck: recipe.reverify });
+    const extra = recipe.reverify || recipe.verificationOnly ? quickFixPolicy.standard_checks ?? [] : [];
+    const fixed = [...new Set([...recipe.fixedCheckCommands ?? [], ...defaults.fixedCheckCommands ?? [], ...extra])];
+    const supplements = recipe.supplementCommands.filter(id => !fixed.includes(id));
+    recipe = { ...recipe, fixedCheckCommands: fixed, supplementCommands: supplements };
+    validateRecipeTargetCommands(recipe, devTarget, qaTarget);
+    for (const command of [...quickFixPolicy.standard_checks ?? [], ...Object.values(quickFixPolicy.checks_by_path ?? {}).flat()]) {
+      assertKnownTargetCommand(qaTarget, command, { message: 'Unregistered policy check: ' + command });
+    }
+  }
   const testOnly = approved.task.task_mode === 'test_only';
   const issueEntry = backend instanceof GitLabTaskBackend ? await backend.getEntry(recipe.planKey) : undefined;
   if (recipe.gitlabIssue && issueEntry?.id !== recipe.gitlabIssue) throw new Error('Stale GitLab issue binding');
@@ -729,12 +751,22 @@ export async function deliveryRecipe(
   const invoke = async (ctx: DeliveryContext, profileName: string, stage: 'develop' | 'fix' | 'test',
     directives: object, allowedPaths: readonly string[],
     { readOnlyDirs, qaBaseline }: { readOnlyDirs?: readonly string[]; qaBaseline?: QaBaselineMetadata } = {}) => {
-    const profile = Object.hasOwn(config.profiles, profileName) && config.profiles[profileName];
+    let profile = Object.hasOwn(config.profiles, profileName) && config.profiles[profileName];
     if (!profile) throw new Error('Unknown stage profile');
     if (stage === 'test' && profile.persist_session) throw new Error('Independent QA cannot enable persist_session');
     assertAgentHost(config.agent_hosts[profile.agent_host]!);
     const runtime = config.runtimes[profile.runtime]!;
     const toolProfile = config.tool_profiles[profile.tool_profile]!;
+    const selection = stage === 'test' ? ctx.selection : initial;
+    if (quickFixPolicy && selection && !recipe.reverify && !recipe.verificationOnly) {
+      const fast = selection.mode === 'quick' && stage !== 'fix' && !recipe.reworkOrigin;
+      const effort = (stage === 'test' ? quickFixPolicy.qa_effort : quickFixPolicy.dev_effort) ?? 'medium';
+      if (fast && !['low','minimal','none'].includes(profile.effort ?? '') &&
+          !optionError(runtime, effort, toolProfile.allowed_tools, profile.model)) profile = { ...profile, effort };
+      directives = { ...directives, delivery_mode: fast ? 'quick' : 'standard', selection_reasons: selection.reasons,
+        ...(fast && { instructions: ((directives as { instructions?: string }).instructions ?? '') +
+          ' Quick fix: focus on reproduction, preservation of neighboring behavior and affected checks. Keep every required AC. Report evidence gaps.' }) };
+    }
     if (stage === 'test' && toolProfile.allowed_tools.some(tool => !['Read', 'Glob', 'Grep'].includes(tool))) {
       throw new Error('Independent QA tool profile must be read-only');
     }
@@ -1181,7 +1213,7 @@ export async function deliveryRecipe(
         await backend.setStage(approved.id, 'stage:in-test', { claimHost: hostTag, signal: ctx.signal });
         await backend.postReply(approved.id, 'claim_test', `认领｜独立测试｜${hostTag}/${qaLabel}｜核验候选 ${ctx.candidateSha}`, ctx.signal);
       }
-      const route = routeTest({ risks: ctx.task.risks, supplementCommandIds: ctx.supplementCommands,
+      const route = routeTest({ risks: ctx.task.risks, escalated: ctx.selection?.mode === 'standard' && initial?.mode === 'quick', supplementCommandIds: ctx.supplementCommands,
         requiredAcceptanceIds: ctx.task.acceptance?.filter(ac => ac.required).map(ac => ac.id) ?? [] });
       const bindings = qaTarget.kind === 'gitlab-ci'
         ? qaTarget.expected_ref_sha
@@ -1359,7 +1391,7 @@ export async function deliveryRecipe(
     },
   };
   const input: DeliveryInput = { ...recipe, baseSha, repo, backend, task: approved.task, approval: approved.approval,
-    buildChecks: qaTarget.build_checks, expectedBuildId: qaEnv.expected_build_id, devExpectedBuildId: devEnv.expected_build_id, ...timeouts,
+    buildChecks: qaTarget.build_checks, quickFixPolicy, expectedBuildId: qaEnv.expected_build_id, devExpectedBuildId: devEnv.expected_build_id, ...timeouts,
     fastFixOnCheckFailure: config.fast_fix_on_check_failure !== false && !recipe.verificationOnly && !recipe.reverify && Boolean(actions.fix),
     stageStallTimeoutMs: config.stage_stall_timeout_ms,
     reverifyFromRunId: undefined, reverifyDepth: undefined, reverifyAttempts: undefined, reworkStart: undefined };

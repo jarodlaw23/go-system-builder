@@ -2210,3 +2210,46 @@ test('a rework push cannot overwrite drift, rewind or resurrect a deleted branch
   await push();
   assert.equal(remote('rev-parse',ref), a);
 });
+
+for (const sensitive of [false, true]) test('opt-in quick delivery ' + (sensitive ? 'escalates on the actual diff' : 'uses focused effort and preserves required evidence'), async t => {
+  const h = await harness(t);
+  const cfg = JSON.parse(await readFile(h.configPath, 'utf8'));
+  cfg.profiles.dev.effort = 'high';
+  cfg.profiles.qa.effort = 'max';
+  const registered = cfg.execution_targets.local.commands;
+  registered.focus = registered.full = { binary_path: process.execPath, args: ['--version'] };
+  const script = cfg.runtimes.codex.node_script_path;
+  await writeFile(h.configPath, JSON.stringify(cfg));
+  await writeFile(script, (await readFile(script, 'utf8')).replace("writeFileSync('src/app.txt', val);",
+    "writeFileSync('src/app.txt', '" + (sensitive ? 'ok validateTenantID' : 'ok visible') + "');"));
+  const policy = { quick_fix: { enabled: true, dev_effort: 'medium', qa_effort: 'low',
+    checks_by_path: { 'src/': ['focus'] }, standard_checks: ['full'] } };
+  await writeFile(join(h.repo,'.workflow','project.yaml'), JSON.stringify({ delivery_policy: policy }));
+  const plan = { approval: { designRef: 'design.md', specRevision: h.baseSha }, tasks: [{
+    plan_key: 'LAYOUT', title: 'Fix clipping', description: 'Reproduce on narrow screen. See docs/plans/receipt-layout.md',
+    depth: 'bug_fix', write_paths: ['src/app.txt'], depends_on: [], risks: [],
+    acceptance: [{ id: 'AC-1', required: true, description: 'Layout is readable', command: 'e2e' }],
+  }] };
+  await writeFile(join(h.repo,'.workflow','design.json'), JSON.stringify(plan));
+  const preview = await h.runCli('triage');
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.equal(h.writes.length, 0);
+  const choice = JSON.parse(preview.stdout).tasks[0];
+  assert.equal(choice.mode, 'quick');
+  assert.deepEqual(choice.checks, ['e2e','focus']);
+  const approve = await h.runCli('approve');
+  assert.equal(approve.code, 0, approve.stderr);
+  const result = await h.runCli('run','delivery','--plan-key','LAYOUT');
+  assert.equal(result.code, 0, result.stderr + result.stdout);
+  const state = JSON.parse(result.stdout);
+  assert.equal(state.stage, 'AwaitingMerge');
+  assert.equal(state.passedQaSha, state.candidateSha);
+  const store = new FileStateStore(h.repo);
+  const selected = JSON.parse((await store.readArtifact(state.runId,'check-selection.json'))!);
+  assert.equal(selected.mode, sensitive ? 'standard' : 'quick');
+  assert.deepEqual(selected.checks, sensitive ? ['e2e','focus','full'] : ['e2e','focus']);
+  const telemetry = JSON.parse((await store.readArtifact(state.runId,'telemetry.json'))!);
+  assert.deepEqual(telemetry.stages.map((s: { requestedEffort: string }) => s.requestedEffort), ['medium', sensitive ? 'max' : 'low']);
+  assert.deepEqual(telemetry.checks.filter((c: { stage: string }) => c.stage === 'ReadyForTest')
+    .map((c: { commandId: string }) => c.commandId), selected.checks);
+});
