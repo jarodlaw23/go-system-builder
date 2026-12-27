@@ -75,6 +75,8 @@ export interface DeliveryActions {
 }
 type ReverifyLineage = { reverifyFromRunId?: string; reverifyDepth?: number; reverifyAttempts?: number };
 export interface DeliveryInput extends ReverifyLineage {
+  /** Supplied only by the dispatcher after a new development authorization, never by a QA request. */
+  reworkStart?: { landed: string; productFixes: number; testFixes: number; selfFixes: number };
   repo: string; task: TaskSpec; approval: DesignApproval; baseSha: string; expectedBuildId: string;
   devExpectedBuildId?: string; stageTimeoutMs?: number; checkTimeoutMs?: number; stageStallTimeoutMs?: number;
   selfCheckCommand: string; supplementCommands: readonly string[]; fixedCheckCommands?: readonly string[];
@@ -95,7 +97,7 @@ export interface DeliveryState extends ReverifyLineage {
   specRevision?: string;
   gateBase?: string; scopeKind?: 'development' | 'manual' | FixKind; developer?: AgentIdentity;
   editKind?: FixKind | 'self_check'; retryFromRequestId?: string;
-  reworkPublishedRequestId?: string;
+  reworkPublishedRequestId?: string; reworkLanding?: string;
   pause_reason?: 'budget' | 'manual'; worktreePreserved?: boolean; consumedInterventionIds?: string[];
   sessionId?: string; sessions?: { runtime: string; sessionId: string }[];
 }
@@ -542,6 +544,13 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     paused_from_stage: input.candidateSha ? 'StaticGating' : undefined, history: [],
     exitCode: 0, productFixes: 0, testFixes: 0, selfFixes: 0, ...lineage,
   };
+  if (input.reworkStart) {
+    const { landed, productFixes, testFixes, selfFixes } = input.reworkStart;
+    if (previous || input.candidateSha || input.reverify || task.task_mode === 'test_only' ||
+        !isSha(landed) || ![productFixes, testFixes, selfFixes].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        productFixes >= 2 || productFixes + testFixes + selfFixes >= 3) throw new Error('Invalid or exhausted development rework');
+    Object.assign(state, { reworkLanding: landed, productFixes: productFixes + 1, testFixes, selfFixes });
+  }
   let developer = input.developer ?? state.developer;
   let kind: NonNullable<DeliveryState['scopeKind']> = previous?.scopeKind ?? (input.candidateSha ? 'manual' : 'development');
   let gateBase = previous?.gateBase ?? base;
@@ -739,7 +748,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     await mark('Paused');
   };
 
-  const start = resume === 'ReadyForDev' ? base : input.candidateSha ?? previous?.candidateSha ?? base;
+  const start = resume === 'ReadyForDev' ? base : input.reworkStart?.landed ?? input.candidateSha ?? previous?.candidateSha ?? base;
   await assertDescendant(repo, base, start);
   if (!previous && input.recoverUnstarted) await recoverOwnedWorktree(repo, runId, start);
   let inheritedSummary: string | undefined;
@@ -838,10 +847,14 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
             assertDescendant(repo, gateBase, state.candidateSha), assertDesignUnchanged(repo, base, state.candidateSha, approval.designRef)]);
           const justification = task.test_diff_justification ?
             { ...task.test_diff_justification, approved: approval } : undefined;
-          const delta = await checkStaticDelta(repo, gateBase, state.candidateSha, {
-            kind, write_paths: task.write_paths, forbidden_paths: task.forbidden_paths,
-            allowed_files: input.allowedFiles,
-          }, justification);
+          const scope = { kind, write_paths: task.write_paths, forbidden_paths: task.forbidden_paths,
+            allowed_files: input.allowedFiles };
+          let delta = await checkStaticDelta(repo, gateBase, state.candidateSha, scope, justification);
+          // A cumulative diff alone can hide removal of tests introduced by the child.
+          if (!delta.exitCode && state.reworkLanding && gateBase === base) {
+            await assertDescendant(repo, state.reworkLanding, state.candidateSha);
+            delta = await checkStaticDelta(repo, state.reworkLanding, state.candidateSha, scope, justification);
+          }
           if (delta.exitCode === 2) {
             state.exitCode = 2;
             state.reason = delta.reasons.join('; ');

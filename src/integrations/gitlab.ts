@@ -237,6 +237,8 @@ type MergeReceipt = GitLabMergeStatus & { mrIid: number; baseSha?: string };
 type StageOptions = AbortSignal | { claimHost?: string | null; close?: boolean; reopen?: boolean; signal?: AbortSignal };
 type IssueFormat = 'frontmatter' | 'web' | 'legacy';
 type Entry = LocalTask & { routing: GitLabRouting; issue: Issue; format: IssueFormat; adopted?: boolean };
+export type ReworkPublication = { before: string; after: string; stage: string };
+const issueRevision = (body: string) => createHash('sha256').update(body.replace(/\r\n/g, '\n')).digest('hex');
 function mergeSummary(merge: MergeReceipt, close: boolean, stage: string, evidence?: string): string {
   return [
     '## 合入与环境验收',
@@ -503,16 +505,78 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
 
   // Only existing local approvals qualify. getEntry() can initialize a publication
   // cache, which would make a merge preview a write and trust the current issue.
-  async readRepairIssue(issue: string) {
+  async readRepairIssue(issue: string, pending?: { publication: ReworkPublication; previous: TaskSpec }) {
     const iid = gitlabId(issue);
     const item = handoff(await this.request<Issue>(issuePath(iid)));
     const published = await this.store.readState(this.key('approval', iid));
+    // Only a locally journalled exact publication can bridge a lost PUT response.
+    const revision = item && issueRevision(item.issue.description!);
+    if (pending && (pending.publication.stage !== item?.stage ||
+        (revision !== pending.publication.before && revision !== pending.publication.after))) {
+      throw new Error('Original rework issue changed');
+    }
+    const recovering = pending && item && revision === pending.publication.after &&
+      isDeepStrictEqual(published, { task: pending.previous, approval: item.approval });
     if (!item || item.id !== iid || item.issue.state !== 'opened' ||
         item.issue.labels.some(label => label.startsWith('claimed:')) ||
-        !isDeepStrictEqual(published, { task: item.task, approval: item.approval })) {
+        (!recovering && !isDeepStrictEqual(published, { task: item.task, approval: item.approval }))) {
       throw new Error('Cannot verify the original GitLab approval or claim for linked repair');
     }
     return item;
+  }
+
+  async checkReworkBranch(iid: number, source: string, target: string, expected: string, retryHead?: string) {
+    const mr = await this.request<{ iid: number; state: string; source_branch: string; target_branch: string;
+      description?: string | null; sha: string; source_project_id: number; target_project_id: number }>('merge_requests/' + gitlabId(iid));
+    const branch = await this.request<{name:string; protected:boolean; default:boolean; can_push:boolean; commit:{id:string}}>(
+      'repository/branches/' + encodeURIComponent(source));
+    if (mr.iid !== iid || mr.state !== 'opened' || mr.source_branch !== source || mr.target_branch !== target ||
+        !mr.source_project_id || mr.source_project_id !== mr.target_project_id || branch.can_push !== true ||
+        branch.protected !== false || branch.default !== false || branch.name !== source || !exact(sha, mr.sha) ||
+        branch.commit?.id !== mr.sha || (mr.sha !== expected && mr.sha !== retryHead)) {
+      throw new Error('Rework needs push permission and the unchanged original development MR');
+    }
+    return mr;
+  }
+
+  reworkPublication(item: Entry, task: TaskSpec, run: string, landed: string, environmentSummary: string) {
+    const current = item.issue.description!;
+    // Keep the previous visible Markdown, including operator notes that aren't
+    // part of the encoded task. Do not embed duplicate machine handoffs.
+    const [managed, original] = current.split(originalMarker);
+    const history = (item.format === 'legacy' ? managed!.slice(managed!.indexOf(end) + end.length)
+      : managed!.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '')
+        .replace(/^<!--\s*workflow-handoff-spec:\s*[A-Za-z0-9_-]+\s*-->/m, '')).trim();
+    const archive = history ? '\n\n<details><summary>返修前的任务记录（仅供查阅）</summary>\n\n' + history + '\n\n</details>' : '';
+    const routing = { ...item.routing, request_id: run, candidate_sha: landed,
+      last_test_host: undefined, last_test_model: undefined, passed_qa_sha: undefined };
+    const description = formatIssueDescription(task, item.approval, routing, this.config, { environmentSummary }) + archive +
+      (original === undefined ? '' : '\n\n' + originalMarker + original);
+    const decoded = handoff({ ...item.issue, description });
+    if (!isDeepStrictEqual(decoded?.task, task) || decoded?.routing.request_id !== run ||
+        decoded.routing.candidate_sha !== landed || this.redact(JSON.stringify(task)) !== JSON.stringify(task) ||
+        unsafeIssueText(description) || description.length > 1_000_000) throw new Error('Unsafe or invalid rework assignment');
+    return { description, publication: { before: issueRevision(current), after: issueRevision(description), stage: item.stage } };
+  }
+
+  async publishRework(issue: string, previous: TaskSpec, task: TaskSpec, approval: DesignApproval,
+    publication: ReworkPublication, run: string, landed: string, summary: string) {
+    const iid = gitlabId(issue);
+    await withLease(this.repo, 'gitlab-plan-sync', () => withLease(this.repo, this.key('stage', iid), () =>
+      withLease(this.repo, this.key('issue', iid), async lease => {
+        const read = () => this.readRepairIssue(iid, { publication, previous });
+        const current = await read();
+        if (issueRevision(current.issue.description!) === publication.before) {
+          const draft = this.reworkPublication(current, task, run, landed, summary);
+          if (!isDeepStrictEqual(publication, draft.publication)) throw new Error('Rework publication changed');
+          await lease.assertCurrent();
+          await this.request(issuePath(iid), { method: 'PUT', body: { description: draft.description } });
+        }
+        const saved = await read();
+        if (!isDeepStrictEqual(saved.task, task) || !isDeepStrictEqual(saved.approval, approval) ||
+            issueRevision(saved.issue.description!) !== publication.after) throw new Error('Rework approval not confirmed');
+        await lease.fenced(() => this.store.writeState(this.key('approval', iid), { task, approval }));
+      })));
   }
 
   deliveryKey(issue: string) { return this.key('delivery', gitlabId(issue)); }
@@ -530,6 +594,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   async withDeliveryLease<T>(binding: {
     planKey: string; gitlabIssue?: string | null; candidateSha?: string; mrIid?: number; workBranch?: string;
   }, runId: string, resume: boolean, work: () => Promise<T>, request?: TestRequest, options?: {
+    reworkFrom?: string;
     reverifyFrom?: { runId: string; requestId: string; specRevision: string; repairBase?: string };
     preflight?: () => Promise<void>;
     beforeClaim?: (checkHandoff: () => Promise<void>) => Promise<void>;
@@ -552,7 +617,16 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       const allowed = ['stage:ready-dev', 'stage:ready-test', 'stage:rework'];
       // Only the dispatcher supplies an authenticated request, never the project recipe.
       const reverify = options?.reverifyFrom;
-      if (!resume && !reverify && routing.request_id && request?.request_id !== routing.request_id) {
+      const rework = options?.reworkFrom;
+      if (rework) {
+        if (resume || reverify || request || !await this.matchesDeliveryOwner(owner, rework) ||
+            routing.request_id !== runId || routing.candidate_sha !== binding.candidateSha ||
+            !binding.mrIid || routing.mr_iid !== binding.mrIid || routing.passed_qa_sha) {
+          throw new Error('Rework requires the original delivery owner and approved landing');
+        }
+        allowed.splice(0, allowed.length, 'stage:rework', 'stage:blocked');
+      }
+      if (!resume && !reverify && !rework && routing.request_id && request?.request_id !== routing.request_id) {
         throw new Error('Stale GitLab test request. For a bound request use agent-workflow dispatch --once --plan-key KEY ' +
           'after an authorized test comment, or agent-workflow run test --plan-key KEY --request FILE with the matching request.');
       }
@@ -654,7 +728,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         await checkHead();
       });
       // Pin before execution, so even a process death after the first state write is resumable.
-      await lease.fenced(() => this.store.writeState(key, { runId, reverifyFrom: reverify?.runId }));
+      await lease.fenced(() => this.store.writeState(key, { runId, reverifyFrom: reverify?.runId ?? rework }));
       try { return await work(); }
       catch (error) {
         if (owner && !resume && !await this.store.readState(runId)) {
@@ -1090,6 +1164,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   async ensureMergeRequest(options: {
     issueIid: string | number; sourceBranch: string; targetBranch: string;
     title: string; description: string; removeSourceBranch?: boolean; signal?: AbortSignal;
+    pinned?: { iid: number; sha: string };
   }): Promise<{ iid: number; webUrl?: string }> {
     assertSafeBranchName(options.sourceBranch);
     assertSafeBranchName(options.targetBranch);
@@ -1099,7 +1174,9 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     const title = publicText(this.redact(options.title)).replace(/[\r\n]+/gu, ' ').slice(0, 255);
     const generated = publicText(this.redact(options.description)).slice(0, 32_768);
     const query = `merge_requests?state=opened&source_branch=${encodeURIComponent(options.sourceBranch)}&target_branch=${encodeURIComponent(options.targetBranch)}`;
-    const existing = (await this.pages<{ iid: number; description?: string | null }>(query, options.signal))[0];
+    const existing = options.pinned
+      ? await this.checkReworkBranch(options.pinned.iid, options.sourceBranch, options.targetBranch, options.pinned.sha)
+      : (await this.pages<{ iid: number; description?: string | null }>(query, options.signal))[0];
     if (existing && existing.description === undefined) throw new Error('Missing GitLab MR description');
     const description = managedSection(existing?.description ?? '', 'delivery', generated);
     const saved = existing
@@ -1110,7 +1187,9 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
           method: 'POST', signal: options.signal,
           body: { source_branch: options.sourceBranch, target_branch: options.targetBranch, title, description, remove_source_branch: removeSource },
         });
-    if (!Number.isSafeInteger(saved?.iid) || saved.iid < 1) throw new Error('Invalid GitLab merge request response');
+    if (!Number.isSafeInteger(saved?.iid) || saved.iid < 1 || (options.pinned && options.pinned.iid !== saved.iid)) {
+      throw new Error('Invalid GitLab merge request response');
+    }
     return { iid: saved.iid, webUrl: typeof saved.web_url === 'string' ? saved.web_url : undefined };
   }
 

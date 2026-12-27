@@ -17,7 +17,7 @@ import { GitLabHttpError, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertWorktreeCapability, recoverOwnedWorktree } from '../integrations/worktree.js';
 import { clearOrcaDraft, finalizeOrcaRun } from '../integrations/orca.js';
 import { reverify } from './reverify.js';
-import { linkedRepair } from './linked-repair.js';
+import { linkedRepair, reworkParent } from './linked-repair.js';
 import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, requireQaProbe, resolveApprovedTask, resolveEffectiveTimeouts, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
 export function assertMergeExecuteOption(command: string | undefined, argv: string[]): void {
@@ -41,9 +41,18 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     global: { type: 'string' }, override: { type: 'string' }, 'probe-qa': { type: 'boolean' }, 'redline-reviewed': { type: 'boolean' },
     summary: { type: 'boolean' }, 'force-reverify': { type: 'boolean' },
     'repair-of': { type: 'string' }, 'after-repair': { type: 'string' }, 'confirm-exclusive': { type: 'string' },
+    'confirm-rework': { type: 'string' },
   } });
   const repo = await realpath(resolve(values.project ?? '.')), store = new FileStateStore(repo);
   const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override };
+  if (command === 'rework' || values['confirm-rework'] !== undefined) {
+    const valid = new Set(['project', 'global', 'run', 'after-repair', 'request', 'confirm-rework']);
+    if (command !== 'rework' || !values.run || !values['after-repair'] || !values.request ||
+        Object.keys(values).some(k => !valid.has(k))) {
+      throw new Error('Use rework --run PARENT --after-repair CHILD --request FILE [--confirm-rework VALUE]');
+    }
+    return reworkParent(opts, values.run, values['after-repair'], values.request, values['confirm-rework']);
+  }
   if (values['repair-of'] !== undefined || values['after-repair'] !== undefined || values['confirm-exclusive'] !== undefined) {
     const verify = command === 'reverify';
     const valid = new Set(['run', 'global', 'project', ...(verify ? ['after-repair'] : ['merge', 'execute', 'repair-of', 'confirm-exclusive'])]);
@@ -334,6 +343,9 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         state.stage === 'PausedRedline' ? 'StaticGating' : state.stage);
     if (!isPauseSource(resumeStage) && resumeStage !== 'ReadyForDev') {
       throw new Error('This stage requires operator review before resuming');
+    }
+    if (saved.recipe.reworkOrigin && (command === 'submit' || resumeStage === 'ReadyForDev')) {
+      throw new Error('Original MR rework requires the approved development branch and baseline');
     }
     if (command === 'submit' && (saved.recipe.reverify || config.gitlab && saved.recipe.verificationOnly)) {
       throw new Error('Verification-only run. Start a new QA request for a different candidate.');

@@ -49,6 +49,7 @@ agent-workflow approve [--request FILE] [--brief] [--issue IID (--preview | --is
 agent-workflow approve --merge [--execute] --run ID [--close]
 agent-workflow approve --merge --run CHILD --repair-of PARENT [--execute --confirm-exclusive VALUE]
 agent-workflow reverify --run PARENT --after-repair CHILD
+agent-workflow rework --run PARENT --after-repair CHILD --request FILE [--confirm-rework VALUE]
 agent-workflow submit --run ID --commit SHA
 agent-workflow dispatch --once [--probe-qa] [--plan-key KEY | --recipe FILE] [--notes FILE] [--project DIR]
 agent-workflow run test --request FILE [--plan-key KEY | --recipe FILE]
@@ -432,7 +433,7 @@ async function main([command, ...argv]: string[]): Promise<number> {
   if (['runs', 'logs', 'steer', 'gc'].includes(command)) return ops(command, argv);
   if (command === 'role') return roleCli(argv);
   if (command === 'gitlab') return gitlabCli(argv);
-  if (['approve', 'submit', 'dispatch', 'status', 'resume', 'pause', 'cancel', 'reverify'].includes(command)) {
+  if (['approve', 'submit', 'dispatch', 'status', 'resume', 'pause', 'cancel', 'reverify', 'rework'].includes(command)) {
     return lifecycle(command, argv);
   }
   if (command === 'run' && argv[0] === 'test') return lifecycle('test', argv.slice(1));

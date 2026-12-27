@@ -105,6 +105,7 @@ export async function currentBranch(repo: string, options?: { signal?: AbortSign
 
 export async function pushCandidateBranch(repo: string, options: {
   remote?: string; candidateSha: string; branch: string; extraProtected?: Iterable<string>; signal?: AbortSignal;
+  expectedHead?: string;
   retryDelaysMs?: readonly number[];
 }): Promise<void> {
   const remote = options.remote ?? 'origin';
@@ -115,6 +116,14 @@ export async function pushCandidateBranch(repo: string, options: {
     throw new Error(`Refusing to push candidate onto protected branch: ${options.branch}`);
   }
   const refspec = `${options.candidateSha}:refs/heads/${options.branch}`;
+  if (options.expectedHead !== undefined) {
+    if (!isSha(options.expectedHead) || options.expectedHead === options.candidateSha) throw new Error('Expected a new repair commit');
+    await assertDescendant(repo, options.expectedHead, options.candidateSha);
+    // Compare the exact previous tip atomically. Never fall back to a blind push.
+    await gitNetwork(repo, ['push', '--porcelain', '--force-with-lease=refs/heads/' + options.branch + ':' + options.expectedHead,
+      '--', remote, refspec], { signal: options.signal });
+    return;
+  }
   const { signal, retryDelaysMs = [3000, 10000] } = options;
   const denied = /\b(?:401|403)\b|auth(?:entication|orization) failed|permission denied|access denied|protected branch|remote rejected|pre-receive hook declined/i;
   const nonFastForward = /non-fast-forward|fetch first/i;

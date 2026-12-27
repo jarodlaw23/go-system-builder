@@ -78,4 +78,6 @@
 
 按原业务需求汇总返修。报告多余字段被拒时保留证据，原单仍有归属且配置和候选未变时，经授权用 `resume --run ID` 重新取得 QA。不要为格式问题建业务单或手改报告。换 QA 的 `reverify` 只验收，交接后以新运行为准。优先在原授权交付内返修，确需关联修复先核对能否合回。
 
-关联修复只合回直接父开发分支。用 `approve --merge --run CHILD --repair-of PARENT` 只读预检。核对父子、目标和提交，获本次授权并确认两分支及两 MR 无人并行修改，才可加 `--execute --confirm-exclusive VALUE`。无法确认就停。断线先对账，不重复合并、不改指主线。仅确认合回后，按授权用 `reverify --run PARENT --after-repair CHILD` 完整重验新提交。逐层使用新的运行 ID，原需求通过前不得部署。
+关联修复只合回直接父开发分支。用 `approve --merge --run CHILD --repair-of PARENT` 只读预检。核对父子、目标和提交，获本次授权并确认两分支及两 MR 无人并行修改，才可加 `--execute --confirm-exclusive VALUE`。无法确认就停。断线先对账，不重复合并、不改指主线。仅确认合回后，按授权用 `reverify --run PARENT --after-repair CHILD` 完整重验新提交。逐层使用新的运行 ID，原需求通过前不得部署。合回后保留原单和已核验修复单的固定检查，在新提交上重新取证。0.5.7 已合回且父单因遗漏专项暂停时，核对候选、权限和剩余次数，用 `reverify --run 已暂停的父单新运行ID` 重新验收。不要重放合回、复用旧回执或修改审批。
+
+有明确的原单缺陷时，在根单合回后、启动复验前选择开发返修。先执行 `agent-workflow rework --run PARENT --after-repair CHILD --request FILE` 只读核对。FILE 的 `reason` 写明已复现的现象、应保留的行为和回归要求。`add_write_paths` 只列另获批准的现有文件，`add_acceptance` 只追加带已登记检查命令的必验项。有本轮开发授权、分支独占且预检范围一致才可附加 `--confirm-rework VALUE`。沿用原 Issue、原 MR 和开发角色，按原始基线跑累计门禁及独立 QA。无开发缺陷时继续用 `reverify`。两种交接互斥，断线重试同一申请，已启动时按返回的新运行 ID 查状态。不得让 QA 代写代码。

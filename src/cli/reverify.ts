@@ -7,18 +7,20 @@ import { isDeepStrictEqual } from 'node:util';
 import { loadConfig, type ConfigOptions } from '../config/loader.js';
 import { handoffGate } from '../engine/gates.js';
 import { assertDispatcherHost, errorCode, isSafeId, readLeaseOwner, withLease } from '../engine/lease.js';
-import type { DeliveryInput, DeliveryState } from '../engine/runner-delivery.js';
+import { checkRepairEvidence, type DeliveryInput, type DeliveryState } from '../engine/runner-delivery.js';
 import { countReverifyAttempts, resolveReverifyDepth } from '../engine/run-observability.js';
 import { FileStateStore } from '../engine/store.js';
 import { assertCleanCandidate, git, isSha, resolveCommit } from '../integrations/git.js';
 import { GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertIsolatedWorktree } from '../integrations/worktree.js';
+import { readJournal } from './repair-journal.js';
 import { assertIndependentQaHost, beginDelivery, deriveDeliveryRecipe, savedRecipe, taskBackend, validateReverifyQa, type DeliveryRecipe } from './workflows.js';
 
 type Loaded = Awaited<ReturnType<typeof loadConfig>>;
 type AuthorityOptions = Pick<ConfigOptions, 'projectRoot' | 'globalPath'>;
 type OriginalRun = { store: FileStateStore; state: DeliveryState; saved: Awaited<ReturnType<typeof savedRecipe>> };
-type HandoffManifest = Pick<DeliveryInput, 'task' | 'approval' | 'expectedBuildId'> & { base: string };
+type HandoffManifest = Pick<DeliveryInput, 'task' | 'approval' | 'expectedBuildId' |
+  'fixedCheckCommands' | 'supplementCommands' | 'buildChecks'> & { base: string };
 type Authorization = { source: 'gitlab' | 'local'; actor: string | null; allowed: boolean; diagnostic?: string };
 const authorityLocation = '请在受信调度端核对全局配置、项目配置或外部项目绑定，并沿用原运行的 --global 来源。';
 const resumeAdvice = '恢复原配置及其指纹后，可在可续跑节点按原 QA resume。';
@@ -147,6 +149,42 @@ export async function requireRepairHandoff(repo: string, original: OriginalRun) 
   return readCandidateHandoff(repo, original, raw, manifest);
 }
 
+// A 0.5.7 landing may have run only the original parent checks. Reconstruct
+// the missing check IDs from the matching, sealed child, never from QA prose.
+export async function landedChecks(repo: string, original: OriginalRun, backend: GitLabTaskBackend) {
+  const { store, state, saved: { recipe } } = original;
+  const raw = await store.readArtifact(state.runId, 'repair-source.json');
+  if (raw === undefined) {
+    // Ordinary same-commit retries retain the checks in the saved recipe.
+    // Only an actual transition to a new landing requires a child journal.
+    if (state.reverifyFromRunId &&
+        (await store.readState<DeliveryState>(state.reverifyFromRunId))?.candidateSha !== state.candidateSha) {
+      throw new Error('Missing linked repair source for changed candidate');
+    }
+    return [];
+  }
+  const source = JSON.parse(raw);
+  const child = await readReverifyRun(repo, source.child);
+  const journal = await readJournal(child);
+  if (!journal || !journal.next || journal.next.rework || journal.next.run !== state.runId ||
+      journal.pair.parent.run !== state.reverifyFromRunId || journal.pair.parent.issue !== recipe.gitlabIssue ||
+      journal.pair.parent.mr !== recipe.mrIid || journal.pair.parent.plan !== recipe.planKey ||
+      journal.pair.parent.candidate !== source.previous || journal.landed !== source.landed ||
+      source.landed !== state.candidateSha || child.state.stage !== 'Done' || child.state.qa !== 'passed' ||
+      journal.pair.child.candidate !== child.state.candidateSha || journal.pair.child.request !== child.state.requestId ||
+      journal.pair.child.issue !== child.saved.recipe.gitlabIssue) {
+    throw new Error('Cannot verify the original linked repair check list');
+  }
+  const manifest = await requireRepairHandoff(repo, child);
+  const issue = await backend.readRepairIssue(journal.pair.child.issue);
+  if (issue.stage !== 'stage:repair-landed' || !isDeepStrictEqual(issue.task, manifest.task) ||
+      !isDeepStrictEqual(issue.approval, manifest.approval) ||
+      await checkRepairEvidence(repo, store, child.state, manifest) !== journal.pair.seal) {
+    throw new Error('Cannot verify the linked repair approval or QA seal');
+  }
+  return manifest.fixedCheckCommands ?? [];
+}
+
 async function readBudget({ store, state, saved }: OriginalRun, limit: number) {
   const { usedAttempts, damagedRunIds } = await countReverifyAttempts(store, saved.recipe.planKey, state.candidateSha);
   return { limit, usedAttempts, damagedRunCount: damagedRunIds.length };
@@ -246,9 +284,13 @@ export async function reverify(opts: AuthorityOptions & { overridePath?: string 
     if (saved.recipe.gitlabIssue && saved.recipe.gitlabIssue !== approved.id) throw new Error('Reverify requires the original task backend');
     const selected = deriveDeliveryRecipe(config, saved.recipe.planKey, { task: approved.task }, state.candidateSha, { skipSelfCheck: true });
     validateReverifyQa(config, selected.testProfile);
+    const inherited = backend instanceof GitLabTaskBackend && saved.recipe.repairHosts
+      ? await landedChecks(repo, original, backend) : [];
+    const fixed = [...new Set([...(saved.recipe.repairHosts ? saved.recipe.fixedCheckCommands ?? [] : []),
+      ...(selected.fixedCheckCommands ?? []), ...inherited])];
     const recipe: DeliveryRecipe = {
-      ...saved.recipe, testProfile: selected.testProfile,
-      fixedCheckCommands: selected.fixedCheckCommands, supplementCommands: selected.supplementCommands,
+      ...saved.recipe, reworkOrigin: undefined, testProfile: selected.testProfile,
+      fixedCheckCommands: fixed, supplementCommands: selected.supplementCommands.filter(id => !fixed.includes(id)),
       candidateSha: state.candidateSha, developer: state.developer, fixProfile: undefined, verificationOnly: true, reverify: true,
     };
     const next = await beginDelivery(repo, config, config_hash, recipe, {

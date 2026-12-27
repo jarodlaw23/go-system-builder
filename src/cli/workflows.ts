@@ -44,7 +44,7 @@ export interface DeliveryRecipe { planKey: string; gitlabIssue?: string | null; 
   baseSha?: string; baseBranch?: string; finalTargetBranch?: string; targetBranch?: string; workBranch?: string; candidateSha?: string; mrIid?: number;
   developer?: DeliveryInput['developer']; mergeRef?: string; selfCheckCommand: string; supplementCommands: string[];
   fixedCheckCommands?: string[]; allowedFiles?: string[]; verificationOnly?: boolean; reverify?: boolean;
-  repairHosts?: string[]; }
+  repairHosts?: string[]; reworkOrigin?: string; }
 
 const tokenFields = ['inputTokens', 'outputTokens', 'cachedInputTokens'] as const;
 type TokenTotals = Pick<AgentUsage, typeof tokenFields[number]>;
@@ -983,7 +983,7 @@ export async function deliveryRecipe(
         '-c', 'commit.gpgSign=false', 'commit', '--no-verify', '-m', `workflow: ${ctx.task.plan_key}`]);
     }
     const sha = await headSha(ctx.cwd);
-    if (stage === 'fix' && sha === ctx.candidateSha) {
+    if ((stage === 'fix' || recipe.reworkOrigin) && sha === ctx.candidateSha) {
       const summary = fixReason(typeof body.handoff === 'string' ? body.handoff : body.handoff?.summary);
       throw new Error('Fix must produce a new candidate SHA' + (summary ? `: ${summary}` : ''));
     }
@@ -1032,7 +1032,12 @@ export async function deliveryRecipe(
         const branchName = activeWorkBranch ?? backend.canonicalWorkBranch(approved.id, ctx.task);
         const targetBranch = stack?.targetBranch ?? recipe.targetBranch ?? config.gitlab?.target_branch ?? issueEntry?.routing.target_branch ?? (await currentBranch(repo)) ?? 'main';
         const baseBranch = stack?.baseBranch ?? recipe.baseBranch ?? config.gitlab?.base_branch ?? targetBranch;
-        await pushCandidateBranch(repo, { remote, candidateSha: ctx.candidateSha, branch: branchName, signal: ctx.signal });
+        if (recipe.reworkOrigin) {
+          if (!activeMrIid || !saved?.previousSha || !isSha(saved.previousSha)) throw new Error('Missing original repair MR or prior commit');
+          await backend.checkReworkBranch(activeMrIid, branchName, targetBranch, saved.previousSha, ctx.candidateSha);
+        }
+        await pushCandidateBranch(repo, { remote, candidateSha: ctx.candidateSha, branch: branchName, signal: ctx.signal,
+          expectedHead: recipe.reworkOrigin ? saved!.previousSha : undefined });
         activeWorkBranch = branchName;
         const fileCount = await gitDiffEntries(repo, baseSha, ctx.candidateSha).then(entries => entries.length).catch(() => undefined);
         const devHost = ctx.developer?.actual_host ?? hostname();
@@ -1063,6 +1068,7 @@ export async function deliveryRecipe(
           issueIid: approved.id, sourceBranch: branchName, targetBranch,
           title: `${ctx.task.depth === 'bug_fix' ? 'fix' : 'feat'}(${ctx.task.plan_key}): ${ctx.task.title ?? ctx.task.plan_key} (Refs #${approved.id})`,
           description: mrDesc, signal: ctx.signal,
+          pinned: recipe.reworkOrigin ? { iid: activeMrIid!, sha: ctx.candidateSha } : undefined,
         });
         activeMrIid = mr.iid;
         const persisted = await readJsonArtifact<SavedRecipe>(store, ctx.runId, 'local-recipe.json');
@@ -1352,7 +1358,7 @@ export async function deliveryRecipe(
     buildChecks: qaTarget.build_checks, expectedBuildId: qaEnv.expected_build_id, devExpectedBuildId: devEnv.expected_build_id, ...timeouts,
     fastFixOnCheckFailure: config.fast_fix_on_check_failure !== false && !recipe.verificationOnly && !recipe.reverify && Boolean(actions.fix),
     stageStallTimeoutMs: config.stage_stall_timeout_ms,
-    reverifyFromRunId: undefined, reverifyDepth: undefined, reverifyAttempts: undefined };
+    reverifyFromRunId: undefined, reverifyDepth: undefined, reverifyAttempts: undefined, reworkStart: undefined };
   const resolvedRecipe: DeliveryRecipe = {
     ...recipe, baseSha, gitlabIssue: issueRef ?? null, ...(activeMrIid ? { mrIid: activeMrIid } : {}),
     ...(issueEntry ? { finalTargetBranch: config.gitlab?.target_branch ?? issueEntry.routing.final_target_branch ??
@@ -1493,6 +1499,8 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
 
 export async function beginDelivery(repo: string, config: AgentConfig, configHash: string, recipe: DeliveryRecipe,
   execution: { runId?: string; requestId?: string; signal?: AbortSignal; recoverUnstarted?: boolean;
+    reworkStart?: DeliveryInput['reworkStart'];
+    reworkClaim?: { parent: string; task: TaskSpec; approval: DesignApproval; validate: () => Promise<void> };
     overrideSnapshot?: Record<string, unknown>; probe?: boolean | (() => Promise<void>); timeouts?: ReturnType<typeof resolveEffectiveTimeouts>;
     reverifyFrom?: { runId: string; requestId: string; specRevision: string; task: TaskSpec; approval: DesignApproval;
       repairBase?: string };
@@ -1503,7 +1511,13 @@ export async function beginDelivery(repo: string, config: AgentConfig, configHas
       Boolean(execution.reserveReverify) !== Boolean(recipe.reverify)) {
     throw new Error('Use the authorized reverify command');
   }
-  const { timeouts = resolveEffectiveTimeouts(config), reverifyFrom, reserveReverify, ...runOptions } = execution;
+  const { timeouts = resolveEffectiveTimeouts(config), reverifyFrom, reserveReverify, reworkClaim, ...runOptions } = execution;
+  if (recipe.reworkOrigin || execution.reworkStart || reworkClaim) {
+    if (!reworkClaim || !execution.reworkStart || !config.gitlab || request || recipe.reverify ||
+        recipe.verificationOnly || recipe.candidateSha || recipe.reworkOrigin !== reworkClaim.parent) {
+      throw new Error('Use the authorized rework command');
+    }
+  }
   const { devProfile, qaProfile } = deliveryProfiles(config, recipe);
   validateRecipeTargetCommands(recipe, config.execution_targets[devProfile.execution_target]!, config.execution_targets[qaProfile.execution_target]!);
   const runId = execution.runId ?? randomUUID();
@@ -1541,8 +1555,17 @@ export async function beginDelivery(repo: string, config: AgentConfig, configHas
     }
   };
   if (backend instanceof GitLabTaskBackend) {
-    return backend.withDeliveryLease(recipe, runId, false, start, request, {
-      reverifyFrom, ...(reserveReverify ? { beforeClaim: prepareReverify } : { preflight }),
+    const binding = execution.reworkStart ? { ...recipe, candidateSha: execution.reworkStart.landed } : recipe;
+    return backend.withDeliveryLease(binding, runId, false, start, request, {
+      reworkFrom: reworkClaim?.parent, reverifyFrom, ...(reserveReverify ? { beforeClaim: prepareReverify } : reworkClaim ? {
+        beforeClaim: async check => {
+          prepared = await prepare();
+          if (!isDeepStrictEqual(prepared.input.task, reworkClaim.task) ||
+              !isDeepStrictEqual(prepared.input.approval, reworkClaim.approval)) throw new Error('Rework approval changed');
+          await reworkClaim.validate();
+          await check();
+        },
+      } : { preflight }),
     });
   }
   if (reserveReverify) await prepareReverify();
