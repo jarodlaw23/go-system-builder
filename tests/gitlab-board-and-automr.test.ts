@@ -2231,13 +2231,15 @@ for (const sensitive of [false, true]) test('opt-in quick delivery ' + (sensitiv
   const script = cfg.runtimes.codex.node_script_path;
   await writeFile(h.configPath, JSON.stringify(cfg));
   await writeFile(script, (await readFile(script, 'utf8')).replace("writeFileSync('src/app.txt', val);",
-    "writeFileSync('src/app.txt', '" + (sensitive ? 'ok validateTenantID' : 'ok visible') + "');"));
+    "writeFileSync('src/app.txt', '" + (sensitive ? 'ok validateTenantID' : 'ok visible') + "');" +
+    "writeFileSync('src/page.test.ts', \"import assert from 'node:assert/strict'; import {readFileSync} from 'node:fs'; assert.match(readFileSync('src/app.txt','utf8'),/^ok/);\");"));
   const policy = { quick_fix: { enabled: true, dev_effort: 'medium', qa_effort: 'low',
     checks_by_path: { 'src/': ['focus'] }, standard_checks: ['full'] } };
   await writeFile(join(h.repo,'.workflow','project.yaml'), JSON.stringify({ delivery_policy: policy }));
   const plan = { approval: { designRef: 'design.md', specRevision: h.baseSha }, tasks: [{
     plan_key: 'LAYOUT', title: 'Fix clipping', description: 'Reproduce on narrow screen. See docs/plans/receipt-layout.md',
-    depth: 'bug_fix', write_paths: ['src/app.txt'], depends_on: [], risks: [],
+    depth: 'bug_fix', write_paths: ['src/app.txt','src/page.test.ts'], depends_on: [], risks: [],
+    test_diff_justification: { design_ref: 'design.md', spec_revision: h.baseSha, reason: '只新增窄屏回归用例。' },
     acceptance: [{ id: 'AC-1', required: true, description: 'Layout is readable', command: 'e2e' }],
   }] };
   await writeFile(join(h.repo,'.workflow','design.json'), JSON.stringify(plan));
@@ -2246,6 +2248,9 @@ for (const sensitive of [false, true]) test('opt-in quick delivery ' + (sensitiv
   assert.equal(h.writes.length, 0);
   const choice = JSON.parse(preview.stdout).tasks[0];
   assert.equal(choice.mode, 'quick');
+  assert.equal(choice.review.mode_if_enabled, 'quick');
+  assert.equal(choice.review.fixed_check_count, 2);
+  assert.deepEqual(choice.review.sensitive_fields, []);
   assert.deepEqual(choice.checks, ['e2e','focus']);
   const approve = await h.runCli('approve');
   assert.equal(approve.code, 0, approve.stderr);
@@ -2319,7 +2324,7 @@ test('production hotfix uses the deployed baseline, blocks drift and auto-merge,
   assert.equal(h.mrs.length,0);
   assert.ok(!await api.deliveryOwner('2'));
   set('prod3',h.baseSha);
-  const run = await h.runCli('run','delivery','--plan-key','PATCH');
+  const run = await h.runCli('gitlab','next','--run');
   assert.equal(run.code,0,run.stderr + run.stdout);
   const state = JSON.parse(run.stdout), candidate = state.candidateSha;
   assert.equal(state.stage,'AwaitingMerge');
@@ -2364,4 +2369,11 @@ test('production hotfix uses the deployed baseline, blocks drift and auto-merge,
   assert.equal((await finish(candidate)).code,0);
   await status('verified');
   assert.equal(h.writes.length,count);
+  const next = await h.runCli('gitlab','next');
+  assert.equal(JSON.parse(next.stdout).task.plan_key,'NORMAL');
+  const subsequent = await h.runCli('gitlab','next','--run','--drain');
+  assert.equal(subsequent.code,0,subsequent.stderr + subsequent.stdout);
+  assert.deepEqual(JSON.parse(subsequent.stdout).runs.map((r: { planKey: string }) => r.planKey),['NORMAL']);
+  assert.equal(h.mrs[1]!.target_branch,'feature/test6');
+  assert.equal(tip('prod3'),candidate);
 });

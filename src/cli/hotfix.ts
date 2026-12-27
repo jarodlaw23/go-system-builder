@@ -29,10 +29,10 @@ function requireProof(value: unknown): asserts value {
   if (!value) throw new Error('[AW_HOTFIX] 无法核实该生产环境的最新成功部署及版本。');
 }
 
-async function head(api: GitLabTaskBackend, branch: string) {
+async function head(api: GitLabTaskBackend, branch: string, production = false) {
   assertSafeBranchName(branch);
-  const b = await api.request<{ name: string; commit: { id: string } }>('repository/branches/' + encodeURIComponent(branch));
-  requireProof(b.name === branch && isSha(b.commit.id));
+  const b = await api.request<{ name: string; protected?: boolean; commit: { id: string } }>('repository/branches/' + encodeURIComponent(branch));
+  requireProof(b.name === branch && isSha(b.commit.id) && (!production || b.protected === true));
   return b.commit.id;
 }
 
@@ -163,7 +163,7 @@ export async function checkHotfixStatus(repo: string, runId: string, globalPath?
     const mr = await api.request<Mr>('merge_requests/' + gitlabId(iid));
     requireProof(mr.iid === iid && mr.source_project_id === project.id && mr.target_project_id === project.id &&
       mr.source_branch === source && mr.target_branch === prod && mr.sha === state.candidateSha);
-    const production = await head(api, prod);
+    const production = await head(api, prod, true);
     if (mr.state === 'opened') {
       requireProof(state.stage === 'AwaitingMerge' && item.stage === 'stage:ready-merge' &&
         item.issue.state === 'opened' && production === base && await head(api, source) === mr.sha);
@@ -203,7 +203,7 @@ export async function checkHotfixStatus(repo: string, runId: string, globalPath?
     const again = await api.readRepairIssue(issue, undefined, true);
     requireProof(isDeepStrictEqual(again.routing, route) && again.stage === item.stage &&
       again.issue.state === item.issue.state && isDeepStrictEqual(again.approval, item.approval) &&
-      isDeepStrictEqual(again.task, item.task) && await head(api, prod) === production &&
+      isDeepStrictEqual(again.task, item.task) && await head(api, prod, true) === production &&
       await head(api, integration) === status.integration.head && await head(api, stage) === status.staging.head &&
       isDeepStrictEqual(await latestProduction(api, environment), current) && (await api.deliveryOwner(issue))?.runId === runId);
     await assertNoPremerge(store, runId);

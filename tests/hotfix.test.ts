@@ -79,7 +79,7 @@ async function fixture(t: TestContext) {
     proofs: { [ref]: { commandId: 'regression', exitCode: 0, producer: 'ci_fixed' } } });
   const remote = {
     mr, route, closed: false, afterRead: undefined as undefined | (() => void), latest: deployment(2, candidate), previous: deployment(1, base),
-    branches: { [prod]: candidate, [integration]: candidate, [stage]: candidate, [source]: candidate },
+    protected: true, branches: { [prod]: candidate, [integration]: candidate, [stage]: candidate, [source]: candidate },
     ancestor: candidate, parents: [base, candidate], diffs: [] as unknown[], timeout: false,
   };
   const methods: string[] = [];
@@ -93,7 +93,7 @@ async function fixture(t: TestContext) {
     if (path === 'merge_requests/51') return json(mr);
     if (path.startsWith('repository/branches/')) {
       const name = path.slice('repository/branches/'.length);
-      return json({ name, commit: { id: remote.branches[name] } });
+      return json({ name, protected: name === prod && remote.protected, commit: { id: remote.branches[name] } });
     }
     if (path === 'repository/merge_base') return json({ id: remote.ancestor });
     if (path === 'repository/commits/' + mr.merge_commit_sha) return json({ id: mr.merge_commit_sha, parent_ids: remote.parents });
@@ -115,6 +115,9 @@ test('hotfix distinguishes pending merge, release, rollback and unrecognized dep
   r.mr.state = 'opened';
   r.branches[prod] = base;
   r.latest = { ...deployment(2, base), finished_at: '2026-12-01T01:15:00Z' };
+  r.protected = false;
+  assert.equal((await check()).stage, 'unverified');
+  r.protected = true;
   const pending = await check();
   assert.equal(pending.stage, 'awaiting_merge', pending.next);
   assert.equal(pending.rollback_ref, 'release-v1');

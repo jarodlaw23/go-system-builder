@@ -68,7 +68,7 @@ export async function assertDesignUnchanged(repo: string, approvedBase: string, 
   if (delta) throw new Error('Design baseline is stale; approve the changed document');
 }
 
-function isTest(path: string): boolean {
+export function isTest(path: string): boolean {
   const testDirectory = /(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(path);
   const name = posix.basename(path);
   return /\.(?:test|spec)\.[cm]?[jt]sx?$|_test\.go$|(?:^test_.*|_test)\.py$/i.test(name) ||

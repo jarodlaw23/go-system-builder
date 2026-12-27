@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { quickDecision, withoutDocRefs } from '../dist/engine/quick-fix.js';
+import { quickDecision, sensitiveFields, withoutDocRefs } from '../dist/engine/quick-fix.js';
 import type { TaskSpec } from '../dist/integrations/task-backend.js';
 
 const task: TaskSpec = {
@@ -105,4 +105,24 @@ test('An uninspectable, oversized or repaired candidate upgrades without losing 
 test('A small edit in a permission function escalates on hunk context alone', () => {
   const patch = '@@ -8 +8 @@ function checkPermission() {\n-return false;\n+return true;\n';
   assert.deepEqual(quickDecision(task, policy, { ...diff, patch }).reasons, ['sensitive-diff']);
+});
+
+test('An additive regression rationale requires proof of zero deleted test lines', () => {
+  const proposed = { ...task, test_diff_justification: { design_ref: 'plan.md', spec_revision: 'b'.repeat(40),
+    reason: '只追加导航标题的桌面回归，在原用例之后新增断言。' } };
+  assert.equal(quickDecision(proposed, policy).mode,'quick');
+  assert.equal(quickDecision(proposed, policy, diff).mode,'standard');
+  const candidate = { ...diff, paths: task.write_paths, testDelta: 'additive' as const };
+  assert.equal(quickDecision(proposed, policy, candidate).mode,'quick');
+  assert.equal(quickDecision(proposed, policy, { ...candidate, testDelta:'changed' }).mode,'standard');
+  for (const reason of ['更改旧断言', '新增支付回归']) {
+    const changed = { ...proposed, test_diff_justification: { ...proposed.test_diff_justification, reason } };
+    assert.equal(quickDecision(changed, policy, candidate).mode,'standard');
+  }
+});
+
+test('Draft diagnosis locates sensitive clauses without echoing private business details', () => {
+  const described = { ...task, description: '保留权限', acceptance: [{ ...task.acceptance![0]!, description: '原金额保持不变' }] };
+  assert.deepEqual(sensitiveFields(described), ['description','acceptance']);
+  assert.equal(quickDecision(described, policy).mode, 'standard');
 });

@@ -83,3 +83,9 @@
 待合并根单（AwaitingMerge）补测又发现明确缺陷时，先暂停合并。用当前运行执行 `agent-workflow rework --run CURRENT --request FILE` 只读预检，勿重放旧的 `--after-repair`。FILE 只写 `{"reason":"复现、预期和回归要求"}`，不得扩权。核实授权、分支独占、候选、剩余次数和必检后，五分钟内加 `--confirm-rework VALUE`。原通过不能再放行，断线用同一申请重新预检，已启动则跟进新 ID。新提交须重跑原门禁及独立 QA，补验缺陷后再按授权合并。
 
 有明确的原单缺陷时，在根单合回后、启动复验前选择开发返修。先执行 `agent-workflow rework --run PARENT --after-repair CHILD --request FILE` 只读核对。FILE 的 `reason` 写明已复现的现象、应保留的行为和回归要求。`add_write_paths` 只列另获批准的现有文件，`add_acceptance` 只追加带已登记检查命令的必验项。有本轮开发授权、分支独占且预检范围一致才可附加 `--confirm-rework VALUE`。沿用原 Issue、原 MR 和开发角色，按原始基线跑累计门禁及独立 QA。无开发缺陷时继续用 `reverify`。两种交接互斥，断线重试同一申请，已启动时按返回的新运行 ID 查状态。不得让 QA 代写代码。
+
+## 快修和生产热修
+
+快修和生产热修均须项目显式启用。开单前可用 `agent-workflow triage --request FILE` 预览。批准前看 review 的敏感字段、文件数和必检数。小单写独立复现、影响面和针对性验收，逐项说明继承大单检查的理由。不得为提速删除约束、拆散互相依赖的改动或减掉已批准的验收。只给范围清楚、可复现、低风险的单减少工作量，保留必检和独立 QA，实际差异扩大或返修时升级。已启用优先队列的项目用 `gitlab next --run`，只在任务交接后换单。遇到 AW_QUEUE 先核原运行，勿抢占或另开调度。用 `agent-workflow metrics --run ID` 区分开发、检查、QA、返修和等待。
+
+生产热修必须有专门审批、可核实的生产部署提交及回退引用。只从该提交建独立分支和生产 MR。普通合并授权不适用，禁止改全局目标、直推生产、自动合并或发布。用 `agent-workflow hotfix status --run ID` 查证。由负责人核准生产合并、发布、冒烟和回退，并分别安排集成、测试分支回同步。查询 verified、人工验收并关闭 GitLab 工单到 stage:done 后，才可用 `agent-workflow hotfix finalize --run ID --deployed-sha SHA` 收尾本地记录。

@@ -1,8 +1,9 @@
 import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { loadConfig, loadGitLabDispatchAuthority, loadGitLabDispatchConfig, loadTaskBackendConfig, loadTriggerActors } from '../config/loader.js';
 import { assertDispatcherHost } from '../engine/lease.js';
+import { withPriorityQueue } from '../engine/priority-queue.js';
 import { auditRemoteBranches } from '../integrations/git.js';
 import { GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertWorktreeCapability } from '../integrations/worktree.js';
@@ -35,51 +36,97 @@ export async function gitlabCli(argv: string[]): Promise<number> {
     if (!['all', 'dev', 'qa'].includes(role)) throw new Error('gitlab next --role must be all, dev, or qa');
     if (values.drain && !values.run) throw new Error('gitlab next --drain requires --run');
     if (!values.run) {
-      const { gitlab } = await loadTaskBackendConfig(opts);
+      const { gitlab, priorityQueue } = await loadTaskBackendConfig(opts);
       if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml (or external project binding)');
       const backend = new GitLabTaskBackend(repo, gitlab, await loadTriggerActors(opts));
-      console.log(JSON.stringify(await backend.nextBoardTask({ role }) ?? null, null, 2));
+      console.log(JSON.stringify(await backend.nextBoardTask({ role, preferHotfix: priorityQueue }) ?? null, null, 2));
       return 0;
     }
-    const nextTask = async () => {
-      await assertWorktreeCapability(repo);
-      const { gitlab, actors, authorityHost } = await loadGitLabDispatchConfig(opts);
-      assertDispatcherHost(authorityHost);
-      return new GitLabTaskBackend(repo, gitlab, actors).nextBoardTask({ role });
-    };
-    const runTask = async (next: NonNullable<Awaited<ReturnType<typeof nextTask>>>) => {
-      const { config, config_hash, overrideSnapshot } = await loadConfig({ ...opts, planKey: next.task.plan_key });
-      assertDispatcherHost(await loadGitLabDispatchAuthority(opts));
-      return beginDelivery(repo, config, config_hash, deriveDeliveryRecipe(config, next.task.plan_key, next),
-        { overrideSnapshot: overrideSnapshot() });
-    };
-    if (!values.drain) {
-      const next = await nextTask();
-      if (!next) { console.log('null'); return 0; }
-      const state = await runTask(next);
-      console.log(JSON.stringify(state, null, 2));
-      return state.exitCode;
-    }
+    type Next = NonNullable<Awaited<ReturnType<GitLabTaskBackend['nextBoardTask']>>>;
     const maxTasks = values['max-tasks'] !== undefined ? Number(values['max-tasks']) : 10;
-    if (!Number.isSafeInteger(maxTasks) || maxTasks < 1 || maxTasks > 50) throw new Error('gitlab next --max-tasks must be an integer between 1 and 50');
-    const runs: { planKey: string; issueId: string; runId: string; stage: string; qa?: string; exitCode: number }[] = [];
-    const seen = new Set<string>();
-    let stoppedReason = 'queue_empty';
-    for (let i = 0; i < maxTasks; i++) {
-      const next = await nextTask();
-      if (!next) { stoppedReason = 'queue_empty'; break; }
-      if (seen.has(next.task.plan_key)) { stoppedReason = 'repeated_task'; break; }
-      seen.add(next.task.plan_key);
-      const state = await runTask(next);
-      runs.push({ planKey: next.task.plan_key, issueId: next.id, runId: state.runId, stage: state.stage, qa: state.qa, exitCode: state.exitCode });
-      if (state.exitCode !== 0 || (state.stage !== 'AwaitingMerge' && state.stage !== 'Done')) {
-        console.log(JSON.stringify({ drained: runs.length, stoppedReason: `stopped_${state.stage.toLowerCase()}`, runs }, null, 2));
-        return state.exitCode || 1;
-      }
-      if (i + 1 === maxTasks) stoppedReason = 'max_tasks_reached';
+    if (values.drain && (!Number.isSafeInteger(maxTasks) || maxTasks < 1 || maxTasks > 50)) {
+      throw new Error('gitlab next --max-tasks must be an integer between 1 and 50');
     }
-    console.log(JSON.stringify({ drained: runs.length, stoppedReason, runs }, null, 2));
-    return 0;
+    const consume = async (nextTask: () => Promise<Next | undefined>,
+      runTask: (next: Next) => ReturnType<typeof beginDelivery>) => {
+      if (!values.drain) {
+        const next = await nextTask();
+        if (!next) { console.log('null'); return 0; }
+        const state = await runTask(next);
+        console.log(JSON.stringify(state, null, 2));
+        return state.exitCode;
+      }
+      const runs: { planKey: string; issueId: string; runId: string; stage: string; qa?: string; exitCode: number }[] = [];
+      const seen = new Set<string>();
+      let stoppedReason = 'queue_empty';
+      for (let i = 0; i < maxTasks; i++) {
+        const next = await nextTask();
+        if (!next) { stoppedReason = 'queue_empty'; break; }
+        if (seen.has(next.task.plan_key)) { stoppedReason = 'repeated_task'; break; }
+        seen.add(next.task.plan_key);
+        const state = await runTask(next);
+        runs.push({ planKey: next.task.plan_key, issueId: next.id, runId: state.runId, stage: state.stage, qa: state.qa, exitCode: state.exitCode });
+        if (state.exitCode !== 0 || (state.stage !== 'AwaitingMerge' && state.stage !== 'Done')) {
+          console.log(JSON.stringify({ drained: runs.length, stoppedReason: `stopped_${state.stage.toLowerCase()}`, runs }, null, 2));
+          return state.exitCode || 1;
+        }
+        if (i + 1 === maxTasks) stoppedReason = 'max_tasks_reached';
+      }
+      console.log(JSON.stringify({ drained: runs.length, stoppedReason, runs }, null, 2));
+      return 0;
+    };
+    const readDispatch = async () => {
+      await assertWorktreeCapability(repo);
+      const current = await loadGitLabDispatchConfig(opts);
+      assertDispatcherHost(current.authorityHost);
+      return current;
+    };
+    const dispatch = await readDispatch();
+    if (!dispatch.priorityQueue) {
+      let first = true;
+      return consume(async () => {
+        const { gitlab, actors, priorityQueue } = first ? dispatch : await readDispatch();
+        first = false;
+        if (priorityQueue) throw new Error('Queue policy changed. Restart gitlab next.');
+        return new GitLabTaskBackend(repo, gitlab, actors).nextBoardTask({ role });
+      }, async next => {
+        const { config, config_hash, overrideSnapshot } = await loadConfig({ ...opts, planKey: next.task.plan_key });
+        assertDispatcherHost(await loadGitLabDispatchAuthority(opts));
+        return beginDelivery(repo, config, config_hash, deriveDeliveryRecipe(config, next.task.plan_key, next),
+          { overrideSnapshot: overrideSnapshot() });
+      });
+    }
+    // Pin the trusted project and dispatcher across a drain, including pauses
+    // between tasks. A per-task model choice never widens dispatch authority.
+    const authority = { projectRoot: repo, globalPath: values.global };
+    const policy = (await loadConfig(authority)).config.delivery_policy;
+    const checkScope = async () => {
+      const current = await loadGitLabDispatchConfig(authority);
+      assertDispatcherHost(current.authorityHost);
+      if (!isDeepStrictEqual(dispatch, current) || !isDeepStrictEqual(dispatch, await loadGitLabDispatchConfig(opts))) {
+        throw new Error('[AW_QUEUE] 调度项目或授权发生变化，已停止领取新任务。');
+      }
+    };
+    return withPriorityQueue({
+      repo, role, dispatcherHost: dispatch.authorityHost, scope: { dispatch, policy },
+      backend: new GitLabTaskBackend(repo, dispatch.gitlab, dispatch.actors),
+      checkScope,
+      async prepare(next) {
+        const loaded = await loadConfig({ ...opts, planKey: next.task.plan_key });
+        const { config, config_hash, overrideSnapshot } = loaded;
+        if (!config.delivery_policy?.priority_queue || !isDeepStrictEqual(config.delivery_policy, policy) ||
+            !isDeepStrictEqual(config.gitlab, dispatch.gitlab) ||
+            config.dispatcher_host !== dispatch.authorityHost || !isDeepStrictEqual(loaded.explicitTriggerUsers, dispatch.actors)) {
+          throw new Error('[AW_QUEUE] 任务覆盖不得变更调度策略、项目或授权。');
+        }
+        const recipe = deriveDeliveryRecipe(config, next.task.plan_key, next);
+        return { configHash: config_hash, start: (runId, recoverUnstarted) =>
+          beginDelivery(repo, config, config_hash, recipe, { runId, recoverUnstarted, overrideSnapshot: overrideSnapshot() }) };
+      },
+    }, (pick, run) => consume(async () => {
+      await assertWorktreeCapability(repo);
+      return pick();
+    }, run));
   }
   const { gitlab, protectedRefs = [] } = await loadTaskBackendConfig(opts, subcommand === 'branches');
   const actors = gitlab ? await loadTriggerActors(opts) : undefined;

@@ -10,7 +10,7 @@ import { LocalTaskBackend, type DesignApproval, type TaskSpec, type TaskBackend 
 import { recoverOwnedWorktree, withWorktree } from '../integrations/worktree.js';
 import {
   acceptanceGate, assertDesignUnchanged, checkStaticDelta, designGate, evidenceReceiptGate,
-  handoffGate, mergeHeadGate, selfCheckGate, testRepairPaths,
+  handoffGate, isTest, mergeHeadGate, selfCheckGate, testRepairPaths,
 } from './gates.js';
 import { quickDecision } from './quick-fix.js';
 import type { DeliveryPolicy } from '../config/loader.js';
@@ -175,10 +175,21 @@ async function candidateChecks(input: Pick<DeliveryInput, 'repo' | 'task' | 'qui
   let selection: ReturnType<typeof quickDecision> | undefined;
   if (policy) {
     // Never persist the patch. An unreadable or oversized diff requires the standard checks.
-    const diff = await git(input.repo, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '-U0', base, candidate, '--'])
+    const diff = await git(input.repo, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-U0', base, candidate, '--'])
       .catch(() => undefined);
+    const tests = changes.filter(({ path }) => isTest(path));
+    let testDelta: 'additive' | 'changed' | undefined;
+    if (tests.length) {
+      // A rationale can describe new coverage. Check the actual cumulative test diff
+      // independently of the text and of the assertion-tampering gate.
+      const stats = tests.length <= 6 && tests.every(({ status }) => status === 'M' || status === 'A')
+        ? await git(input.repo, ['diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', '--no-renames',
+          base, candidate, '--', ...tests.map(({ path }) => ':(literal)' + path)]).catch(() => '') : '';
+      const lines = stats.split('\0').filter(Boolean);
+      testDelta = lines.length === tests.length && lines.every(line => /^[1-9]\d*\t0\t/u.test(line)) ? 'additive' : 'changed';
+    }
     selection = quickDecision(input.task, policy, {
-      paths: changes.map(({ path }) => path), patch: diff?.slice(0, 65536) ?? '',
+      testDelta, paths: changes.map(({ path }) => path), patch: diff?.slice(0, 65536) ?? '',
       truncated: diff === undefined || diff.length > 65536,
       fixes: state.productFixes + state.testFixes + state.selfFixes,
     });

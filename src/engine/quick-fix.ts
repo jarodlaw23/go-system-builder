@@ -8,7 +8,7 @@ export type QuickFixPolicy = {
   checks_by_path?: Record<string, string[]>;
 };
 
-type Actual = { paths: string[]; patch: string; fixes: number; truncated?: boolean };
+type Actual = { testDelta?: 'additive' | 'changed'; paths: string[]; patch: string; fixes: number; truncated?: boolean };
 type Decision = { mode: 'quick' | 'standard'; reasons: string[]; checks: string[] };
 
 // Strip only a standalone documentation path. Keep link labels and all surrounding business text.
@@ -57,6 +57,16 @@ function inspectDiff(actual: Actual, reasons: string[]): void {
   if (sensitiveContext || edits.some(sensitive)) reasons.push('sensitive-diff');
 }
 
+// Expose field names, never the contents of the task or a matched identifier.
+export function sensitiveFields(task: TaskSpec): string[] {
+  return [
+    ...(sensitive(task.title ?? '') ? ['title'] : []),
+    ...(sensitive(task.description ?? '') ? ['description'] : []),
+    ...(task.write_paths.some(sensitive) ? ['write_paths'] : []),
+    ...((task.acceptance ?? []).some(ac => sensitive([ac.description, ac.evidence].join(' '))) ? ['acceptance'] : []),
+  ];
+}
+
 /** Classify effort only. The caller retains all original gates, checks, QA and repair limits. */
 export function quickDecision(task: TaskSpec, policy: QuickFixPolicy | undefined, actual?: Actual): Decision {
   if (!policy?.enabled) return { mode: 'standard', reasons: ['disabled'], checks: [] };
@@ -70,7 +80,11 @@ export function quickDecision(task: TaskSpec, policy: QuickFixPolicy | undefined
   }
 
   if (!['bug_fix', 'quick_change'].includes(task.depth) || task.task_mode === 'test_only') reasons.push('task-kind');
-  if (task.risks.length || task.test_diff_justification) reasons.push('declared-risk');
+  if (task.risks.length) reasons.push('declared-risk');
+  const rationale = task.test_diff_justification?.reason;
+  if (actual?.testDelta === 'changed' || (task.test_diff_justification &&
+      (!rationale || !/新增|增加|追加|增补|补充|\b(?:add|append)(?:ing|ed)?\b/iu.test(rationale) ||
+       sensitive(rationale) || (actual && actual.testDelta !== 'additive')))) reasons.push('test-revision');
   if (!paths.length || paths.length > 6 || paths.some(path => /[*?[\]]|\/$/u.test(path) || !extname(path))) {
     reasons.push('broad-scope');
   }
@@ -78,13 +92,12 @@ export function quickDecision(task: TaskSpec, policy: QuickFixPolicy | undefined
   const acceptance = task.acceptance ?? [];
   const required = acceptance.filter(ac => ac.required);
   const outline = [task.title, task.description];
-  const prose = [...outline, ...acceptance.flatMap(ac => [ac.description, ac.evidence])].join('\n');
   if (!required.length) reasons.push('missing-acceptance');
   if (task.depth === 'bug_fix') {
     const repro = [...outline, ...required.flatMap(ac => [ac.description, ac.evidence])].join('\n');
     if (!reproduced(repro, required.some(ac => !!ac.command))) reasons.push('missing-repro');
   }
-  if (sensitive(prose) || paths.some(sensitive)) reasons.push('sensitive-scope');
+  if (sensitiveFields(task).length || actual?.paths.some(sensitive)) reasons.push('sensitive-scope');
   if (actual) inspectDiff(actual, reasons);
   return { mode: reasons.length ? 'standard' : 'quick', reasons, checks: [...checks] };
 }

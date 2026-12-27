@@ -470,3 +470,11 @@ agent-workflow rework --run CURRENT --request finding.json --confirm-rework VALU
 ```
 
 这个入口只适用于当前调度端持有的 GitLab 开发根单。请求不改原批准内容，开发和 QA 都会收到本次缺陷说明。检查来自原单及已经合回的专项，原始基线和返修计数保留。已耗尽次数、分支漂移、批准变更或授权不足时停下核对。旧通过记录仍可查阅，但预留后无法再用旧运行合并或复验。没有开发缺陷、仅需更换验收模型时仍用只读 `reverify`。
+
+## 快修和生产热修
+
+快修和生产热修均须项目显式启用。开单前可用 `agent-workflow triage --request FILE` 预览。批准前看 review 的敏感字段、文件数和必检数。小单写独立复现、影响面和针对性验收，逐项说明继承大单检查的理由。不得为提速删除约束、拆散互相依赖的改动或减掉已批准的验收。只给范围清楚、可复现、低风险的单减少工作量，保留必检和独立 QA，实际差异扩大或返修时升级。已启用优先队列的项目用 `gitlab next --run`，只在任务交接后换单。遇到 AW_QUEUE 先核原运行，勿抢占或另开调度。用 `agent-workflow metrics --run ID` 区分开发、检查、QA、返修和等待。
+
+生产热修必须有专门审批、可核实的生产部署提交及回退引用。只从该提交建独立分支和生产 MR。普通合并授权不适用，禁止改全局目标、直推生产、自动合并或发布。用 `agent-workflow hotfix status --run ID` 查证。由负责人核准生产合并、发布、冒烟和回退，并分别安排集成、测试分支回同步。查询 verified、人工验收并关闭 GitLab 工单到 stage:done 后，才可用 `agent-workflow hotfix finalize --run ID --deployed-sha SHA` 收尾本地记录。
+
+见[配置示例、演练与恢复](fast-fixes-and-hotfixes.md)。

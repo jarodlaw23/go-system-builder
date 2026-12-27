@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { loadConfig, readData } from '../config/loader.js';
 import { validateContract } from '../contracts/validator.js';
-import { quickDecision } from '../engine/quick-fix.js';
+import { quickDecision, sensitiveFields } from '../engine/quick-fix.js';
 import { assertKnownTargetCommand } from '../engine/recipe-checks.js';
 import type { TaskSpec } from '../integrations/task-backend.js';
 import { deriveDeliveryRecipe } from './workflows.js';
@@ -33,10 +33,16 @@ export async function triageCli(argv: string[]) {
         task.depends_on.length || task.task_mode === 'test_only' || !['quick_change','bug_fix'].includes(task.depth))) {
       throw new Error('Hotfix must match the registered project and have no dependencies');
     }
-    tasks.push({ plan_key: task.plan_key, ...selection, lane: task.hotfix ? 'hotfix' : 'normal',
+    const checks = [...new Set([...builds, ...recipe.fixedCheckCommands ?? []])];
+    const preview = fix?.enabled ? selection : quickDecision(task, { enabled: true });
+    tasks.push({ plan_key: task.plan_key, ...selection, review: {
+      mode_if_enabled: preview.mode, reasons: preview.reasons, sensitive_fields: sensitiveFields(task),
+      write_path_count: task.write_paths.length, fixed_check_count: checks.length,
+      approved_checks_remain_required: true,
+    }, lane: task.hotfix ? 'hotfix' : 'normal',
       base: task.hotfix?.deployed_sha ?? config.gitlab?.base_branch ?? 'HEAD',
       target: task.hotfix?.production_branch ?? config.gitlab?.target_branch,
-      self_check: recipe.selfCheckCommand, checks: [...new Set([...builds, ...recipe.fixedCheckCommands ?? []])],
+      self_check: recipe.selfCheckCommand, checks,
       escalation_checks: escalation, independent_qa: true, deployment_verified: false });
   }
   console.log(JSON.stringify({ preview: true, tasks }, null, 2));
