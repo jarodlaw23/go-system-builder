@@ -32,6 +32,7 @@ async function harness(t: TestContext, options: {
   offlineDuringFix?: boolean; preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean; stackOnReadyMerge?: boolean;
   removeSourceBranch?: boolean; autoMerge?: boolean; beforeMerge?: () => number | void;
   fastFixOnCheckFailure?: boolean;
+  production?: { deployed?: string; protected?: boolean; released?: boolean };
   linked?: { emptyList?: boolean; pushDenied?: boolean; lostApproval?: boolean; rejectPublication?: boolean; protect?: boolean; mergeCommit?: boolean; wrongProject?: boolean; uncertain?: boolean; interrupt?: string };
   deployment?: { job: Record<string, unknown>; ancestors: string[] };
 } = {}) {
@@ -78,7 +79,7 @@ async function harness(t: TestContext, options: {
     requests.push(`${req.method} ${route.pathname}`);
     const prefix = '/api/v4/projects/team%2Fdemo/';
     if (options.linked && route.pathname === prefix.slice(0, -1) && req.method === 'GET') {
-      res.writeHead(200).end(JSON.stringify({ id: 12, default_branch: 'feature/test6' }));
+      res.writeHead(200).end(JSON.stringify({ id: 12, default_branch: 'feature/test6', ssh_url_to_repo: remoteDir }));
       return;
     }
     if (route.pathname === '/api/v4/user' && req.method === 'GET' && !options.userUnavailable) {
@@ -96,10 +97,19 @@ async function harness(t: TestContext, options: {
     const json = (data: unknown) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(data));
     const method = req.method;
     if (method !== 'GET') writes.push(path);
+    if (options.production && path === 'deployments' && method === 'GET') {
+      return json([{ id: options.production.released ? 2 : 1, sha: options.production.deployed ?? baseSha,
+        environment: { name: 'live' }, status: 'success', finished_at: options.production.released ?
+          '2026-12-27T11:00:00Z' : '2026-12-27T09:00:00Z' }]);
+    }
+    if (options.production && path === 'repository/merge_base') {
+      const [a,b] = route.searchParams.getAll('refs[]');
+      return json({ id: git('--git-dir', remoteDir, 'merge-base', a!, b!) });
+    }
     if (options.linked && path.startsWith('repository/branches/') && method === 'GET') {
       const name = decodeURIComponent(path.slice('repository/branches/'.length));
       const id = git('--git-dir', remoteDir, 'rev-parse', 'refs/heads/' + name);
-      return json({ name, can_push: !options.linked.pushDenied, protected: !!options.linked.protect, default: false, commit: { id } });
+      return json({ name, can_push: !options.linked.pushDenied, protected: name === 'prod3' && options.production ? options.production.protected !== false : !!options.linked.protect, default: false, commit: { id } });
     }
 
     const screenshot = /^jobs\/(\d+)\/artifacts\/workflow\/screenshots\.txt$/.exec(path);
@@ -2252,4 +2262,106 @@ for (const sensitive of [false, true]) test('opt-in quick delivery ' + (sensitiv
   assert.deepEqual(telemetry.stages.map((s: { requestedEffort: string }) => s.requestedEffort), ['medium', sensitive ? 'max' : 'low']);
   assert.deepEqual(telemetry.checks.filter((c: { stage: string }) => c.stage === 'ReadyForTest')
     .map((c: { commandId: string }) => c.commandId), selected.checks);
+});
+
+test('production hotfix uses the deployed baseline, blocks drift and auto-merge, then verifies release and both syncs', async t => {
+  const production = { deployed: 'e'.repeat(40), protected: true, released: false };
+  const h = await harness(t, { production, linked: {}, autoMerge: true, postMergeStage: 'stage:ready-verify' });
+  const remote = (...a: string[]) => h.git('--git-dir', h.remoteDir, ...a);
+  const set = (name: string, sha: string) => remote('update-ref','refs/heads/' + name,sha);
+  const tip = (name: string) => remote('rev-parse','refs/heads/' + name);
+  for (const branch of ['prod3','feature/test3']) set(branch, h.baseSha);
+  await writeFile(join(h.repo, 'unreleased.txt'), 'not live');
+  h.git('add', 'unreleased.txt');
+  h.git(...gitAuthor,'commit','-qm','Unreleased work');
+  h.git('push','--quiet','origin','feature/test6');
+  const integration = tip('feature/test6');
+  const cfg = JSON.parse(await readFile(h.configPath,'utf8'));
+  const script = cfg.runtimes.codex.node_script_path;
+  await writeFile(script,(await readFile(script,'utf8')).replace("writeFileSync('src/app.txt', val);","writeFileSync('src/app.txt', 'ok fixed');"));
+  const policy = { hotfix: { production_branch: 'prod3', staging_branch: 'feature/test3', environment: 'live' },
+    priority_queue: true, quick_fix: { enabled: true } };
+  await writeFile(join(h.repo,'.workflow','project.yaml'),JSON.stringify({ delivery_policy: policy }));
+  const ordinary = { plan_key: 'NORMAL', title: 'Fix clipping', description: 'Reproduce with narrow screen',
+    depth: 'bug_fix', write_paths: ['src/app.txt'], depends_on: [], risks: [],
+    acceptance: [{ id:'AC-1',required:true,description:'Layout is readable',command:'e2e' }] };
+  const plan = { approval: { designRef: 'design.md', specRevision: h.baseSha },
+    tasks: [ordinary, { ...ordinary, plan_key: 'PATCH', hotfix: {
+      production_branch: 'prod3', deployed_sha: h.baseSha, rollback_ref: 'v1' } }] };
+  await writeFile(join(h.repo,'.workflow','design.json'),JSON.stringify(plan));
+  assert.notEqual((await h.runCli('approve')).code,0);
+  production.deployed = h.baseSha;
+  production.protected = false;
+  assert.notEqual((await h.runCli('approve')).code,0);
+  assert.equal(h.writes.length,0);
+  production.protected = true;
+  h.git('config','remote.origin.pushurl',h.root);
+  assert.notEqual((await h.runCli('approve')).code,0);
+  assert.equal(h.writes.length,0);
+  h.git('config','--unset','remote.origin.pushurl');
+  const approve = await h.runCli('approve');
+  assert.equal(approve.code,0,approve.stderr);
+  const savedToken = process.env[h.gitlab.token_env];
+  process.env[h.gitlab.token_env] = fixtureToken;
+  t.after(() => {
+    if (savedToken === undefined) delete process.env[h.gitlab.token_env];
+    else process.env[h.gitlab.token_env] = savedToken;
+  });
+  const api = new GitLabTaskBackend(h.repo, h.gitlab, [fixtureGitLabUser], policy);
+  for (const targetBranch of ['prod3','hotfix/91-demo']) {
+    await assert.rejects(api.ensureMergeRequest({sourceBranch:'bugfix/work',targetBranch,
+      title:'ordinary', description:'ordinary', issueIid:1}), /production merge route/);
+  }
+  assert.equal((await api.nextBoardTask({ preferHotfix: true }))?.task.plan_key, 'PATCH');
+  set('prod3',integration);
+  const blocked = await h.runCli('run','delivery','--plan-key','PATCH');
+  assert.notEqual(blocked.code,0);
+  assert.equal(h.mrs.length,0);
+  assert.ok(!await api.deliveryOwner('2'));
+  set('prod3',h.baseSha);
+  const run = await h.runCli('run','delivery','--plan-key','PATCH');
+  assert.equal(run.code,0,run.stderr + run.stdout);
+  const state = JSON.parse(run.stdout), candidate = state.candidateSha;
+  assert.equal(state.stage,'AwaitingMerge');
+  assert.equal(state.passedQaSha,candidate);
+  assert.equal(remote('rev-parse',candidate + '^'),h.baseSha);
+  assert.equal(tip('prod3'),h.baseSha);
+  assert.equal(tip('feature/test6'),integration);
+  const mr = h.mrs[0]!;
+  assert.equal(mr.target_branch,'prod3');
+  assert.match(mr.source_branch,/^hotfix\//);
+  assert.equal(tip(mr.source_branch),candidate);
+  const count = h.writes.length;
+  const status = async (stage: string) => {
+    const result = await h.runCli('hotfix','status','--run',state.runId);
+    assert.equal(JSON.parse(result.stdout).stage,stage,result.stderr + result.stdout);
+    assert.equal(result.code,stage === 'verified' ? 0 : 1);
+  };
+  assert.notEqual((await h.runCli('approve','--merge','--execute','--run',state.runId)).code,0);
+  assert.equal(h.mergeAttempts.length,0);
+  await status('awaiting_merge');
+  set('prod3',integration);
+  await status('unverified');
+  Object.assign(mr,{state:'merged',sha:candidate,merge_commit_sha:candidate,merged_at:'2026-12-27T10:00:00Z'});
+  set('prod3',candidate);
+  await status('awaiting_deployment');
+  production.deployed = candidate;
+  production.released = true;
+  await status('awaiting_sync');
+  set('feature/test6',remote(...gitAuthor,'commit-tree',integration + '^{tree}','-p',integration,'-p',candidate,'-m','sync'));
+  await status('awaiting_sync');
+  set('feature/test3',candidate);
+  await status('verified');
+  const finish = (sha: string) => h.runCli('hotfix','finalize','--run',state.runId,'--deployed-sha',sha);
+  assert.notEqual((await finish(candidate)).code,0);
+  const issue = h.issues.find(i => i.iid === 2)!;
+  issue.state = 'closed';
+  issue.labels = ['stage:done'];
+  assert.notEqual((await finish(integration)).code,0);
+  const done = await finish(candidate);
+  assert.equal(done.code,0,done.stderr);
+  assert.equal(JSON.parse(done.stdout).stage,'Done');
+  assert.equal((await finish(candidate)).code,0);
+  await status('verified');
+  assert.equal(h.writes.length,count);
 });

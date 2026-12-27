@@ -39,6 +39,8 @@ agent-workflow role show|set|clear|default [--project DIR]
 agent-workflow role check --run ID --role qa [--project DIR] [--global FILE] [--runtime R --model M --effort E --where TARGET] [--json]
 agent-workflow reverify --run ID [--project DIR] [--global FILE] [--override FILE] [--probe-qa] [--force-reverify]
 agent-workflow doctor [--project DIR] [--plan-key KEY | --run ID] [--global FILE] [--override FILE] [--check-remote] [--probe-qa]
+agent-workflow hotfix finalize --run ID --deployed-sha SHA [--project DIR] [--global FILE]
+agent-workflow hotfix status --run ID [--project DIR] [--global FILE]
 agent-workflow triage [--request FILE] [--project DIR] [--global FILE]
 agent-workflow validate CONTRACT FILE
 agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME:MODEL] [--auto-fix] [--orca-bot NAME [--project DIR]]
@@ -433,6 +435,7 @@ async function main([command, ...argv]: string[]): Promise<number> {
   }
   assertObservabilityOptions(command, argv);
   if (['runs', 'logs', 'steer', 'gc'].includes(command)) return ops(command, argv);
+  if (command === 'hotfix') return (await import('./hotfix.js')).hotfixCli(argv);
   if (command === 'triage') return (await import('./triage.js')).triageCli(argv);
   if (command === 'role') return roleCli(argv);
   if (command === 'gitlab') return gitlabCli(argv);

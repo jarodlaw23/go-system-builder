@@ -46,6 +46,7 @@ async function binding(repo: string, backend: GitLabTaskBackend, run: Original, 
   assertSafeBranchName(source);
   assertSafeBranchName(target);
   const manifest = await requireRepairHandoff(repo, run);
+  requireMatch(!manifest.task.hotfix, '热修禁止关联叠单或切换目标。');
   const publication = pending?.next?.rework?.publication;
   const item = await backend.readRepairIssue(issue, publication ? { publication, previous: manifest.task } : undefined);
   const route = item.routing;
@@ -154,7 +155,7 @@ async function inspect(opts: Options, parentId: string, childId: string) {
   const authority = await reverifyAuthority(opts);
   const config = authority.config.gitlab;
   requireMatch(config?.target_branch, '需要已登记目标分支的 GitLab 项目。');
-  const backend = new GitLabTaskBackend(repo, config, authority.explicitTriggerUsers);
+  const backend = new GitLabTaskBackend(repo, config, authority.explicitTriggerUsers, authority.config.delivery_policy);
   const child = await readReverifyRun(repo, childId), parent = await readReverifyRun(repo, parentId);
   await assertNoPremerge(child.store, childId);
   const journal = await readJournal(child);
@@ -376,7 +377,7 @@ async function inspectPremerge(opts: Options, parentId: string, request: unknown
   const authority = await reverifyAuthority(opts);
   const config = authority.config.gitlab;
   requireMatch(config?.target_branch, '需要 GitLab 开发根单。');
-  const backend = new GitLabTaskBackend(repo, config, authority.explicitTriggerUsers);
+  const backend = new GitLabTaskBackend(repo, config, authority.explicitTriggerUsers, authority.config.delivery_policy);
   const reason = (request as { reason?: unknown })?.reason;
   requireMatch(typeof reason === 'string' && reason.trim() && reason.length <= 6000 &&
     Object.keys(request as object).length === 1 && backend.redact(reason) === reason,

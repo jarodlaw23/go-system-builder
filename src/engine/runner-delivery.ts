@@ -185,7 +185,7 @@ async function candidateChecks(input: Pick<DeliveryInput, 'repo' | 'task' | 'qui
   }
   const standard = selection?.mode === 'standard' ? policy?.standard_checks ?? [] : [];
   const fixed = new Set([...builds, ...input.fixedCheckCommands ?? [], ...selection?.checks ?? [], ...standard]);
-  return { selection, fixedCheckCommands: [...fixed], supplementCommands: input.supplementCommands.filter(id => !fixed.has(id)) };
+  return { selection, fixedCheckCommands: [...fixed], supplementCommands: input.supplementCommands.filter(id => !(policy ? fixed : builds).has(id)) };
 }
 
 // Bind both new and legacy seals to the command that produced the receipt, even when

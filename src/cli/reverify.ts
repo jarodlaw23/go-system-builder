@@ -287,7 +287,7 @@ export async function reverify(opts: AuthorityOptions & { overridePath?: string 
     validateReverifyQa(config, selected.testProfile);
     const inherited = backend instanceof GitLabTaskBackend && saved.recipe.repairHosts
       ? await landedChecks(repo, original, backend) : [];
-    const fixed = [...new Set([...(saved.recipe.repairHosts ? saved.recipe.fixedCheckCommands ?? [] : []),
+    const fixed = [...new Set([...(saved.recipe.repairHosts || config.delivery_policy?.quick_fix?.enabled ? saved.recipe.fixedCheckCommands ?? [] : []),
       ...(selected.fixedCheckCommands ?? []), ...inherited])];
     const recipe: DeliveryRecipe = {
       ...saved.recipe, reworkOrigin: undefined, testProfile: selected.testProfile,

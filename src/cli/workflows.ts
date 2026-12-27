@@ -8,10 +8,11 @@ import type { AgentUsage, TranscriptEntry } from '../adapters/interface.js';
 import { optionError, runtimeAdvice, type RuntimeFailure } from '../adapters/options.js';
 import { createAgentAdapter } from '../adapters/index.js';
 import { environmentSecrets, redactText } from '../adapters/process-tree.js';
-import { assertAgentHost, loadConfig, loadOptionalApproveConfig, loadTaskBackendConfig, loadTriggerActors, quotaAdvice, readData, type AgentConfig } from '../config/loader.js';
+import { assertAgentHost, hasTaskEffort, loadConfig, loadOptionalApproveConfig, loadTaskBackendConfig, loadTriggerActors, quotaAdvice, readData, type AgentConfig } from '../config/loader.js';
 import { clearTaskOverrides } from '../config/overrides.js';
 import { probeQa } from './probe-qa.js';
 import { runDesign } from '../engine/runner-design.js';
+import { bindHotfix, checkHotfixMr, checkProduction } from './production.js';
 import { quickDecision } from '../engine/quick-fix.js';
 import { routeTest, loadEvidence, type EvidenceRef } from '../engine/router.js';
 import { assembleStageContext, safePromptText } from '../engine/prompt-builder.js';
@@ -209,8 +210,8 @@ async function recordTelemetry(store: FileStateStore, runId: string, mutate: (da
   try { await next; } finally { if (telemetryQueue.get(runId) === next) telemetryQueue.delete(runId); }
 }
 export const taskBackend = (
-  repo: string, config: Pick<AgentConfig, 'gitlab'> & Partial<Pick<AgentConfig, 'allowed_trigger_users'>>,
-) => config.gitlab ? new GitLabTaskBackend(repo, config.gitlab, config.allowed_trigger_users) : new LocalTaskBackend(repo);
+  repo: string, config: Pick<AgentConfig, 'gitlab'> & Partial<Pick<AgentConfig, 'allowed_trigger_users' | 'delivery_policy'>>,
+) => config.gitlab ? new GitLabTaskBackend(repo, config.gitlab, config.allowed_trigger_users, config.delivery_policy) : new LocalTaskBackend(repo);
 const createExecutor = (t: ExecutionTarget) => t.kind === 'local' ? new LocalExecutor(t)
   : t.kind === 'ssh' ? new SSHExecutor(t) : t.kind === 'gitlab-ci' ? new GitLabCIExecutor(t)
   : (() => { throw new Error('Delivery requires a Local/SSH/GitLab CI executor and isolated_test environment'); })();
@@ -689,6 +690,26 @@ export async function deliveryRecipe(
   const testOnly = approved.task.task_mode === 'test_only';
   const issueEntry = backend instanceof GitLabTaskBackend ? await backend.getEntry(recipe.planKey) : undefined;
   if (recipe.gitlabIssue && issueEntry?.id !== recipe.gitlabIssue) throw new Error('Stale GitLab issue binding');
+  const hotfix = approved.task.hotfix, policy = config.delivery_policy?.hotfix;
+  if (hotfix) {
+    if (!(backend instanceof GitLabTaskBackend) || !issueEntry || !isDeepStrictEqual(approved.task, issueEntry.task) ||
+        !isDeepStrictEqual(approved.approval, issueEntry.approval)) throw new Error('Hotfix needs a locally approved GitLab assignment');
+    if (!recipe.reverify) {
+      const expected = deriveDeliveryRecipe(config, recipe.planKey, { task: approved.task });
+      if (recipe.developProfile !== expected.developProfile || recipe.testProfile !== expected.testProfile ||
+          recipe.fixProfile !== expected.fixProfile || recipe.selfCheckCommand !== expected.selfCheckCommand ||
+          !(expected.fixedCheckCommands ?? []).every(id => recipe.fixedCheckCommands?.includes(id)))
+        throw new Error('Production fixes must retain the approved profiles and checks');
+    }
+    if (qaTarget.kind === 'gitlab-ci' && (!qaTarget.expected_ref_sha || !isSha(qaTarget.expected_ref_sha)))
+      throw new Error('Production fixes require a pinned GitLab CI verifier');
+    recipe = bindHotfix(backend, issueEntry, recipe, starting);
+    if (!options?.forCancel) await checkProduction(repo, config, backend, hotfix, approved.approval);
+  } else if (policy && [recipe.baseBranch, recipe.targetBranch, recipe.finalTargetBranch, recipe.workBranch,
+      issueEntry?.routing.target_branch, issueEntry?.routing.work_branch, issueEntry?.routing.final_target_branch]
+      .some(branch => branch && (branch === policy.production_branch || branch.startsWith('hotfix/')))) {
+    throw new Error('Production branches require a dedicated approved hotfix');
+  }
   const retest = recipe.verificationOnly && approved.stage === 'stage:ready-merge';
   if (starting && !recipe.reverify && (testOnly || retest || approved.stage === 'stage:ready-test')) {
     if (backend instanceof GitLabTaskBackend && issueEntry?.stage !== approved.stage) throw new Error('GitLab handoff stage changed');
@@ -709,6 +730,9 @@ export async function deliveryRecipe(
   }
   const stack = backend instanceof GitLabTaskBackend && config.gitlab?.stack_on_ready_merge !== false && recipe.baseSha === undefined
     ? await backend.resolveStackBase(recipe.planKey) : undefined;
+  if (policy && stack && [stack.baseBranch, stack.targetBranch].some(branch =>
+      branch === policy.production_branch || branch.startsWith('hotfix/')))
+    throw new Error('Production cannot be a stack parent');
   const baseRef = recipe.baseSha ?? stack?.baseSha ?? config.gitlab?.base_branch ?? 'HEAD';
   const baseSha = await resolveCommit(repo, baseRef).catch(async error => {
     if (stack) {
@@ -761,7 +785,7 @@ export async function deliveryRecipe(
     if (quickFixPolicy && selection && !recipe.reverify && !recipe.verificationOnly) {
       const fast = selection.mode === 'quick' && stage !== 'fix' && !recipe.reworkOrigin;
       const effort = (stage === 'test' ? quickFixPolicy.qa_effort : quickFixPolicy.dev_effort) ?? 'medium';
-      if (fast && !['low','minimal','none'].includes(profile.effort ?? '') &&
+      if (fast && !hasTaskEffort(profile) && !['low','minimal','none'].includes(profile.effort ?? '') &&
           !optionError(runtime, effort, toolProfile.allowed_tools, profile.model)) profile = { ...profile, effort };
       directives = { ...directives, delivery_mode: fast ? 'quick' : 'standard', selection_reasons: selection.reasons,
         ...(fast && { instructions: ((directives as { instructions?: string }).instructions ?? '') +
@@ -1019,7 +1043,7 @@ export async function deliveryRecipe(
         '-c', 'commit.gpgSign=false', 'commit', '--no-verify', '-m', `workflow: ${ctx.task.plan_key}`]);
     }
     const sha = await headSha(ctx.cwd);
-    if ((stage === 'fix' || recipe.reworkOrigin) && sha === ctx.candidateSha) {
+    if ((stage === 'fix' || recipe.reworkOrigin || hotfix) && sha === ctx.candidateSha) {
       const summary = fixReason(typeof body.handoff === 'string' ? body.handoff : body.handoff?.summary);
       throw new Error('Fix must produce a new candidate SHA' + (summary ? `: ${summary}` : ''));
     }
@@ -1068,12 +1092,22 @@ export async function deliveryRecipe(
         const branchName = activeWorkBranch ?? backend.canonicalWorkBranch(approved.id, ctx.task);
         const targetBranch = stack?.targetBranch ?? recipe.targetBranch ?? config.gitlab?.target_branch ?? issueEntry?.routing.target_branch ?? (await currentBranch(repo)) ?? 'main';
         const baseBranch = stack?.baseBranch ?? recipe.baseBranch ?? config.gitlab?.base_branch ?? targetBranch;
+        backend.assertMergeRoute(branchName, targetBranch, Boolean(hotfix));
         if (recipe.reworkOrigin) {
           if (!activeMrIid || !saved?.previousSha || !isSha(saved.previousSha)) throw new Error('Missing original repair MR or prior commit');
           await backend.checkReworkBranch(activeMrIid, branchName, targetBranch, saved.previousSha, ctx.candidateSha);
         }
+        if (hotfix) {
+          await checkProduction(repo, config, backend, hotfix, approved.approval);
+          if (activeMrIid) {
+            if (!saved?.previousSha) throw new Error('Missing prior hotfix SHA');
+            await checkHotfixMr(repo, backend, activeMrIid, branchName, hotfix, saved.previousSha, ctx.candidateSha);
+          }
+        }
         await pushCandidateBranch(repo, { remote, candidateSha: ctx.candidateSha, branch: branchName, signal: ctx.signal,
-          expectedHead: recipe.reworkOrigin ? saved!.previousSha : undefined });
+          extraProtected: policy ? [policy.production_branch, policy.staging_branch] : undefined,
+          createOnly: Boolean(hotfix && !activeMrIid),
+          expectedHead: recipe.reworkOrigin || (hotfix && activeMrIid) ? saved!.previousSha : undefined });
         activeWorkBranch = branchName;
         const fileCount = await gitDiffEntries(repo, baseSha, ctx.candidateSha).then(entries => entries.length).catch(() => undefined);
         const devHost = ctx.developer?.actual_host ?? hostname();
@@ -1097,6 +1131,7 @@ export async function deliveryRecipe(
           `- **开发端 / 请求模型**：\`${hostTag}\` (${devHost}) / \`${devModelStr}\``,
           '', '## 自测与检查', `- 自测命令 \`${recipe.selfCheckCommand}\` (\`${selfCmdLine}\`) → \`PASS\``,
           '', '## 合前说明',
+          hotfix ? '生产热修只允许人工合并和发布。发布负责人先用 hotfix status 核对候选、线上版本及回退引用。' :
           '- **SHA 与 QA 核对**：由 `agent-workflow approve --merge` 在合并前自动校验 MR 最新提交 SHA 与独立测试报告 `PASS` 的 `candidate_sha` 一致（若有新提交将自动标 `stale` 并退回重验）。',
           `- **源分支与验收**：默认合并后${config.gitlab?.remove_source_branch === false ? '保留' : '删除'}源分支，合并后按项目流程完成验收；实时 QA 结论见下方评论区。`,
         ].join('\n');
@@ -1104,9 +1139,11 @@ export async function deliveryRecipe(
           issueIid: approved.id, sourceBranch: branchName, targetBranch,
           title: `${ctx.task.depth === 'bug_fix' ? 'fix' : 'feat'}(${ctx.task.plan_key}): ${ctx.task.title ?? ctx.task.plan_key} (Refs #${approved.id})`,
           description: mrDesc, signal: ctx.signal,
-          pinned: recipe.reworkOrigin ? { iid: activeMrIid!, sha: ctx.candidateSha } : undefined,
+          hotfix: Boolean(hotfix),
+          pinned: recipe.reworkOrigin || (hotfix && activeMrIid) ? { iid: activeMrIid!, sha: ctx.candidateSha } : undefined,
         });
         activeMrIid = mr.iid;
+        if (hotfix) await checkHotfixMr(repo, backend, activeMrIid, branchName, hotfix, ctx.candidateSha);
         const persisted = await readJsonArtifact<SavedRecipe>(store, ctx.runId, 'local-recipe.json');
         if (persisted) {
           await ctx.lease.fenced(() => store.writeArtifact(ctx.runId, 'local-recipe.json', JSON.stringify({
@@ -1161,7 +1198,8 @@ export async function deliveryRecipe(
       const entries: [RemoteIntentRequest['stage'] | 'ReadyForTest', readonly string[], typeof devExecutor][] = [
         ['SelfChecking', [recipe.selfCheckCommand], devExecutor],
         ['Testing', recipe.supplementCommands, qaExecutor],
-        ['ReadyForTest', [...new Set([...(recipe.fixedCheckCommands ?? []), ...Object.keys(qaTarget.build_checks ?? {})])], qaExecutor],
+        ['ReadyForTest', [...new Set([...(recipe.fixedCheckCommands ?? []), ...Object.keys(qaTarget.build_checks ?? {}),
+          ...quickFixPolicy?.standard_checks ?? [], ...Object.values(quickFixPolicy?.checks_by_path ?? {}).flat()])], qaExecutor],
       ];
       for (const [stage, commands, exec] of entries) {
         if (exec instanceof LocalExecutor) continue;
@@ -1213,7 +1251,8 @@ export async function deliveryRecipe(
         await backend.setStage(approved.id, 'stage:in-test', { claimHost: hostTag, signal: ctx.signal });
         await backend.postReply(approved.id, 'claim_test', `认领｜独立测试｜${hostTag}/${qaLabel}｜核验候选 ${ctx.candidateSha}`, ctx.signal);
       }
-      const route = routeTest({ risks: ctx.task.risks, escalated: ctx.selection?.mode === 'standard' && initial?.mode === 'quick', supplementCommandIds: ctx.supplementCommands,
+      const route = routeTest({ risks: ctx.task.risks, escalated: ctx.selection?.mode === 'standard' &&
+        (initial?.mode === 'quick' || ctx.selection.reasons.some(r => r.startsWith('sensitive-'))), supplementCommandIds: ctx.supplementCommands,
         requiredAcceptanceIds: ctx.task.acceptance?.filter(ac => ac.required).map(ac => ac.id) ?? [] });
       const bindings = qaTarget.kind === 'gitlab-ci'
         ? qaTarget.expected_ref_sha
@@ -1387,6 +1426,10 @@ export async function deliveryRecipe(
       if (!(backend instanceof GitLabTaskBackend)) return resolveCommit(repo, recipe.mergeRef ?? `refs/agent-workflow/runs/${runId}`);
       if (testOnly && !activeMrIid) return candidate;
       if (!activeMrIid) throw new Error('A GitLab MR IID is required');
+      if (hotfix) {
+        await checkProduction(repo, config, backend, hotfix, approved.approval);
+        await checkHotfixMr(repo, backend, activeMrIid, activeWorkBranch!, hotfix, candidate);
+      }
       return backend.getMergeRequestHeadSha(activeMrIid);
     },
   };
@@ -1397,7 +1440,7 @@ export async function deliveryRecipe(
     reverifyFromRunId: undefined, reverifyDepth: undefined, reverifyAttempts: undefined, reworkStart: undefined };
   const resolvedRecipe: DeliveryRecipe = {
     ...recipe, baseSha, gitlabIssue: issueRef ?? null, ...(activeMrIid ? { mrIid: activeMrIid } : {}),
-    ...(issueEntry ? { finalTargetBranch: config.gitlab?.target_branch ?? issueEntry.routing.final_target_branch ??
+    ...(issueEntry ? { finalTargetBranch: hotfix?.production_branch ?? config.gitlab?.target_branch ?? issueEntry.routing.final_target_branch ??
       recipe.targetBranch ?? issueEntry.routing.target_branch } : {}),
     ...(stack ? { baseBranch: stack.baseBranch, targetBranch: stack.targetBranch } : {}),
   };
@@ -1480,12 +1523,17 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
     if (values.approve) for (const task of plan.tasks) {
       const taskConfig = task.plan_key === opts.planKey ? fullCfg
         : (await loadOptionalApproveConfig({ ...opts, planKey: task.plan_key }))?.config;
+      if (task.hotfix) {
+        if (!taskConfig?.gitlab || !plan.approval) throw new Error('Hotfix requires a registered GitLab project');
+        const api = new GitLabTaskBackend(repo, taskConfig.gitlab, taskConfig.allowed_trigger_users, taskConfig.delivery_policy);
+        await checkProduction(repo, taskConfig, api, task.hotfix, plan.approval);
+      }
       if (!taskConfig) continue;
       const qa = taskConfig.profiles.qa ?? taskConfig.profiles[taskConfig.default_profile]!;
       const target = taskConfig.execution_targets[qa.execution_target]!;
       validateTaskAcceptanceChecks(task, target, { strictOptionalPreflight: target.kind === 'local' });
     }
-    const backend = values.approve ? taskBackend(repo, { ...backendCfg, allowed_trigger_users: actors }) : undefined;
+    const backend = values.approve ? taskBackend(repo, { ...backendCfg, allowed_trigger_users: actors, delivery_policy: fullCfg?.delivery_policy }) : undefined;
     const environmentSummary = fullCfg ? formatTopologySummary(fullCfg) : undefined;
     const result = await runDesign(repo, { tasks: plan.tasks, approval: values.approve && iid === undefined ? plan.approval : undefined },
       backend, environmentSummary ? { environmentSummary } : undefined);
@@ -1599,6 +1647,12 @@ export async function beginDelivery(repo: string, config: AgentConfig, configHas
           if (!isDeepStrictEqual(prepared.input.task, reworkClaim.task) ||
               !isDeepStrictEqual(prepared.input.approval, reworkClaim.approval)) throw new Error('Rework approval changed');
           await reworkClaim.validate();
+          await check();
+        },
+      } : config.delivery_policy?.hotfix || config.delivery_policy?.priority_queue ? {
+        beforeClaim: async check => {
+          await preflight?.();
+          prepared = await prepare();
           await check();
         },
       } : { preflight }),

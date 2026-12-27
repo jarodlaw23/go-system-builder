@@ -236,6 +236,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       if (gitlab && !mrIid) throw new Error('A GitLab MR IID is required to confirm a merge');
       let mr = gitlab && mrIid ? await gitlab.getMergeRequestStatus(mrIid) : undefined;
       const route = entry?.routing;
+      if (approved.task.hotfix) throw new Error('Use hotfix status. Production merge and deployment require external approval.');
       const finalTarget = config.gitlab?.target_branch ?? saved.recipe.finalTargetBranch ?? route?.final_target_branch ??
         saved.recipe.targetBranch ?? route?.target_branch;
       if (mr && (!finalTarget || !mr.targetBranch)) throw new Error('Missing GitLab MR target branch');
@@ -344,6 +345,10 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         state.stage === 'PausedRedline' ? 'StaticGating' : state.stage);
     if (!isPauseSource(resumeStage) && resumeStage !== 'ReadyForDev') {
       throw new Error('This stage requires operator review before resuming');
+    }
+    if (config.delivery_policy?.hotfix && saved.recipe.targetBranch === config.delivery_policy.hotfix.production_branch &&
+        (command === 'submit' || resumeStage === 'ReadyForDev')) {
+      throw new Error('Hotfix must retain its original production binding');
     }
     if (saved.recipe.reworkOrigin && (command === 'submit' || resumeStage === 'ReadyForDev')) {
       throw new Error('Original MR rework requires the approved development branch and baseline');

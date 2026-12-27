@@ -101,3 +101,8 @@ test('An uninspectable, oversized or repaired candidate upgrades without losing 
   }
   assert.equal(quickDecision(task, policy, { ...diff, patch: '+x\n'.repeat(120) }).mode, 'quick');
 });
+
+test('A small edit in a permission function escalates on hunk context alone', () => {
+  const patch = '@@ -8 +8 @@ function checkPermission() {\n-return false;\n+return true;\n';
+  assert.deepEqual(quickDecision(task, policy, { ...diff, patch }).reasons, ['sensitive-diff']);
+});

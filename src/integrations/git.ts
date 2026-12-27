@@ -76,12 +76,12 @@ export function gitNetwork(
 }
 
 const protectedExact = new Set(['HEAD', 'main', 'master', 'develop', 'pro', 'prod']);
-const protectedPatterns = [/^prod\d+$/, /^pre-develop(?:[-/].*)?$/, /^release\/.+$/, /^feature\/test\d*$/];
+const protectedPatterns = [/^prod\d+$/i, /^pre-develop(?:[-/].*)?$/i, /^release\/.+$/i, /^feature[-/]test\d*$/i];
 const validRemote = (remote: string) => /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(remote);
 
 export function isProtectedBranch(branch: string, extraProtected?: Iterable<string>): boolean {
-  if (protectedExact.has(branch) || protectedPatterns.some(pattern => pattern.test(branch))) return true;
-  if (extraProtected) for (const item of extraProtected) if (item === branch) return true;
+  if (protectedExact.has(branch) || protectedExact.has(branch.toLowerCase()) || protectedPatterns.some(pattern => pattern.test(branch))) return true;
+  if (extraProtected) for (const item of extraProtected) if (item.toLowerCase() === branch.toLowerCase()) return true;
   return false;
 }
 
@@ -105,7 +105,7 @@ export async function currentBranch(repo: string, options?: { signal?: AbortSign
 
 export async function pushCandidateBranch(repo: string, options: {
   remote?: string; candidateSha: string; branch: string; extraProtected?: Iterable<string>; signal?: AbortSignal;
-  expectedHead?: string;
+  expectedHead?: string; createOnly?: boolean;
   retryDelaysMs?: readonly number[];
 }): Promise<void> {
   const remote = options.remote ?? 'origin';
@@ -116,6 +116,13 @@ export async function pushCandidateBranch(repo: string, options: {
     throw new Error(`Refusing to push candidate onto protected branch: ${options.branch}`);
   }
   const refspec = `${options.candidateSha}:refs/heads/${options.branch}`;
+  if (options.createOnly) {
+    // An empty lease creates only an absent ref. No retry may overwrite another author's hotfix.
+    if (options.expectedHead !== undefined) throw new Error('Ambiguous branch lease');
+    await gitNetwork(repo, ['push', '--porcelain', '--force-with-lease=refs/heads/' + options.branch + ':',
+      '--', remote, refspec], { signal: options.signal });
+    return;
+  }
   if (options.expectedHead !== undefined) {
     if (!isSha(options.expectedHead) || options.expectedHead === options.candidateSha) throw new Error('Expected a new repair commit');
     await assertDescendant(repo, options.expectedHead, options.candidateSha);

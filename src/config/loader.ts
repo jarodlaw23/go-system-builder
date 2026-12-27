@@ -19,6 +19,9 @@ const frameworkRoot = new URL('../../', import.meta.url);
 const reserved = new Set(['__proto__', 'prototype', 'constructor']);
 type RecordValue = Record<string, unknown>;
 
+const taskEffort = new WeakSet<Profile>();
+export const hasTaskEffort = (profile: Profile) => taskEffort.has(profile);
+
 export interface DeliveryPolicy {
   quick_fix?: QuickFixPolicy & { standard_checks?: string[] };
   hotfix?: { production_branch: string; staging_branch: string; environment: string };
@@ -541,7 +544,11 @@ async function resolveDeliveryConfig(options: ConfigOptions,
     }
   }
   const { min_free_disk_mb: _ignored, ...hashed } = config;
-  const hash = createHash('sha256').update(JSON.stringify(canonical(hashed))).digest('hex');
+  const pinned = config.delivery_policy?.quick_fix?.enabled
+    ? Object.keys(config.profiles).filter(role => sources.get(role)?.effort === 'override').sort() : [];
+  for (const role of pinned) taskEffort.add(config.profiles[role]!);
+  const hashInput = pinned.length ? { ...hashed, pinned_task_efforts: pinned } : hashed;
+  const hash = createHash('sha256').update(JSON.stringify(canonical(hashInput))).digest('hex');
   const fixOrigin = sources.get('fix');
   const fixInheritsDev = !config.profiles.fix || Boolean(fixOrigin?.inheritsDev) ||
     !fixOrigin?.runtime || !fixOrigin?.model;

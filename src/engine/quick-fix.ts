@@ -42,16 +42,19 @@ function inspectDiff(actual: Actual, reasons: string[]): void {
     return;
   }
   const edits: string[] = [];
-  let hunk = false;
+  let hunk = false, sensitiveContext = false;
   for (const line of actual.patch.split('\n')) {
     if (line.startsWith('diff --git ')) hunk = false;
-    if (line.startsWith('@@ ')) hunk = true;
+    if (line.startsWith('@@ ')) {
+      hunk = true;
+      if (sensitive(line)) sensitiveContext = true;
+    }
     if (!hunk && /^(?:---|\+\+\+) /u.test(line)) continue;
     if (/^[+-]/u.test(line)) edits.push(line.slice(1));
   }
   if (!edits.length) reasons.push('unverified-diff');
   if (edits.length > 120) reasons.push('large-diff');
-  if (edits.some(sensitive)) reasons.push('sensitive-diff');
+  if (sensitiveContext || edits.some(sensitive)) reasons.push('sensitive-diff');
 }
 
 /** Classify effort only. The caller retains all original gates, checks, QA and repair limits. */
