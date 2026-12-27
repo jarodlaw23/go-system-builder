@@ -18,7 +18,7 @@
 3. **一需求一独立会话**：
    - 每个独立业务功能或专项修复建议在 Bot 下新开一个 Chat 会话；`Home` 会话留作跨任务总控看板（查询进度、汇总批次环境验收）。
 
-已登记仓外项目的 Bot 按自定义区指定的主检出运行 `agent-workflow project show --project DIR --orca-bot NAME`。报告列出安装版本、配置来源、受管规则和 Skill 遮蔽项。Bot 托管块与当前安装包匹配时显示 `current`，旧版显示 `outdated`。确认原工作全部收尾且已授权升级到 `fw-v0.6.1` 后，对已接入项目先用 `agent-workflow sync DIR --dry-run` 核对差异，确认后用 `agent-workflow sync DIR` 同步托管文件。用 `agent-workflow setup --orca-bot NAME` 刷新 Bot 托管区，再核对项目状态和 Bot 的 `current` 标记。进行中的会话需要单独交接已授权的范围和操作次序。损坏标记退出 1，先检查自定义区和标记，再授权刷新。给业务仓接入私有配置时，`project bind` 先预览，确认后才加 `--apply`。[仓外绑定操作参考](advanced-reference.md#external-project)
+已登记仓外项目的 Bot 按自定义区指定的主检出运行 `agent-workflow project show --project DIR --orca-bot NAME`。报告列出安装版本、配置来源、受管规则和 Skill 遮蔽项。Bot 托管块与当前安装包匹配时显示 `current`，旧版显示 `outdated`。确认原工作全部收尾且已授权升级到 `fw-v0.6.2` 后，对已接入项目先用 `agent-workflow sync DIR --dry-run` 核对差异，确认后用 `agent-workflow sync DIR` 同步托管文件。用 `agent-workflow setup --orca-bot NAME` 刷新 Bot 托管区，再核对项目状态和 Bot 的 `current` 标记。进行中的会话需要单独交接已授权的范围和操作次序。损坏标记退出 1，先检查自定义区和标记，再授权刷新。给业务仓接入私有配置时，`project bind` 先预览，确认后才加 `--apply`。[仓外绑定操作参考](advanced-reference.md#external-project)
 
 ---
 
@@ -137,6 +137,8 @@ Bot 锁设计 SHA → 建单 → 自动调度隔离开发 + 自测 + 独立只�
 ## 快修和生产热修
 
 快修和生产热修均须项目显式启用。开单前可用 `agent-workflow triage --request FILE` 预览。批准前看 review 的敏感字段、文件数和必检数。小单写独立复现、影响面和针对性验收，逐项说明继承大单检查的理由。不得为提速删除约束、拆散互相依赖的改动或减掉已批准的验收。只给范围清楚、可复现、低风险的单减少工作量，保留必检和独立 QA，实际差异扩大或返修时升级。已启用优先队列的项目用 `gitlab next --run`，只在任务交接后换单。遇到 AW_QUEUE 先核原运行，勿抢占或另开调度。用 `agent-workflow metrics --run ID` 区分开发、检查、QA、返修和等待。
+
+根单验收关闭后，主动检查它的 `stage:repair-landed` 关联单，含多层修复。在原调度端逐单预检 `agent-workflow gitlab close-repair --run CHILD --root-run ROOT --evidence FILE`。CHILD 是修复单合回时的运行，ROOT 是根单最终通过的运行。每张单提供与根单同环境、同版本的本单验收证据，未配置环境阶段时省略证据。核对返回的编号和完整链路，按已授权范围从靠近根单的一层向下逐张加 `--execute`，回读关闭结果。断线先重做只读核对。上级未关、归属或证据不符时停下报告，禁止手改标签、重复合并或重新部署。
 
 已归属的退回单按原运行核对，不另起快修。复验保留热修原必检。代码审查发现单列在失败摘要，禁止把静态阅读填作已执行补测。热修的开发与 QA 如使用 GitLab CI，须固定 `expected_ref_sha`。要求异机 QA 时暂停热修交接，保留隔离要求。交接中断先核对归属、审批、原 MR 和候选，按原运行恢复。原运行使用临时覆盖时，查询和收尾均带原 `--override FILE`。
 

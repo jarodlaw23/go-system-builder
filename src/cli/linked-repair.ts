@@ -20,7 +20,7 @@ type Authority = Awaited<ReturnType<typeof reverifyAuthority>>;
 const fail = (message: string): never => { throw new Error('[AW_LINKED_REPAIR] ' + message); };
 function requireMatch(ok: unknown, message: string): asserts ok { if (!ok) fail(message); }
 
-async function locked<T>(repo: string, ids: string[], work: (check: () => Promise<void>) => Promise<T>) {
+export async function withRepairLeases<T>(repo: string, ids: string[], work: (check: () => Promise<void>) => Promise<T>) {
   const held: Lease[] = [];
   const enter = async (index: number): Promise<T> => {
     if (index === ids.length) return work(async () => {
@@ -120,11 +120,12 @@ async function remote(backend: GitLabTaskBackend, pair: Pair, submitted: boolean
 
 // A GitLab merge commit has a different ID from its source. Prove the first
 // parent, any squash, and the exact tested tree before advancing the handoff.
-async function proveLanding(repo: string, remoteName: string, pair: Pair, landing: {sha: string; squash?: string}) {
+export async function proveLanding(repo: string, remoteName: string | undefined, pair: Pair, landing: {sha: string; squash?: string}) {
   const { child, parent } = pair;
   const { sha, squash } = landing;
   if (sha === child.candidate) return;
   if (!await resolveCommit(repo, sha).catch(() => undefined)) {
+    requireMatch(remoteName, '本地缺少合回提交，请先核实原调度仓库的完整提交记录。');
     requireMatch(/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(remoteName), '无效的 Git 远端。');
     await gitNetwork(repo, ['fetch', '--no-tags', '--', remoteName, 'refs/heads/' + parent.source]);
   }
@@ -255,7 +256,7 @@ export async function linkedRepair(opts: Options, parentId: string, childId: str
       return existing.stage === 'AwaitingMerge' || existing.stage === 'Done' ? 0 : 1;
     }
   }
-  if (action === 'verify') return locked(repo, ids, async check => restartParent(opts, await read(), check));
+  if (action === 'verify') return withRepairLeases(repo, ids, async check => restartParent(opts, await read(), check));
   const first = await read();
   const { pair, backend } = first;
   ids.push(...[backend.deliveryKey(pair.child.issue), backend.deliveryKey(pair.parent.issue)].sort());
@@ -268,7 +269,7 @@ export async function linkedRepair(opts: Options, parentId: string, childId: str
       message: '仅合回直接父分支。五分钟内确认两分支和 MR 编辑独占后再执行。原单须按落地提交重新验收。' }));
     return 0;
   }
-  return locked(repo, ids, async check => {
+  return withRepairLeases(repo, ids, async check => {
     const current = await read();
     const { actor, authority, child } = current;
     requireMatch(authority.config.gitlab?.auto_merge !== false, '项目禁止自动合并。');
@@ -359,7 +360,7 @@ async function priorBudget(parent: Original, premerge: boolean) {
 
 type Premerge = { parent: string; landed: string; actor: string; next?: Journal['next'] };
 
-async function readPremerge(parent: Original) {
+export async function readPremerge(parent: Original) {
   const { state, store } = parent;
   const raw = await store.readArtifact(state.runId, premergeName);
   if (raw === undefined) return;
@@ -489,8 +490,8 @@ export async function reworkParent(opts: Options, parentId: string, childId: str
   const confirmCurrent = () => requireMatch(Number.isSafeInteger(time) && time <= Date.now() &&
     Date.now() - time <= 300_000 && token === confirm(time), '返修授权不匹配或已过期，请重新预检。');
   confirmCurrent();
-  return locked(repo, ids, async check => {
-    const current = await locked(repo, deliveryIds, async checkDelivery => {
+  return withRepairLeases(repo, ids, async check => {
+    const current = await withRepairLeases(repo, deliveryIds, async checkDelivery => {
       const info = await prepare();
       const { ticket, journal, task, backend, manifest, landing, summary, pair } = info;
       requireMatch(ticket.rework.authorization === first.ticket.rework.authorization, '原单或审批范围变化，请重新预检。');

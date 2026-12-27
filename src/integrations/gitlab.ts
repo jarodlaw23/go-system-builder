@@ -8,7 +8,7 @@ import type { DeliveryPolicy } from '../config/loader.js';
 import { designGate } from '../engine/gates.js';
 import { withLease } from '../engine/lease.js';
 import { FileStateStore, premergeName } from '../engine/store.js';
-import { environmentEvidence } from './environment-evidence.js';
+import { environmentEvidence, relatedEvidence } from './environment-evidence.js';
 import { assertSafeBranchName } from './git.js';
 import { checkGraph, ready, validatePlan, type DesignApproval, type LocalTask, type TaskBackend, type TaskSpec } from './task-backend.js';
 
@@ -903,6 +903,93 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     return `- 已核对 GitLab 部署作业 ${jobId} 成功，作业提交 \`${deployed}\` 包含本单落地提交 \`${landed}\`。在线版本由验收人实测。`;
   }
 
+  // The CLI has already proved each local repair journal and QA seal. The
+  // environment gate belongs to the root landing, never the intermediate MR.
+  async closeRepairIssue(item: Entry, root: Entry, chain: Entry[], evidenceFile: string | undefined, execute: boolean): Promise<boolean> {
+    const last = chain.length - 1;
+    if (last < 1 || !isDeepStrictEqual(item, chain[0]) || !isDeepStrictEqual(root, chain[last]) ||
+        new Set(chain.map(entry => entry.id)).size !== chain.length) {
+      throw new Error('Invalid GitLab repair closure chain');
+    }
+    const post = this.config.post_merge_stage, job = this.config.deployment_job;
+    if (!post && (job || evidenceFile)) throw new Error('Repair environment evidence requires a configured post_merge_stage');
+    const receipts: MergeReceipt[] = [];
+    for (const [i, entry] of chain.entries()) {
+      const closed = entry.stage === 'stage:done' && entry.issue.state === 'closed';
+      if (entry.task.hotfix || (!closed && (i === last || entry.stage !== 'stage:repair-landed' || entry.issue.state !== 'opened'))) {
+        throw new Error('Expected a closed stage:done root and landed or verified closed repairs');
+      }
+      const { mr_iid: mrIid, passed_qa_sha: tested, candidate_sha, base_sha: baseSha, target_branch } = entry.routing;
+      const target = i === last ? this.config.target_branch ?? entry.routing.final_target_branch ?? target_branch
+        : chain[i + 1]!.routing.work_branch;
+      if (!mrIid || !tested || tested !== candidate_sha || !target || target !== target_branch) {
+        throw new Error('Missing matching GitLab repair MR, QA candidate or target');
+      }
+      const mr = await this.getMergeRequestStatus(mrIid);
+      if (mr.state !== 'merged' || mr.headSha !== tested || mr.targetBranch !== target) {
+        throw new Error('The GitLab MR does not confirm the tested SHA on the intended repair chain');
+      }
+      receipts.push({ ...mr, mrIid, baseSha });
+    }
+    const landed = receipts[last]!;
+    const sanitize = (text: string) => publicText(this.redact(text));
+    const evidence = post ? await environmentEvidence(evidenceFile, post, item.task.plan_key, receipts[0]!.headSha, sanitize,
+      job && { environment: job.environment, verify: id => this.verifyDeployment(id, job,
+        landed.mergeSha ?? landed.squashSha ?? landed.headSha) }) : undefined;
+
+    // Re-render each archived section verbatim. A free-form mention of the
+    // version, a manual close, or another repair's record cannot attest it.
+    const summary = (i: number, entry: Entry) => {
+      const receipt = receipts[i]!;
+      const body = entry.issue.description!.replace(/\r\n/g, '\n');
+      const lines = body.split('\n');
+      const proof = i && evidence ? relatedEvidence(evidence, entry.task.plan_key, receipt.headSha,
+        lines[lines.indexOf('<!-- agent-workflow:merge:end -->') - 1], sanitize) : evidence;
+      const link = i === last ? '' : '- 关联修复收尾（修复单至根单）' +
+        chain.slice(i).map(node => 'Issue ' + gitlabId(node.id) + ' / MR !' + gitlabId(node.routing.mr_iid!)).join(' → ') +
+        '，根单候选 ' + landed.headSha + '。\n';
+      const expected = link + mergeSummary(receipt, true, 'stage:done', proof);
+      if (entry.issue.state === 'closed') {
+        // Without an environment stage, markDone can precede manual closure.
+        if (managedSection(body, 'merge', expected) !== body && !(i === last && !post &&
+            managedSection(body, 'merge', mergeSummary(receipt, false, 'stage:done')) === body)) {
+          throw new Error('Cannot verify the managed GitLab merge record, repair chain or environment version');
+        }
+      } else if (body.includes('<!-- agent-workflow:merge:')) {
+        throw new Error('Landed repair already has a conflicting GitLab merge record');
+      }
+      return expected;
+    };
+    for (let i = last; i > 0; --i) if (chain[i]!.issue.state === 'closed') summary(i, chain[i]!);
+    const expected = summary(0, item);
+    if (execute && chain.slice(1).some(parent => parent.issue.state !== 'closed')) {
+      throw new Error('Close verified parent repairs first, starting from the accepted root');
+    }
+    if (item.issue.state === 'closed') return true;
+    const description = managedSection(item.issue.description!, 'merge', expected);
+    if (unsafeIssueText(description) || description.length > 1_000_000 || this.redact(description) !== description) {
+      throw new Error('Cannot safely preserve the repair issue text');
+    }
+    if (!execute) return false;
+
+    await this.#writeStage(item.id, 'stage:done', { claimHost: null, close: true }, {
+      item, summary: expected, checkAncestors: async () => {
+        for (const parent of chain.slice(1)) {
+          const current = await this.readRepairIssue(parent.id, undefined, true);
+          if (current.stage !== parent.stage || current.issue.state !== parent.issue.state ||
+              current.issue.description !== parent.issue.description) {
+            throw new Error('GitLab repair ancestor changed before closure');
+          }
+        }
+      },
+    });
+    const saved = await this.readRepairIssue(item.id, undefined, true);
+    if (saved.stage !== 'stage:done' || saved.issue.state !== 'closed' || summary(0, saved) !== expected) {
+      throw new Error('GitLab repair closure could not be confirmed');
+    }
+    return true;
+  }
+
   async closeMerged(planKey: string, evidenceFile?: string): Promise<void> {
     const item = await this.getEntry(planKey);
     if (item?.task.hotfix) throw new Error('Use hotfix status and the verified release handoff');
@@ -1152,7 +1239,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
 
   async #writeStage(
     iid: string | number, stage: LocalTask['stage'], options?: StageOptions,
-    verified?: { item: Entry; summary: string },
+    verified?: { item: Entry; summary: string; checkAncestors?: () => Promise<void> },
   ): Promise<void> {
     if (!exact(/^stage:[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/, stage)) throw new Error('Invalid GitLab stage label');
     const resolved = options instanceof AbortSignal ? { signal: options } : (options ?? {});
@@ -1161,9 +1248,12 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     }
     const path = issuePath(iid);
     await withLease(this.repo, this.key('stage', gitlabId(iid)), async () => {
+      await verified?.checkAncestors?.();
       const current = await this.request<Issue>(path, { signal: resolved.signal });
       const labels = stages(current);
-      if (verified && (current.description !== verified.item.issue.description || current.state !== verified.item.issue.state ||
+      if (verified && ((verified.checkAncestors && (String(current.iid) !== verified.item.id ||
+          current.labels.some(label => label.startsWith('claimed:')))) ||
+          current.description !== verified.item.issue.description || current.state !== verified.item.issue.state ||
           labels.length !== 1 || labels[0] !== verified.item.stage)) {
         throw new Error('The GitLab issue changed during verification. Recheck before retrying closure');
       }

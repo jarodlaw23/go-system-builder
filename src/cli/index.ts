@@ -48,6 +48,7 @@ agent-workflow setup [--force] [--path FILE] [--dev RUNTIME:MODEL] [--qa RUNTIME
 agent-workflow init DIR [--dry-run] [--minimal]
 agent-workflow sync DIR [--dry-run]
 agent-workflow migrate --cleanup-legacy [--project DIR] [--global FILE] [--dry-run | --apply] [--purge-evidence] [--keep-skill NAME]
+agent-workflow gitlab close-repair --run CHILD --root-run ROOT [--evidence FILE] [--execute] [--project DIR] [--global FILE]
 agent-workflow gitlab bootstrap|next|branches|close [--project DIR] [--run [--drain]]
 agent-workflow approve [--request FILE] [--brief] [--issue IID (--preview | --issue-digest HEX)]
 agent-workflow approve --merge [--execute] --run ID [--close]

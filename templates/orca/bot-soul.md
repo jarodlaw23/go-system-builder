@@ -77,6 +77,8 @@
 
 快修和生产热修均须项目显式启用。开单前可用 `agent-workflow triage --request FILE` 预览。批准前看 review 的敏感字段、文件数和必检数。小单写独立复现、影响面和针对性验收，逐项说明继承大单检查的理由。不得为提速删除约束、拆散互相依赖的改动或减掉已批准的验收。只给范围清楚、可复现、低风险的单减少工作量，保留必检和独立 QA，实际差异扩大或返修时升级。已启用优先队列的项目用 `gitlab next --run`，只在任务交接后换单。遇到 AW_QUEUE 先核原运行，勿抢占或另开调度。用 `agent-workflow metrics --run ID` 区分开发、检查、QA、返修和等待。
 
+根单验收关闭后，主动检查它的 `stage:repair-landed` 关联单，含多层修复。在原调度端逐单预检 `agent-workflow gitlab close-repair --run CHILD --root-run ROOT --evidence FILE`。CHILD 是修复单合回时的运行，ROOT 是根单最终通过的运行。每张单提供与根单同环境、同版本的本单验收证据，未配置环境阶段时省略证据。核对返回的编号和完整链路，按已授权范围从靠近根单的一层向下逐张加 `--execute`，回读关闭结果。断线先重做只读核对。上级未关、归属或证据不符时停下报告，禁止手改标签、重复合并或重新部署。
+
 已归属的退回单按原运行核对，不另起快修。复验保留热修原必检。代码审查发现单列在失败摘要，禁止把静态阅读填作已执行补测。热修的开发与 QA 如使用 GitLab CI，须固定 `expected_ref_sha`。要求异机 QA 时暂停热修交接，保留隔离要求。交接中断先核对归属、审批、原 MR 和候选，按原运行恢复。原运行使用临时覆盖时，查询和收尾均带原 `--override FILE`。
 
 生产热修必须有专门审批、可核实的生产部署提交及回退引用。只从该提交建独立分支和生产 MR。普通合并授权不适用，禁止改全局目标、直推生产、自动合并或发布。用 `agent-workflow hotfix status --run ID` 查证。由负责人核准生产合并、发布、冒烟和回退，并分别安排集成、测试分支回同步。查询 verified、人工验收并关闭 GitLab 工单到 stage:done 后，才可用 `agent-workflow hotfix finalize --run ID --deployed-sha SHA` 收尾本地记录。

@@ -104,7 +104,7 @@ async function harness(t: TestContext, options: {
         environment: { name: 'live' }, status: 'success', finished_at: options.production.released ?
           '2026-12-27T11:00:00Z' : '2026-12-27T09:00:00Z' }]);
     }
-    if (options.production && path === 'repository/merge_base') {
+    if ((options.production || options.linked) && path === 'repository/merge_base' && method === 'GET') {
       const [a,b] = route.searchParams.getAll('refs[]');
       return json({ id: git('--git-dir', remoteDir, 'merge-base', a!, b!) });
     }
@@ -1526,8 +1526,8 @@ test('GitLab merge execution invalidates QA on a concurrent head change and reje
   assert.equal(h.mergeAttempts.length, 3);
 });
 
-test('the CLI rejects --execute outside approve --merge', async () => {
-  for (const args of [['approve', '--execute'], ['status', '--execute=true'], ['gitlab', 'branches', '--execute']]) {
+test('the CLI rejects --execute outside approve --merge and gitlab close-repair', async () => {
+  for (const args of [['approve', '--execute'], ['status', '--execute=true'], ['gitlab', 'branches', '--execute'], ['gitlab', 'close', '--execute']]) {
     await assert.rejects(exec(process.execPath, [cli, ...args]), {
       code: 1, stderr: /--execute is only supported by approve --merge/,
     });
@@ -1788,6 +1788,44 @@ test('GitLab QA switch rejects OS fallback and protected configuration substitut
   assert.deepEqual(h.issues[0], originalIssue);
 });
 
+async function mergedRepairRoot(h: Awaited<ReturnType<typeof harness>>, root: DeliveryState) {
+  const merged = await h.runCli('approve', '--merge', '--run', root.runId, '--execute');
+  assert.equal(merged.code, 0, merged.stderr);
+  assert.equal(h.issues[0]!.state, 'opened');
+  assert.ok(h.issues[0]!.labels.includes('stage:verify-staging'));
+  h.git('fetch', '--quiet', 'origin', h.gitlab.target_branch);
+
+  const evidence = async (key: string, state: DeliveryState, version = 'build-41') => {
+    const file = join(h.root, key + '-' + version + '.json');
+    await writeFile(file, JSON.stringify({
+      stage: 'stage:verify-staging', environment: 'staging', version, result: 'passed',
+      record: 'Checked ' + key + ' output after a refresh.', candidates: { [key]: state.candidateSha },
+    }));
+    return file;
+  };
+  const closeRoot = async () => {
+    const result = await h.runCli('gitlab', 'close', '--plan-key', 'PARENT', '--evidence', await evidence('PARENT', root));
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(h.issues[0]!.state, 'closed');
+  };
+  const repair = (child: DeliveryState, file: string, final = root) =>
+    ['gitlab', 'close-repair', '--run', child.runId, '--root-run', final.runId, '--evidence', file];
+  const check = async (args: string[], iid: number, execute = false) => {
+    const issue = h.issues[iid - 1]!;
+    const shouldWrite = execute && issue.state === 'opened';
+    const n = h.writes.length;
+    const result = await h.runCli(...args, ...(execute ? ['--execute'] : []));
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.issue, String(iid));
+    assert.equal(report.closed, execute);
+    assert.deepEqual(h.writes.slice(n), shouldWrite ? ['issues/' + iid] : []);
+    assert.equal(issue.state, execute ? 'closed' : 'opened');
+    assert.deepEqual(issue.labels, [execute ? 'stage:done' : 'stage:repair-landed']);
+  };
+  return { evidence, closeRoot, repair, check };
+}
+
 test('linked repair merges only into its direct parent, then verifies each new head on the original MR', async t => {
   const linked = { protect: false, mergeCommit: false, wrongProject: false, uncertain: false, interrupt: '' };
   const h = await harness(t, { linked, postMergeStage: 'stage:verify-staging' });
@@ -1955,13 +1993,51 @@ test('linked repair merges only into its direct parent, then verifies each new h
   assert.deepEqual(h.mergeAttempts.map(a => a.targetBranch), [target, h.mrs[0]!.source_branch]);
   assert.deepEqual(h.issues[0]!.labels, ['stage:ready-merge']);
   assert.equal((await h.runCli('approve','--merge','--run',newParent.runId)).code, 0);
+
+  const { evidence, closeRoot, repair, check } = await mergedRepairRoot(h, newParent);
+  const middleFile = await evidence('MIDDLE', checked);
+  const leafFile = await evidence('LEAF', leaf);
+  const closeMiddle = repair(checked, middleFile);
+  const closeLeaf = repair(leaf, leafFile);
+  await reject(...closeMiddle, '--execute');
+  await closeRoot();
+  const rootIssue = structuredClone(h.issues[0]);
+  await reject('gitlab', 'close', '--plan-key', 'MIDDLE', '--evidence', middleFile);
+  await reject(...repair(checked, middleFile, parent), '--execute');
+  await reject(...repair(checked, await evidence('MIDDLE', checked, 'build-42')), '--execute');
+  // An identical candidate SHA from the fast-forward does not make the two records interchangeable.
+  assert.equal(leaf.candidateSha, checked.candidateSha);
+  await reject(...repair(checked, leafFile), '--execute');
+  await store.writeArtifact(leaf.runId, 'result-seal.json', '{}');
+  await reject(...closeLeaf, '--execute');
+  await store.writeArtifact(leaf.runId, 'result-seal.json', seal!);
+  mr.target_branch = h.gitlab.target_branch;
+  await reject(...closeLeaf, '--execute');
+  mr.target_branch = target;
+
+  await reject(...closeLeaf, '--execute');
+  const priorBody = h.issues[1]!.description;
+  h.issues[1]!.description += '\n/close\n';
+  await reject(...closeMiddle);
+  await reject(...closeMiddle, '--execute');
+  h.issues[1]!.description = priorBody;
+  await check(closeMiddle, 2);
+  await check(closeLeaf, 3);
+  await check(closeMiddle, 2, true);
+  await check(closeMiddle, 2, true);
+  // The same path must still be verifiable through the now-closed intermediate issue.
+  await check(closeLeaf, 3);
+  await check(closeLeaf, 3, true);
+  await check(closeLeaf, 3, true);
+  assert.deepEqual(h.issues[0], rootIssue);
+  assert.equal(h.mergeAttempts.length, 3);
 });
 
 for (const adopted of [false, true]) test(
   'authorized rework starts at the landed tree, preserves the original gate, and survives a lost publication response' +
   (adopted ? ' on an adopted issue' : ''), async t => {
   const linked = { mergeCommit: true, pushDenied: false, lostApproval: false, rejectPublication: false, emptyList: false };
-  const h = await harness(t, { linked });
+  const h = await harness(t, { linked, ...(adopted ? { postMergeStage: 'stage:verify-staging' } : {}) });
   const backend = new GitLabTaskBackend(h.repo, h.gitlab);
   const cfg = JSON.parse(await readFile(h.configPath, 'utf8'));
   const script = cfg.runtimes.codex.node_script_path;
@@ -2177,6 +2253,27 @@ for (const adopted of [false, true]) test(
   if (adopted) {
     assert.equal(finalIssue.title, 'Existing parent');
     assert.ok(finalIssue.labels.includes('meeting'));
+    linked.emptyList = false;
+    const { evidence, closeRoot, repair, check } = await mergedRepairRoot(h, latest);
+    await closeRoot();
+    const rootIssue = structuredClone(finalIssue);
+    const closeLeaf = repair(leaf, await evidence('LEAF', leaf));
+    // The earlier repair passed with the previous QA model. No other drift
+    // may be hidden by reconstructing that historical model choice.
+    const beforeClose = h.writes.length;
+    await writeFile(h.configPath, JSON.stringify({ ...cfg, profiles: {
+      ...cfg.profiles, dev: { ...cfg.profiles.dev, model: 'unrelated-change' },
+    } }));
+    const drift = await h.runCli(...closeLeaf, '--execute');
+    assert.notEqual(drift.code, 0);
+    assert.match(drift.stderr, /原运行配置指纹已改变/);
+    assert.equal(h.writes.length, beforeClose);
+    await writeFile(h.configPath, JSON.stringify(cfg));
+    await check(closeLeaf, 2);
+    await check(closeLeaf, 2, true);
+    assert.deepEqual(JSON.parse(await readFile(h.configPath, 'utf8')), cfg);
+    assert.deepEqual(finalIssue, rootIssue);
+    assert.equal(h.mergeAttempts.length, 2);
   }
 });
 

@@ -22,7 +22,7 @@ type Loaded = Awaited<ReturnType<typeof loadConfig>>;
 type AuthorityOptions = Pick<ConfigOptions, 'projectRoot' | 'globalPath'>;
 type OriginalRun = { store: FileStateStore; state: DeliveryState; saved: Awaited<ReturnType<typeof savedRecipe>> };
 type HandoffManifest = Pick<DeliveryInput, 'task' | 'approval' | 'expectedBuildId' |
-  'fixedCheckCommands' | 'supplementCommands' | 'buildChecks'> & { base: string };
+  'fixedCheckCommands' | 'supplementCommands' | 'buildChecks' | 'configHash' | 'quickFixPolicy'> & { base: string };
 type Authorization = { source: 'gitlab' | 'local'; actor: string | null; allowed: boolean; diagnostic?: string };
 const authorityLocation = '请在受信调度端核对全局配置、项目配置或外部项目绑定，并沿用原运行的 --global 来源。';
 const resumeAdvice = '恢复原配置及其指纹后，可在可续跑节点按原 QA resume。';

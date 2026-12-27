@@ -11,8 +11,13 @@ import { beginDelivery, deriveDeliveryRecipe } from './workflows.js';
 
 export async function gitlabCli(argv: string[]): Promise<number> {
   const [subcommand, ...rest] = argv;
+  if (subcommand === 'close-repair') {
+    const { closeRepairCli } = await import('./close-repair.js');
+    return closeRepairCli(rest);
+  }
   if (!subcommand || subcommand === '--help') {
     console.log([
+      'agent-workflow gitlab close-repair --run CHILD --root-run ROOT [--evidence FILE] [--execute] [--project DIR] [--global FILE]',
       'agent-workflow gitlab bootstrap [--project DIR] [--board NAME] [--global FILE] [--override FILE]',
       'agent-workflow gitlab next [--role all|dev|qa] [--run [--drain [--max-tasks N]]] [--project DIR] [--global FILE] [--override FILE]',
       'agent-workflow gitlab branches [--project DIR] [--remote NAME] [--targets CSV] [--protect CSV] [--stale-days N] [--fetch] [--delete-merged] [--confirm] [--json]',

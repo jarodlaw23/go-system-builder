@@ -3,6 +3,26 @@ import { open } from 'node:fs/promises';
 
 const placeholder = /^(?:unknown|n\/?a|none|null|tbd|pending|not[ _-]?(?:tested|run)|skipped|failed|未知|不适用|未验证|未执行|未实测|未测试|待验(?:证)?|跳过|待定|失败)$/iu;
 
+function validateEvidenceText(field: string, value: unknown, sanitize: (text: string) => string) {
+  if (typeof value !== 'string' || value.length > (field === 'record' ? 512 : 128) ||
+      value.trim() !== value || placeholder.test(value) || !/[\p{L}\p{N}]/u.test(value) || sanitize(value) !== value ||
+      /[\p{C}\p{Zl}\p{Zp}`<>@\\]|[#!]\d|:\/\/|(?:^|\s)\//u.test(value)) {
+    throw new Error(`Supply a public, nonempty one-line ${field} in --evidence with actual details and without credentials, paths or active markup`);
+  }
+}
+
+const recordPrefix = (planKey: string, tested: string) => `- \`${planKey}\` 对应候选 \`${tested}\`。实测操作及观察结果为 \``;
+
+// Each participant has its own observed result. Only the job, verification
+// stage, environment and version are shared across the deployment batch.
+export function relatedEvidence(evidence: string, planKey: string, tested: string, line: string | undefined,
+  sanitize: (text: string) => string) {
+  const prefix = recordPrefix(planKey, tested);
+  if (!line?.startsWith(prefix) || !line.endsWith('`')) throw new Error('Missing verified environment record');
+  validateEvidenceText('record', line.slice(prefix.length, -1), sanitize);
+  return evidence.slice(0, evidence.lastIndexOf('\n') + 1) + line;
+}
+
 // This is the operator's account of a deployed test, never an auto-detected deployment.
 export async function environmentEvidence(
   path: string | undefined, stage: string, planKey: string, tested: string, sanitize: (text: string) => string,
@@ -41,15 +61,11 @@ export async function environmentEvidence(
   }
   // Keep all user-provided values in single-line code spans. Never publish the file or other batch entries.
   for (const [field, value] of Object.entries({ environment, version, record })) {
-    if (typeof value !== 'string' || value.length > (field === 'record' ? 512 : 128) ||
-        value.trim() !== value || placeholder.test(value) || !/[\p{L}\p{N}]/u.test(value) || sanitize(value) !== value ||
-        /[\p{C}\p{Zl}\p{Zp}`<>@\\]|[#!]\d|:\/\/|(?:^|\s)\//u.test(value)) {
-      throw new Error(`Supply a public, nonempty one-line ${field} in --evidence with actual details and without credentials, paths or active markup`);
-    }
+    validateEvidenceText(field, value, sanitize);
   }
   return [
     ...(deployment ? [await deployment.verify(jobId as number)] : []),
     `- 验收人记录 \`${stage}\` · 环境 \`${environment}\` · 部署版本 \`${version}\` · 结果 \`passed\``,
-    `- \`${planKey}\` 对应候选 \`${tested}\`。实测操作及观察结果为 \`${record}\``,
+    recordPrefix(planKey, tested) + record + '`',
   ].join('\n');
 }

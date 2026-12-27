@@ -21,9 +21,10 @@ import { linkedRepair, reworkParent } from './linked-repair.js';
 import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, requireQaProbe, resolveApprovedTask, resolveEffectiveTimeouts, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
 export function assertMergeExecuteOption(command: string | undefined, argv: string[]): void {
-  if ((command !== 'approve' || !argv.includes('--merge')) &&
+  if (!(command === 'gitlab' && argv[0] === 'close-repair') &&
+      (command !== 'approve' || !argv.includes('--merge')) &&
       argv.some(arg => arg === '--execute' || arg.startsWith('--execute='))) {
-    throw new Error('--execute is only supported by approve --merge');
+    throw new Error('--execute is only supported by approve --merge or gitlab close-repair');
   }
 }
 
