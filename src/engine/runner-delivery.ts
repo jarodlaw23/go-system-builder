@@ -84,7 +84,7 @@ export interface DeliveryInput extends ReverifyLineage {
   devExpectedBuildId?: string; stageTimeoutMs?: number; checkTimeoutMs?: number; stageStallTimeoutMs?: number;
   selfCheckCommand: string; supplementCommands: readonly string[]; fixedCheckCommands?: readonly string[];
   buildChecks?: BuildChecks;
-  quickFixPolicy?: DeliveryPolicy['quick_fix'];
+  quickFixPolicy?: DeliveryPolicy['quick_fix'] & { forceStandard?: boolean };
   runId?: string; candidateSha?: string; developer?: AgentIdentity; allowedFiles?: readonly string[];
   signal?: AbortSignal; requestId?: string; configHash?: string; recipe?: object; backend?: TaskBackend;
   resumeStage?: PauseSource | 'ReadyForDev'; recoverUnstarted?: boolean;

@@ -12,7 +12,8 @@ import { assertAgentHost, hasTaskEffort, loadConfig, loadOptionalApproveConfig, 
 import { clearTaskOverrides } from '../config/overrides.js';
 import { probeQa } from './probe-qa.js';
 import { runDesign } from '../engine/runner-design.js';
-import { bindHotfix, checkHotfixMr, checkProduction } from './production.js';
+import { bindHotfix, checkHotfixMr, checkHotfixPublication, checkProduction, checkProductionTargets } from './production.js';
+import { validateContract } from '../contracts/validator.js';
 import { quickDecision } from '../engine/quick-fix.js';
 import { routeTest, loadEvidence, type EvidenceRef } from '../engine/router.js';
 import { assembleStageContext, safePromptText } from '../engine/prompt-builder.js';
@@ -22,7 +23,7 @@ import { createProgressReporter } from '../engine/run-observability.js';
 import { cancelRemoteIntent, runRemoteIntent, type RemoteIntentRequest, type RemoteIntentTransport, type TestRequest } from '../engine/dispatcher.js';
 import { withLease } from '../engine/lease.js';
 import { FileStateStore, transcriptSink } from '../engine/store.js';
-import { evidenceReceiptGate } from '../engine/gates.js';
+import { designGate, evidenceReceiptGate } from '../engine/gates.js';
 import { assertKnownTargetCommand, formatDiagnostic, validateRecipeTargetCommands, validateRecipeTaskCoverage, validateTaskAcceptanceChecks } from '../engine/recipe-checks.js';
 import { GitLabCIExecutor, screenshotLink } from '../executors/gitlab-ci.js';
 import type { ExecutionRequest, ExecutionResult, ExecutionTarget, RemoteStatus } from '../executors/interface.js';
@@ -46,7 +47,7 @@ export interface DeliveryRecipe { planKey: string; gitlabIssue?: string | null; 
   baseSha?: string; baseBranch?: string; finalTargetBranch?: string; targetBranch?: string; workBranch?: string; candidateSha?: string; mrIid?: number;
   developer?: DeliveryInput['developer']; mergeRef?: string; selfCheckCommand: string; supplementCommands: string[];
   fixedCheckCommands?: string[]; allowedFiles?: string[]; verificationOnly?: boolean; reverify?: boolean;
-  repairHosts?: string[]; reworkOrigin?: string; premergeReason?: string; }
+  repairHosts?: string[]; reworkOrigin?: string; premergeReason?: string; forceStandard?: boolean; }
 
 const tokenFields = ['inputTokens', 'outputTokens', 'cachedInputTokens'] as const;
 type TokenTotals = Pick<AgentUsage, typeof tokenFields[number]>;
@@ -125,11 +126,44 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return prototype === Object.prototype || prototype === null;
 }
 
+// A static review may block a passing command. Never invent a receipt, change
+// a verdict, repair an identity at the same time, or infer that a supplement ran.
+function separateReviewFinding(body: Record<string, unknown>, expected: QaReportIdentity) {
+  if (body.status !== 'failed' || (body.failure_kind !== 'product_defect' && body.failure_kind !== 'test_defect') ||
+      typeof body.summary !== 'string' || !body.summary.trim() || body.request_id !== expected.requestId ||
+      body.tested_commit !== expected.candidateSha || !Array.isArray(body.acceptance) || !expected.acceptance?.length ||
+      expected.receipts.some(r => r.producer !== 'ci_fixed' || r.exit_code !== 0)) return;
+  const remaining = new Map(expected.acceptance.map(ac => [ac.id, ac]));
+  const acceptance = [], notes: string[] = [];
+  for (const item of body.acceptance) {
+    if (!isPlainObject(item) || typeof item.acceptance_id !== 'string') return;
+    const ac = remaining.get(item.acceptance_id);
+    if (!ac) return;
+    remaining.delete(ac.id);
+    const receipts = expected.receipts.filter(r => !ac.command || r.command_id === ac.command);
+    if (item.executed === true && item.status === 'failed' && item.producer === 'qa_supplement' &&
+        item.evidence_ref === null && ac.command && receipts.length === 1) {
+      acceptance.push({ ...item, executed: false, status: 'not_run' });
+      notes.push('QA review blocker retained (' + ac.id + '): failed qa_supplement had no issued receipt; recorded as not_run.');
+    } else {
+      if (item.executed !== true || item.status !== 'passed' ||
+          !receipts.some(r => item.evidence_ref === r.evidence_ref && item.producer === r.producer)) return;
+      acceptance.push(item);
+    }
+  }
+  if (!notes.length || [...remaining.values()].some(ac => ac.required)) return;
+  const report = { ...body, acceptance };
+  try { validateContract('result', report); } catch { return; }
+  return { body: report, notes };
+}
+
 export function normalizeQaReportIdentity(body: unknown, expected: QaReportIdentity): { body: unknown; notes: string[] } {
   const notes: string[] = [];
   if (!isPlainObject(body) || typeof body.status !== 'string' || Array.isArray(body.supplement_commands) ||
       body.build_id !== expected.buildId) return { body, notes };
 
+  const finding = separateReviewFinding(body, expected);
+  if (finding) return finding;
   const report = { ...body };
   const tested = body.tested_commit;
   const { baseSha, candidateSha, requestId } = expected;
@@ -552,7 +586,9 @@ export async function publishDelivery(
     : [];
   await lease.fenced(async () => {
     const requestId = recipe?.reverify && state.retryFromRequestId ? state.requestId : route?.request_id;
-    await backend.updateHandoffRouting(item.id, { candidate_sha: state.candidateSha, retry_count: fixes,
+    // Only afterSelfCheck can publish a newly pushed hotfix to an existing MR.
+    const keepCandidate = item.task.hotfix && recipe?.mrIid && state.stage === 'Paused';
+    await backend.updateHandoffRouting(item.id, { ...(!keepCandidate && { candidate_sha: state.candidateSha }), retry_count: fixes,
       ...(requestId !== route?.request_id ? { request_id: requestId } : {}),
       passed_qa_sha: passed ? state.candidateSha : undefined,
       ...(savedRec?.recipe.mrIid ? { mr_iid: savedRec.recipe.mrIid } : {}),
@@ -673,15 +709,18 @@ export async function deliveryRecipe(
   const approved = await backend.assertReady(recipe.planKey);
   if (starting) validateRecipeTaskCoverage(recipe, approved.task, qaTarget);
   const quick = config.delivery_policy?.quick_fix;
-  const quickFixPolicy = quick?.enabled ? quick : undefined;
+  // Freeze the intake stage in the recipe. GitLab labels change during a run.
+  const followUp = recipe.forceStandard || recipe.reverify || recipe.verificationOnly || recipe.reworkOrigin ||
+    (starting && (approved.stage === 'stage:rework' || approved.stage === 'stage:ready-test'));
+  const quickFixPolicy = quick?.enabled ? { ...quick, ...(followUp && { forceStandard: true }) } : undefined;
   const initial = quickFixPolicy && quickDecision(approved.task, quickFixPolicy);
   if (quickFixPolicy && initial) {
     // All approved commands and base checks remain mandatory even for a custom recipe.
     const defaults = deriveDeliveryRecipe(config, recipe.planKey, { task: approved.task }, recipe.candidateSha, { skipSelfCheck: recipe.reverify });
-    const extra = recipe.reverify || recipe.verificationOnly ? quickFixPolicy.standard_checks ?? [] : [];
+    const extra = followUp ? quickFixPolicy.standard_checks ?? [] : [];
     const fixed = [...new Set([...recipe.fixedCheckCommands ?? [], ...defaults.fixedCheckCommands ?? [], ...extra])];
     const supplements = recipe.supplementCommands.filter(id => !fixed.includes(id));
-    recipe = { ...recipe, fixedCheckCommands: fixed, supplementCommands: supplements };
+    recipe = { ...recipe, fixedCheckCommands: fixed, supplementCommands: supplements, ...(followUp && { forceStandard: true }) };
     validateRecipeTargetCommands(recipe, devTarget, qaTarget);
     for (const command of [...quickFixPolicy.standard_checks ?? [], ...Object.values(quickFixPolicy.checks_by_path ?? {}).flat()]) {
       assertKnownTargetCommand(qaTarget, command, { message: 'Unregistered policy check: ' + command });
@@ -701,8 +740,7 @@ export async function deliveryRecipe(
           !(expected.fixedCheckCommands ?? []).every(id => recipe.fixedCheckCommands?.includes(id)))
         throw new Error('Production fixes must retain the approved profiles and checks');
     }
-    if (qaTarget.kind === 'gitlab-ci' && (!qaTarget.expected_ref_sha || !isSha(qaTarget.expected_ref_sha)))
-      throw new Error('Production fixes require a pinned GitLab CI verifier');
+    if (!options?.forCancel) checkProductionTargets(config, recipe.developProfile, recipe.testProfile);
     recipe = bindHotfix(backend, issueEntry, recipe, starting);
     if (!options?.forCancel) await checkProduction(repo, config, backend, hotfix, approved.approval);
   } else if (policy && [recipe.baseBranch, recipe.targetBranch, recipe.finalTargetBranch, recipe.workBranch,
@@ -744,6 +782,8 @@ export async function deliveryRecipe(
     }
     throw error;
   });
+  if (starting && (config.delivery_policy?.priority_queue || quick?.enabled) && backend instanceof GitLabTaskBackend)
+    await designGate(repo, baseSha, approved.approval);
   let activeMrIid = recipe.mrIid ?? (issueEntry?.routing.mr_iid ?? undefined);
   let activeWorkBranch = recipe.workBranch ?? (issueEntry?.routing.work_branch || undefined);
   const hostTag = defaultHostLabel(config.gitlab?.host_label);
@@ -1088,7 +1128,7 @@ export async function deliveryRecipe(
       const saved = backend instanceof GitLabTaskBackend && !recipe.verificationOnly
         ? await readJsonArtifact<{ candidateSha: string; stage?: string; previousSha?: string; handoff?: unknown }>(store, ctx.runId, `edit-handoff-${ctx.candidateSha}.json`)
         : null;
-      if (backend instanceof GitLabTaskBackend && !recipe.verificationOnly && (saved?.candidateSha === ctx.candidateSha || !activeMrIid)) {
+      if (backend instanceof GitLabTaskBackend && !recipe.verificationOnly && (hotfix || saved?.candidateSha === ctx.candidateSha || !activeMrIid)) {
         const branchName = activeWorkBranch ?? backend.canonicalWorkBranch(approved.id, ctx.task);
         const targetBranch = stack?.targetBranch ?? recipe.targetBranch ?? config.gitlab?.target_branch ?? issueEntry?.routing.target_branch ?? (await currentBranch(repo)) ?? 'main';
         const baseBranch = stack?.baseBranch ?? recipe.baseBranch ?? config.gitlab?.base_branch ?? targetBranch;
@@ -1097,14 +1137,20 @@ export async function deliveryRecipe(
           if (!activeMrIid || !saved?.previousSha || !isSha(saved.previousSha)) throw new Error('Missing original repair MR or prior commit');
           await backend.checkReworkBranch(activeMrIid, branchName, targetBranch, saved.previousSha, ctx.candidateSha);
         }
+        let published: Awaited<ReturnType<typeof checkHotfixPublication>>;
         if (hotfix) {
-          await checkProduction(repo, config, backend, hotfix, approved.approval);
+          if (saved?.candidateSha !== ctx.candidateSha || !saved.previousSha || !isSha(saved.previousSha)) {
+            throw new Error('[AW_HOTFIX] 缺少原热修候选交接。');
+          }
+          const production = await checkProduction(repo, config, backend, hotfix, approved.approval);
           if (activeMrIid) {
-            if (!saved?.previousSha) throw new Error('Missing prior hotfix SHA');
-            await checkHotfixMr(repo, backend, activeMrIid, branchName, hotfix, saved.previousSha, ctx.candidateSha);
+            published = await checkHotfixPublication(repo, backend, ctx, {
+              ...production, issue: approved.id, mr: activeMrIid, source: branchName, host: hostTag,
+              previous: saved.previousSha, stage: saved.stage,
+            });
           }
         }
-        await pushCandidateBranch(repo, { remote, candidateSha: ctx.candidateSha, branch: branchName, signal: ctx.signal,
+        if (!published) await pushCandidateBranch(repo, { remote, candidateSha: ctx.candidateSha, branch: branchName, signal: ctx.signal,
           extraProtected: policy ? [policy.production_branch, policy.staging_branch] : undefined,
           createOnly: Boolean(hotfix && !activeMrIid),
           expectedHead: recipe.reworkOrigin || (hotfix && activeMrIid) ? saved!.previousSha : undefined });
@@ -1135,7 +1181,7 @@ export async function deliveryRecipe(
           '- **SHA 与 QA 核对**：由 `agent-workflow approve --merge` 在合并前自动校验 MR 最新提交 SHA 与独立测试报告 `PASS` 的 `candidate_sha` 一致（若有新提交将自动标 `stale` 并退回重验）。',
           `- **源分支与验收**：默认合并后${config.gitlab?.remove_source_branch === false ? '保留' : '删除'}源分支，合并后按项目流程完成验收；实时 QA 结论见下方评论区。`,
         ].join('\n');
-        const mr = await backend.ensureMergeRequest({
+        const mr = published && !published.pendingRepair ? published : await backend.ensureMergeRequest({
           issueIid: approved.id, sourceBranch: branchName, targetBranch,
           title: `${ctx.task.depth === 'bug_fix' ? 'fix' : 'feat'}(${ctx.task.plan_key}): ${ctx.task.title ?? ctx.task.plan_key} (Refs #${approved.id})`,
           description: mrDesc, signal: ctx.signal,
@@ -1145,7 +1191,7 @@ export async function deliveryRecipe(
         activeMrIid = mr.iid;
         if (hotfix) await checkHotfixMr(repo, backend, activeMrIid, branchName, hotfix, ctx.candidateSha);
         const persisted = await readJsonArtifact<SavedRecipe>(store, ctx.runId, 'local-recipe.json');
-        if (persisted) {
+        if (persisted && !published) {
           await ctx.lease.fenced(() => store.writeArtifact(ctx.runId, 'local-recipe.json', JSON.stringify({
             ...persisted, recipe: { ...persisted.recipe, baseSha, baseBranch, targetBranch, workBranch: branchName, mrIid: activeMrIid },
           })));
@@ -1156,7 +1202,7 @@ export async function deliveryRecipe(
           candidate_sha: ctx.candidateSha, mr_iid: activeMrIid, last_dev_host: hostTag, last_dev_model: devModelStr,
         }, ctx.signal);
         await backend.setStage(approved.id, 'stage:ready-test', { claimHost: hostTag, signal: ctx.signal });
-        await backend.postReply(approved.id, 'dev_handoff', [
+        if (!published?.replied) await backend.postReply(approved.id, 'dev_handoff', [
           `### [开发交接] Round ${ctx.round}`,
           ...changes, snapshot(),
           `- **执行机器 / 请求模型**：\`${hostTag}\` (${devHost}) / \`${devModelStr}\``,
@@ -1356,12 +1402,13 @@ export async function deliveryRecipe(
             `(1) The engine has authenticated the sealed evidence bindings (${bindings}) and the pass gate requires exit_code === 0${pinning} Check each receipt in directives.evidence for its exit_code and verify coverage of every required AC. Report failed if any receipt has a nonzero exit_code; ` +
             '(2) Audit context_pack.candidate_audit for scope, forbidden_paths and behavior against approval.designRef (Read full file if context_pack.design_truncated). ' +
             `If changed_files_truncated === true, diff_truncated === true, or diff_error is present, seek missing changes with read-only tools${QA_BASELINE_GUIDANCE}. Deleted files or old lines need baseline evidence. Keep status="inconclusive" if required baseline diff evidence is unavailable; ` +
-            '(3) Check added or changed tests for genuine behavioral assertions. Report status="failed" with failure_kind="test_defect" for inadequate tests or "product_defect" for an implementation defect. ' +
+            '(3) Verify new/changed tests assert behavior. Fail inadequate tests as test_defect and implementation bugs as product_defect. ' +
             `Step 1 (all risk levels, mandatory; current risk_level=${route.riskLevel}): Complete (1)–(3). Check context_pack.design_excerpt and directives.required_artifact_warnings. ` +
             'Step 2 (bounded expansion): Use Read/Glob/Grep on relevant files if route.riskLevel === "high", a diff trigger in (2) applies, design_truncated === true, context_pack.design_excerpt is missing or empty, directives.receipt_bodies_omitted === true, or Step 1 reveals anomalies or integration boundaries. For incomplete design, read the frozen approval.designRef at approval.specRevision. With risk_level=low, complete context, no errors and a clean Step 1, converge to final JSON. ' +
-            'Probe counterexamples at real integration boundaries where relevant. Write summary in natural Chinese. Do not open summary by restating agreement among candidate_sha, build_id, and expected_ref_sha. Use this order: ① 阻断缺陷（含文件:行号与复现/反例；通过时省略）→ ② 覆盖缺口与人工实测项 → ③ 结论. Explicitly distinguish simulated checks, real integrations and deployed tests where relevant. Never infer deployment from a passing mock. Do not repeat evidence filenames. ' +
-            'Reply with a single raw JSON object matching result.schema.json and only the keys in directives.required_result_shape. Replace placeholders with real values. In headless mode emit JSON alone; in Orca chat end with the requested single ```json fence. ' +
-            'For each passing AC copy producer and evidence_ref verbatim from its receipt. Omit failure_kind on a pass. ' +
+            'Probe integration counterexamples. Summarize in natural Chinese. Do not open summary by restating agreement among candidate_sha, build_id, and expected_ref_sha. Use this order: ① 阻断缺陷（含文件:行号与复现/反例；通过时省略）→ ② 覆盖缺口与人工实测项 → ③ 结论. Distinguish mocks, integrations and deployed tests. Mocks never prove deployment. Omit evidence filenames. ' +
+            'Return a single raw JSON object per result.schema.json using only directives.required_result_shape keys and real values. Headless: JSON alone. Orca: end with one ```json fence. ' +
+            'For every executed AC copy producer and evidence_ref from its receipt verbatim. Omit failure_kind on a pass. ' +
+            'Static defects: fail overall even if checks pass. Cite the AC and defect in summary. Keep real command outcomes. Never invent qa_supplement. ' +
             'Use JSON booleans for executed. For an unexecuted AC use skipped or not_run and a null evidence_ref.' +
             (allowSupplement && route.supplementCommandIds.length
               ? ' If any required AC declares a command not yet present in directives.evidence[*].command_id (or more evidence is needed), return ONLY {"supplement_commands":[...]} with configured IDs first so the engine seals it.'
@@ -1379,7 +1426,7 @@ export async function deliveryRecipe(
             actual_runtime: '<identity.actual_runtime>', actual_model: '<identity.actual_model>', actual_host: '<identity.actual_host>',
             acceptance: [{
               acceptance_id: '<task acceptance ID>', executed: '<boolean>', status: '<passed | failed | skipped | not_run>',
-              producer: '<dev_self_check | ci_fixed | qa_supplement; copy from receipt for a pass>',
+              producer: '<dev_self_check | ci_fixed | qa_supplement>',
               runner_host: '<actual host that ran the check>',
               actual_runtime: '<actual runtime>', actual_model: '<actual model>', evidence_ref: '<exact evidence_ref from receipt>',
             }],
@@ -1411,7 +1458,9 @@ export async function deliveryRecipe(
             route.supplementCommandIds.some(id => !supplementProofs.has(id));
           reply = await report([...ctx.fixedEvidence, ...supplementProofs.values()], allowSupplement);
         }
-        const normalized = normalizeQaReportIdentity(reply.body, {
+        // The adapter owns the runtime identity, including when the model omits it.
+        const verdict = isPlainObject(reply.body) ? { ...reply.body, ...reply.identity } : reply.body;
+        const normalized = normalizeQaReportIdentity(verdict, {
           context: { route, session_id: ctx.sessionId },
           requestId: ctx.requestId, candidateSha: ctx.candidateSha, baseSha: input.baseSha, buildId: ctx.buildId,
           receipts: [...ctx.fixedEvidence, ...supplementProofs.values()], acceptance: ctx.task.acceptance,
@@ -1526,6 +1575,7 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
       if (task.hotfix) {
         if (!taskConfig?.gitlab || !plan.approval) throw new Error('Hotfix requires a registered GitLab project');
         const api = new GitLabTaskBackend(repo, taskConfig.gitlab, taskConfig.allowed_trigger_users, taskConfig.delivery_policy);
+        checkProductionTargets(taskConfig, taskConfig.profiles.dev ? 'dev' : undefined, taskConfig.profiles.qa ? 'qa' : undefined);
         await checkProduction(repo, taskConfig, api, task.hotfix, plan.approval);
       }
       if (!taskConfig) continue;
@@ -1649,7 +1699,7 @@ export async function beginDelivery(repo: string, config: AgentConfig, configHas
           await reworkClaim.validate();
           await check();
         },
-      } : config.delivery_policy?.hotfix || config.delivery_policy?.priority_queue ? {
+      } : config.delivery_policy?.hotfix || config.delivery_policy?.priority_queue || config.delivery_policy?.quick_fix?.enabled ? {
         beforeClaim: async check => {
           await preflight?.();
           prepared = await prepare();

@@ -47,6 +47,10 @@ export async function withPriorityQueue<T>(options: {
           !['dev', 'qa', 'all'].includes(pending.role) || !/^[a-f0-9]{64}$/.test(pending.binding))) throw new Error();
     } catch { return stop('队列记录损坏，请核对原调度端和备份。'); }
 
+    // A missing state alone is insufficient. The manifest or other artifacts
+    // can already exist before the first state write.
+    const empty = async (run: string) => (await readLeaseOwner(repo, run)).status === 'none' &&
+      await store.readState(run) === undefined && !(await store.listRunIds()).includes(run);
     const reconcile = async (ticket: Ticket) => {
       const owner = await backend.deliveryOwner(ticket.issue);
       const run = owner?.runId ?? ticket.run;
@@ -54,7 +58,10 @@ export async function withPriorityQueue<T>(options: {
       const state = await store.readState<DeliveryState>(run);
       const status = (await readLeaseOwner(repo, run)).status;
       if (status !== 'none' && status !== 'dead') return resume(run);
-      if (state === undefined && run === ticket.run) return false;
+      if (state === undefined && run === ticket.run) {
+        if (!owner && !await empty(run)) return resume(run);
+        return false;
+      }
       if (!state || !owner || state.runId !== run) return resume(run);
       // An operator may have recovered the paused task through an authorized
       // reverify/rework. Only follow a recorded chain back to this reservation.
@@ -113,8 +120,7 @@ export async function withPriorityQueue<T>(options: {
         const detail = error instanceof Error ? error.message : '派单中断';
         // A rejected preflight, e.g. production drift, did not take ownership.
         // Avoid pinning the whole board to a task that now needs a new approval.
-        if (!pending && !await backend.deliveryOwner(ticket.issue) && !await store.readState(ticket.run) &&
-            (await readLeaseOwner(repo, ticket.run)).status === 'none') {
+        if (await backend.deliveryOwner(ticket.issue) === undefined && await empty(ticket.run)) {
           await save(null);
           return stop(detail + '。预检未通过，尚未领取。请核对或暂缓原单后重新调度。');
         }

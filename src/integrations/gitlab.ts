@@ -640,13 +640,20 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       const item = await readBoundIssue();
       const { routing } = item;
       const owner = await this.deliveryOwner(iid);
+      if (resume && item.task.hotfix && owner?.runId !== runId)
+        throw new Error('[AW_HOTFIX] 无法确认原热修运行归属，请核对原调度端。');
       const local = 'claimed:' + defaultHostLabel(this.config.host_label);
       const allowed = ['stage:ready-dev', 'stage:ready-test', 'stage:rework'];
       // Only the dispatcher supplies an authenticated request, never the project recipe.
       const reverify = options?.reverifyFrom;
       const rework = options?.reworkFrom;
-      if (this.policy?.priority_queue && !resume && !request && !rework && !reverify && owner && owner.runId !== runId &&
-          await this.store.readState(owner.runId)) throw new Error('An existing delivery owns this task. Resume its run instead.');
+      // Recheck under the issue lease. A different run may have claimed the
+      // ticket between selection and preflight, even before its first state.
+      const protectedOwner = this.policy?.priority_queue ||
+        (this.policy?.quick_fix?.enabled && item.stage === 'stage:rework');
+      if (protectedOwner && !resume && !request && !rework && !reverify && owner && owner.runId !== runId) {
+        throw new Error('An existing delivery owns this task. Resume its run instead.');
+      }
       // A published request ID is not authority to take a reserved development handoff.
       if (!rework && await this.reservedForRework(owner)) {
         throw new Error('[AW_PREMERGE_RESERVED] 已预留合并前返修，请用原申请继续。');
@@ -979,7 +986,16 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     for (const winner of candidates) {
       if (winner.task.hotfix && !isDeepStrictEqual(await this.store.readState(this.key('approval', winner.id)),
         { approval: winner.approval, task: winner.task })) continue;
-      if (winner.stage === 'stage:rework' && await this.reservedForRework(await this.deliveryOwner(winner.id))) continue;
+      if (this.policy?.priority_queue || winner.stage === 'stage:rework') {
+        const owner = await this.deliveryOwner(winner.id);
+        if (winner.stage === 'stage:rework' && await this.reservedForRework(owner)) continue;
+        // Cancelling a paused run leaves the old Issue and owner intact. The
+        // dispatcher must not treat that handoff as a fresh task on every poll.
+        if (this.policy?.priority_queue && owner) {
+          const previous = await this.store.readState<{ runId: string; stage: string }>(owner.runId);
+          if (previous?.stage === 'Cancelled' && previous.runId === owner.runId) continue;
+        }
+      }
       const parent = winner.task.depends_on.map(dep => byKey.get(dep)).find(dep => this.isStackParent(dep));
       if (parent && await this.reservedForRework(await this.deliveryOwner(parent.id))) continue;
       await this.assertPublished(local(winner), winner.issue);

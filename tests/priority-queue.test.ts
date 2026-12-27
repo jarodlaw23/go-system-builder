@@ -98,6 +98,37 @@ test('a rejected preflight before ownership does not permanently reserve the boa
   assert.equal(f.owners.has('3'), false);
 });
 
+test('an empty reservation can be released when a retried preflight rejects it', async t => {
+  const f = await fixture(t);
+  f.control.start = async (id, runId) => {
+    f.owners.set(id, runId);
+    throw new Error('interrupted');
+  };
+  await assert.rejects(f.run(), /interrupted/);
+  f.owners.clear(); // simulate a ticket saved before the first claim
+  f.control.start = async () => { throw new Error('changed design'); };
+  await assert.rejects(f.run(), /尚未领取/);
+  assert.deepEqual(f.started[1], { ...f.started[0], recovering: true });
+  f.items[0]!.stage = 'stage:blocked';
+  f.control.start = f.publish;
+  await f.run();
+  assert.equal(f.started[2]!.issue, '2');
+});
+
+test('a run artifact without its owner or first state blocks queue replay', async t => {
+  const f = await fixture(t);
+  f.control.start = async (_, runId) => {
+    await f.store.writeArtifact(runId, 'delivery-input.json', '{}');
+    throw new Error('interrupted');
+  };
+  await assert.rejects(f.run(), /已保留运行/);
+  const { runId } = f.started[0]!;
+  f.control.start = f.publish;
+  await assert.rejects(f.run(), new RegExp('status --run ' + runId));
+  assert.equal(f.started.length, 1);
+  assert.equal(await f.store.readArtifact(runId, 'delivery-input.json'), '{}');
+});
+
 test('before the first state, only the same reservation with matching scope and handoff can retry', async t => {
   const f = await fixture(t);
   f.control.start = async (issue, runId) => {

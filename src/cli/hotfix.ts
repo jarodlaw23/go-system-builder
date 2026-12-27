@@ -108,17 +108,17 @@ export async function latestProduction(backend: GitLabTaskBackend, environment: 
   return (await deployments(backend, environment)).current;
 }
 
-export async function checkHotfixStatus(repo: string, runId: string, globalPath?: string): Promise<Status> {
+export async function checkHotfixStatus(repo: string, runId: string, globalPath?: string, overridePath?: string): Promise<Status> {
   if (!isSafeId(runId)) throw new Error('Invalid run ID');
   const status: Status = { run_id: runId, stage: 'unverified', rolled_back: null,
-    next: '核对原运行、项目配置指纹及热修审批。' };
+    next: '核对原运行、项目配置指纹及热修审批。若使用过 --override，请提供原覆盖文件。' };
   const report = (stage: Stage, next: string): Status => ({ ...status, stage, next });
   try {
     const root = await realpath(repo);
     const run = await readReverifyRun(root, runId);
     const { state, saved, store } = run;
     await assertNoPremerge(store, runId);
-    const loaded = await loadConfig({ projectRoot: root, globalPath, runId });
+    const loaded = await loadConfig({ projectRoot: root, globalPath, runId, overridePath });
     const { config } = loaded;
     const policy = config.delivery_policy?.hotfix;
     const { gitlab } = config;
@@ -216,18 +216,18 @@ export async function checkHotfixStatus(repo: string, runId: string, globalPath?
 
 // Only reconcile the local record after a human closes the released issue.
 // No GitLab mutation, deploy hook or general merge permission is involved.
-async function finalize(repo: string, runId: string, sha: string, globalPath?: string) {
+async function finalize(repo: string, runId: string, sha: string, globalPath?: string, overridePath?: string) {
   if (!isSafeId(runId) || !isSha(sha)) throw new Error('Expected run ID and full released SHA');
   const opts = { projectRoot: await realpath(repo), globalPath };
   const authority = await reverifyAuthority(opts);
   return withLease(opts.projectRoot, runId, async lease => {
     const original = await readReverifyRun(opts.projectRoot, runId);
     const { state, store, saved } = original;
-    const loaded = await loadConfig({ ...opts, runId });
+    const loaded = await loadConfig({ ...opts, runId, overridePath });
     const actor = await authorizeReverify(opts.projectRoot, original, authority, loaded.config);
     if (actor.source !== 'gitlab' || !actor.allowed || loaded.config_hash !== saved.configHash)
       throw new Error('[AW_HOTFIX] 未获授权或项目配置已变化。');
-    const status = await checkHotfixStatus(opts.projectRoot, runId, globalPath);
+    const status = await checkHotfixStatus(opts.projectRoot, runId, globalPath, overridePath);
     if (status.stage !== 'verified' || !status.closed || status.deployed_sha !== sha ||
         status.candidate_sha !== state.candidateSha)
       throw new Error('[AW_HOTFIX] 请核对发布、两个分支回同步、人工验收及 GitLab 已关闭的 stage:done 工单。');
@@ -253,12 +253,12 @@ async function finalize(repo: string, runId: string, sha: string, globalPath?: s
 export async function hotfixCli(argv: string[]): Promise<number> {
   const [action, ...args] = argv;
   const { values } = parseArgs({ args, options: {
-    'deployed-sha': { type: 'string' }, run: { type: 'string' }, project: { type: 'string' }, global: { type: 'string' },
+    'deployed-sha': { type: 'string' }, run: { type: 'string' }, project: { type: 'string' }, global: { type: 'string' }, override: { type: 'string' },
   } });
   if (action === 'finalize' && values.run && values['deployed-sha'])
-    return finalize(values.project ?? '.', values.run, values['deployed-sha'], values.global);
-  if (action !== 'status' || !values.run || values['deployed-sha']) throw new Error('Use hotfix status --run ID [--project DIR] [--global FILE]');
-  const status = await checkHotfixStatus(values.project ?? '.', values.run, values.global);
+    return finalize(values.project ?? '.', values.run, values['deployed-sha'], values.global, values.override);
+  if (action !== 'status' || !values.run || values['deployed-sha']) throw new Error('Use hotfix status --run ID [--project DIR] [--global FILE] [--override FILE]');
+  const status = await checkHotfixStatus(values.project ?? '.', values.run, values.global, values.override);
   console.log(JSON.stringify(status, null, 2));
   return status.stage === 'verified' ? 0 : 1;
 }

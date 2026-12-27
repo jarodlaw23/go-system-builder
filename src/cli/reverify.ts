@@ -5,6 +5,8 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { loadConfig, type ConfigOptions } from '../config/loader.js';
+import { validateRecipeTargetCommands } from '../engine/recipe-checks.js';
+import { checkProductionTargets } from './production.js';
 import { handoffGate } from '../engine/gates.js';
 import { assertDispatcherHost, errorCode, isSafeId, readLeaseOwner, withLease } from '../engine/lease.js';
 import { checkRepairEvidence, type DeliveryInput, type DeliveryState } from '../engine/runner-delivery.js';
@@ -205,6 +207,23 @@ function qaDescription(loaded: Loaded, name: string) {
     allowedTools: config.tool_profiles[profile.tool_profile]!.allowed_tools } : null;
 }
 
+// Preview and execution must agree about local mandatory checks. Only the
+// authorized execution path reconstructs additional checks from sealed landings.
+function reverifyChecks(config: Loaded['config'], original: OriginalRun, task: HandoffManifest['task'], inherited: readonly string[] = []) {
+  const { state, saved: { recipe } } = original;
+  const selected = deriveDeliveryRecipe(config, recipe.planKey, { task }, state.candidateSha, { skipSelfCheck: true });
+  const quick = config.delivery_policy?.quick_fix;
+  const fixedCheckCommands = [...new Set([...recipe.fixedCheckCommands ?? [], ...selected.fixedCheckCommands ?? [],
+    ...inherited, ...(quick?.enabled ? quick.standard_checks ?? [] : [])])];
+  const supplementCommands = selected.supplementCommands.filter(id => !fixedCheckCommands.includes(id));
+  const testProfile = selected.testProfile;
+  const target = (name: string) => config.execution_targets[config.profiles[name]!.execution_target]!;
+  validateRecipeTargetCommands({ ...selected, fixedCheckCommands, supplementCommands },
+    target(recipe.developProfile), target(testProfile), { skipSelfCheck: true });
+  if (task.hotfix) checkProductionTargets(config, recipe.developProfile, testProfile);
+  return { testProfile, fixedCheckCommands, supplementCommands };
+}
+
 export async function checkReverify(opts: AuthorityOptions, original: OriginalRun, authority: Loaded, effective: Loaded) {
   const { projectRoot: repo } = opts;
   const { state, saved } = original;
@@ -248,7 +267,7 @@ export async function checkReverify(opts: AuthorityOptions, original: OriginalRu
       } catch {
         return result('invalid', '项目要求开发与 QA 分属不同主机。请在符合要求且持有原归属的受信调度端复验。');
       }
-      deriveDeliveryRecipe(effective.config, saved.recipe.planKey, { task: prior.task }, state.candidateSha, { skipSelfCheck: true });
+      reverifyChecks(effective.config, original, prior.task);
       const budget = await readBudget(original, authority.config.max_reverify ?? 2);
       if (budget.usedAttempts >= budget.limit) return result('limit', limitMessage(budget), budget);
       return result('ready', '本地候选和开发交接可核对。请在正式复验前确认原运行仍处于可切换节点。', budget);
@@ -283,15 +302,12 @@ export async function reverify(opts: AuthorityOptions & { overridePath?: string 
       throw new Error('Approved design or task changed since the candidate handoff');
     }
     if (saved.recipe.gitlabIssue && saved.recipe.gitlabIssue !== approved.id) throw new Error('Reverify requires the original task backend');
-    const selected = deriveDeliveryRecipe(config, saved.recipe.planKey, { task: approved.task }, state.candidateSha, { skipSelfCheck: true });
-    validateReverifyQa(config, selected.testProfile);
     const inherited = backend instanceof GitLabTaskBackend && saved.recipe.repairHosts
       ? await landedChecks(repo, original, backend) : [];
-    const fixed = [...new Set([...(saved.recipe.repairHosts || config.delivery_policy?.quick_fix?.enabled ? saved.recipe.fixedCheckCommands ?? [] : []),
-      ...(selected.fixedCheckCommands ?? []), ...inherited])];
+    const checks = reverifyChecks(config, original, approved.task, inherited);
+    validateReverifyQa(config, checks.testProfile);
     const recipe: DeliveryRecipe = {
-      ...saved.recipe, reworkOrigin: undefined, testProfile: selected.testProfile,
-      fixedCheckCommands: fixed, supplementCommands: selected.supplementCommands.filter(id => !fixed.includes(id)),
+      ...saved.recipe, reworkOrigin: undefined, ...checks,
       candidateSha: state.candidateSha, developer: state.developer, fixProfile: undefined, verificationOnly: true, reverify: true,
     };
     const next = await beginDelivery(repo, config, config_hash, recipe, {

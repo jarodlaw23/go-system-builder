@@ -25,6 +25,8 @@ const fixtureToken = 'synthetic-automr-credential';
 const fixtureGitLabUser = userInfo().username === 'automr-reviewer' ? 'automr-reviewer-alt' : 'automr-reviewer';
 type MrNote = { id: number; iid: number; body: string; author: { id: number } };
 type FixtureCredential = { user: unknown; status?: number; absent?: boolean };
+type ProductionFixture = { deployed?: string; protected?: boolean; released?: boolean; failHandoff?: 'before' | 'after';
+  failRepairLookup?: number };
 
 async function harness(t: TestContext, options: {
   mrNotes?: MrNote[]; screenshotJobs?: string[]; userUnavailable?: boolean;
@@ -32,7 +34,7 @@ async function harness(t: TestContext, options: {
   offlineDuringFix?: boolean; preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean; stackOnReadyMerge?: boolean;
   removeSourceBranch?: boolean; autoMerge?: boolean; beforeMerge?: () => number | void;
   fastFixOnCheckFailure?: boolean;
-  production?: { deployed?: string; protected?: boolean; released?: boolean };
+  production?: ProductionFixture;
   linked?: { emptyList?: boolean; pushDenied?: boolean; lostApproval?: boolean; rejectPublication?: boolean; protect?: boolean; mergeCommit?: boolean; wrongProject?: boolean; uncertain?: boolean; interrupt?: string };
   deployment?: { job: Record<string, unknown>; ancestors: string[] };
 } = {}) {
@@ -108,6 +110,10 @@ async function harness(t: TestContext, options: {
     }
     if (options.linked && path.startsWith('repository/branches/') && method === 'GET') {
       const name = decodeURIComponent(path.slice('repository/branches/'.length));
+      if (options.production?.failRepairLookup && name.startsWith('hotfix/') &&
+          notes.some(note => note.body.includes('kind=claim_fix')) && --options.production.failRepairLookup === 0) {
+        return res.writeHead(503).end();
+      }
       const id = git('--git-dir', remoteDir, 'rev-parse', 'refs/heads/' + name);
       return json({ name, can_push: !options.linked.pushDenied, protected: name === 'prod3' && options.production ? options.production.protected !== false : !!options.linked.protect, default: false, commit: { id } });
     }
@@ -184,10 +190,16 @@ async function harness(t: TestContext, options: {
     const issueNotes = /^issues\/(\d+)\/notes$/.exec(path)?.[1];
     if (issueNotes) {
       if (method === 'GET') return json(notes.filter(n => n.issueIid === Number(issueNotes)));
+      const handoff = options.production && input.body.includes('kind=dev_handoff');
       const note = {
         id: notes.length + 1, issueIid: Number(issueNotes), body: input.body,
-        author: { username: 'alice' }, created_at: '2026-12-09T07:01:00.000Z',
+        author: { username: handoff ? fixtureGitLabUser : 'alice' }, created_at: '2026-12-09T07:01:00.000Z',
       };
+      if (handoff && options.production?.failHandoff) {
+        if (options.production.failHandoff === 'after') notes.push(note);
+        delete options.production.failHandoff;
+        return res.writeHead(503).end();
+      }
       if (options.offlineDuringFix && note.body.includes('kind=claim_fix')) git('remote', 'set-url', 'origin', remoteDir + '.offline');
       notes.push(note);
       return json(note);
@@ -2269,9 +2281,10 @@ for (const sensitive of [false, true]) test('opt-in quick delivery ' + (sensitiv
     .map((c: { commandId: string }) => c.commandId), selected.checks);
 });
 
-test('production hotfix uses the deployed baseline, blocks drift and auto-merge, then verifies release and both syncs', async t => {
-  const production = { deployed: 'e'.repeat(40), protected: true, released: false };
-  const h = await harness(t, { production, linked: {}, autoMerge: true, postMergeStage: 'stage:ready-verify' });
+async function policyFixture(t: TestContext, { hotfix = true, quick = true, queue = true, requireDiffHost = false } = {}) {
+  const production: ProductionFixture = { protected: true, released: false };
+  const h = await harness(t, { production, requireDiffHost, linked: {}, autoMerge: true, postMergeStage: 'stage:ready-verify' });
+  production.deployed = h.baseSha;
   const remote = (...a: string[]) => h.git('--git-dir', h.remoteDir, ...a);
   const set = (name: string, sha: string) => remote('update-ref','refs/heads/' + name,sha);
   const tip = (name: string) => remote('rev-parse','refs/heads/' + name);
@@ -2284,16 +2297,99 @@ test('production hotfix uses the deployed baseline, blocks drift and auto-merge,
   const cfg = JSON.parse(await readFile(h.configPath,'utf8'));
   const script = cfg.runtimes.codex.node_script_path;
   await writeFile(script,(await readFile(script,'utf8')).replace("writeFileSync('src/app.txt', val);","writeFileSync('src/app.txt', 'ok fixed');"));
-  const policy = { hotfix: { production_branch: 'prod3', staging_branch: 'feature/test3', environment: 'live' },
-    priority_queue: true, quick_fix: { enabled: true } };
+  const policy = {
+    ...(hotfix && { hotfix: { production_branch: 'prod3', staging_branch: 'feature/test3', environment: 'live' } }),
+    priority_queue: queue, ...(quick && { quick_fix: { enabled: true } }),
+  };
   await writeFile(join(h.repo,'.workflow','project.yaml'),JSON.stringify({ delivery_policy: policy }));
   const ordinary = { plan_key: 'NORMAL', title: 'Fix clipping', description: 'Reproduce with narrow screen',
     depth: 'bug_fix', write_paths: ['src/app.txt'], depends_on: [], risks: [],
     acceptance: [{ id:'AC-1',required:true,description:'Layout is readable',command:'e2e' }] };
   const plan = { approval: { designRef: 'design.md', specRevision: h.baseSha },
-    tasks: [ordinary, { ...ordinary, plan_key: 'PATCH', hotfix: {
-      production_branch: 'prod3', deployed_sha: h.baseSha, rollback_ref: 'v1' } }] };
+    tasks: [ordinary, hotfix ? { ...ordinary, plan_key: 'PATCH', hotfix: {
+      production_branch: 'prod3', deployed_sha: h.baseSha, rollback_ref: 'v1' } } : { ...ordinary, plan_key: 'OTHER' }] };
   await writeFile(join(h.repo,'.workflow','design.json'),JSON.stringify(plan));
+  const approve = async () => {
+    const result = await h.runCli('approve');
+    assert.equal(result.code, 0, result.stderr);
+  };
+  const deliver = async (...args: string[]) => {
+    const result = await h.runCli(...args);
+    assert.equal(result.code, 0, result.stderr || result.stdout);
+    const state = JSON.parse(result.stdout) as DeliveryState;
+    assert.equal(state.stage, 'AwaitingMerge');
+    assert.equal(state.passedQaSha, state.candidateSha);
+    return state;
+  };
+  return { ...h, production, policy, remote, set, tip, integration, cfg, script, approve, deliver,
+    store: new FileStateStore(h.repo), backend: new GitLabTaskBackend(h.repo, h.gitlab) };
+}
+
+test('production hotfix repairs an independent QA rejection on the same MR and deployment baseline', async t => {
+  const h = await policyFixture(t);
+  h.cfg.fast_fix_on_check_failure = false;
+  await writeFile(h.configPath, JSON.stringify(h.cfg));
+  const script = await readFile(h.script, 'utf8');
+  await writeFile(h.script, script.replace("writeFileSync('src/app.txt', 'ok fixed');", "writeFileSync('src/app.txt', val);"));
+  h.remote('config', 'core.logAllRefUpdates', 'true');
+  await h.approve();
+  const state = await h.deliver('gitlab', 'next', '--run');
+  assert.equal(state.productFixes, 1);
+  assert.equal(state.history.filter(stage => stage === 'Testing').length, 2);
+  assert.equal(h.mrs.length, 1);
+  const mr = h.mrs[0]!;
+  assert.equal(mr.target_branch, 'prod3');
+  assert.equal(mr.source_branch, 'hotfix/2-patch');
+  const first = h.remote('rev-parse', state.candidateSha + '^');
+  assert.equal(h.remote('rev-parse', first + '^'), h.baseSha);
+  assert.deepEqual(h.remote('reflog', 'show', '--format=%H', 'refs/heads/' + mr.source_branch).split('\n'), [state.candidateSha, first]);
+  const notes = h.notes.filter(n => n.issueIid === 2).map(n => n.body);
+  assert.equal(notes.filter(body => body.includes('kind=dev_handoff')).length, 2);
+  assert.ok(notes.some(body => body.includes('FAIL (product_defect)') && body.includes(first)));
+  assert.ok(notes.some(body => body.includes('`PASS`') && body.includes('独立测试报告') && body.includes(state.candidateSha)));
+  assert.equal(h.tip(mr.source_branch), state.candidateSha);
+  assert.equal(h.tip('prod3'), h.baseSha);
+  assert.equal(h.tip('feature/test6'), h.integration);
+  assert.equal(h.mergeAttempts.length, 0);
+});
+
+for (const when of ['before', 'after']) test('production hotfix resumes a repair when the source branch lookup fails ' +
+    when + ' the second push', async t => {
+  const h = await policyFixture(t);
+  h.cfg.fast_fix_on_check_failure = false;
+  await writeFile(h.configPath, JSON.stringify(h.cfg));
+  const script = await readFile(h.script, 'utf8');
+  await writeFile(h.script, script.replace("writeFileSync('src/app.txt', 'ok fixed');", "writeFileSync('src/app.txt', val);"));
+  h.production.failRepairLookup = when === 'before' ? 1 : 2;
+  h.remote('config', 'core.logAllRefUpdates', 'true');
+  await h.approve();
+  const result = await h.runCli('gitlab', 'next', '--run');
+  assert.equal(result.code, 1, result.stderr);
+  const first = JSON.parse(result.stdout);
+  assert.equal(first.stage, 'Paused');
+  assert.match(first.reason, /503/);
+  assert.equal(first.productFixes, 1);
+  const source = h.mrs[0]!.source_branch;
+  const remote = h.tip(source);
+  const previous = h.git('rev-parse', first.candidateSha + '^');
+  assert.equal(remote, when === 'before' ? previous : first.candidateSha);
+  const route = parseIssueHandoffHeader(h.issues[1]!.description);
+  assert.equal(route?.candidate_sha, previous);
+  assert.deepEqual(h.issues[1]!.labels, ['stage:blocked']);
+  const recovered = await h.deliver('resume', '--run', first.runId);
+  assert.equal(recovered.runId, first.runId);
+  assert.equal(recovered.productFixes, 1);
+  assert.equal(recovered.candidateSha, first.candidateSha);
+  assert.equal(h.tip(source), first.candidateSha);
+  assert.deepEqual(h.remote('reflog', 'show', '--format=%H', 'refs/heads/' + source).split('\n'), [first.candidateSha, previous]);
+  assert.equal(h.tip('prod3'), h.baseSha);
+  assert.equal(h.mrs.length, 1);
+});
+
+test('production hotfix uses the deployed baseline, blocks drift and auto-merge, then verifies release and both syncs', async t => {
+  const h = await policyFixture(t);
+  const { production, policy, remote, set, tip, integration } = h;
+  production.deployed = 'e'.repeat(40);
   assert.notEqual((await h.runCli('approve')).code,0);
   production.deployed = h.baseSha;
   production.protected = false;
@@ -2376,4 +2472,292 @@ test('production hotfix uses the deployed baseline, blocks drift and auto-merge,
   assert.deepEqual(JSON.parse(subsequent.stdout).runs.map((r: { planKey: string }) => r.planKey),['NORMAL']);
   assert.equal(h.mrs[1]!.target_branch,'feature/test6');
   assert.equal(tip('prod3'),candidate);
+});
+
+for (const scope of ['standalone hotfix', 'ordinary queued task', 'ordinary task without policies']) test(scope +
+    ' reverify reruns every mandatory check from the original recipe', async t => {
+  const production = scope === 'standalone hotfix';
+  const h = await policyFixture(t, { hotfix: production, quick: false, queue: scope === 'ordinary queued task' });
+  if (scope === 'ordinary task without policies') await writeFile(join(h.repo, '.workflow', 'project.yaml'), '{}');
+  h.cfg.execution_targets.local.commands.releaseaudit = { binary_path: process.execPath, args: ['--version'] };
+  await writeFile(h.configPath, JSON.stringify(h.cfg));
+  await h.approve();
+  const request = join(h.root, 'delivery.json');
+  const fixedCheckCommands = ['e2e', 'releaseaudit'];
+  await writeFile(request, JSON.stringify({ planKey: production ? 'PATCH' : 'NORMAL', developProfile: 'dev', testProfile: 'qa', fixProfile: 'fix',
+    selfCheckCommand: 'self', fixedCheckCommands, supplementCommands: [] }));
+  const first = await h.deliver('run', 'delivery', '--request', request);
+  if (production) {
+    const original = await readFile(h.configPath, 'utf8');
+    delete h.cfg.execution_targets.local.commands.releaseaudit;
+    await writeFile(h.configPath, JSON.stringify(h.cfg));
+    const preview = await h.runCli('role', 'check', '--run', first.runId, '--role', 'qa', '--json');
+    assert.equal(JSON.parse(preview.stdout).handoff.status, 'invalid', preview.stderr);
+    const rejected = await h.runCli('reverify', '--run', first.runId);
+    assert.notEqual(rejected.code, 0);
+    assert.equal((await h.backend.deliveryOwner('2'))?.runId, first.runId);
+    await writeFile(h.configPath, original);
+  }
+  const next = await h.deliver('reverify', '--run', first.runId);
+  assert.notEqual(next.runId, first.runId);
+  assert.notEqual(next.requestId, first.requestId);
+  assert.equal(next.candidateSha, first.candidateSha);
+  for (const state of [first, next]) {
+    const { recipe } = JSON.parse((await h.store.readArtifact(state.runId, 'local-recipe.json'))!);
+    assert.deepEqual(recipe.fixedCheckCommands, fixedCheckCommands);
+    const id = deliveryClientId(state.requestId!, 'ReadyForTest', 'releaseaudit');
+    const receipt = JSON.parse((await h.store.readArtifact(state.runId, 'fixed-' + id + '.json'))!);
+    assert.equal(receipt.command_id, 'releaseaudit');
+    assert.equal(receipt.request_id, state.requestId);
+    assert.equal(receipt.candidateSha, state.candidateSha);
+    assert.equal(receipt.exit_code, 0);
+  }
+});
+
+async function pausedRework(t: TestContext, queue: boolean) {
+  const h = await policyFixture(t, { hotfix: false, queue });
+  h.cfg.auto_fix = false;
+  await writeFile(h.configPath, JSON.stringify(h.cfg));
+  await h.approve();
+  const script = await readFile(h.script, 'utf8');
+  await writeFile(h.script, script.replace('const ok = !conflict && proof.exit_code === 0;', 'const ok = false;'));
+  const result = await h.runCli('gitlab', 'next', '--run');
+  assert.equal(result.code, 1);
+  const first = JSON.parse(result.stdout) as DeliveryState;
+  assert.equal(first.stage, 'Paused');
+  assert.equal(JSON.parse((await h.store.readArtifact(first.runId, 'result.json'))!).failure_kind, 'product_defect');
+  assert.deepEqual(h.issues[0]!.labels, ['stage:rework']);
+  assert.equal((await h.backend.deliveryOwner('1'))?.runId, first.runId);
+  await writeFile(h.script, script.replace('ok fixed', 'ok next'));
+  return { ...h, first };
+}
+
+test('quick fixes without a queue cannot reclaim paused rework as a new delivery', async t => {
+  const h = await pausedRework(t, false);
+  const before = await h.store.readState(h.first.runId);
+  const writes = h.writes.length;
+  const retry = await h.runCli('gitlab', 'next', '--run');
+  assert.equal(retry.code, 1, retry.stdout);
+  assert.match(retry.stderr, /existing delivery owns/i);
+  assert.equal(h.writes.length, writes);
+  assert.equal((await h.backend.deliveryOwner('1'))?.runId, h.first.runId);
+  assert.deepEqual(await h.store.readState(h.first.runId), before);
+  assert.equal(h.tip(h.mrs[0]!.source_branch), h.first.candidateSha);
+});
+
+async function deliverOther(h: Awaited<ReturnType<typeof policyFixture>>) {
+  const preview = await h.runCli('gitlab', 'next');
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).task.plan_key, 'OTHER');
+  const next = await h.deliver('gitlab', 'next', '--run');
+  assert.equal((await h.backend.deliveryOwner('2'))?.runId, next.runId);
+  assert.deepEqual(h.issues[1]!.labels, ['stage:ready-merge']);
+  assert.equal(parseIssueHandoffHeader(h.issues[1]!.description)?.passed_qa_sha, next.candidateSha);
+}
+
+test('stale design at first dispatch leaves no owner or reservation blocking the next issue', async t => {
+  const h = await policyFixture(t, { hotfix: false });
+  await h.approve();
+  await writeFile(join(h.repo, 'design.md'), '# Updated design');
+  h.git('add', 'design.md');
+  h.git(...gitAuthor, 'commit', '-qm', 'New design');
+  const writes = h.writes.length;
+  const rejectStale = async () => {
+    const rejected = await h.runCli('gitlab', 'next', '--run');
+    assert.equal(rejected.code, 1);
+    assert.match(rejected.stderr, /Design baseline is stale/i);
+    assert.equal(h.writes.length, writes);
+    assert.equal(await h.backend.deliveryOwner('1'), undefined);
+    assert.equal(await h.backend.deliveryOwner('2'), undefined);
+    const cursor = await h.store.readArtifact('gitlab-priority-queue', 'cursor.json');
+    assert.equal(JSON.parse(cursor ?? '{}').ticket ?? null, null);
+  };
+  await rejectStale();
+  h.issues[0]!.labels = ['stage:blocked'];
+  // Both issues use the same approved design.
+  await rejectStale();
+  h.git(...gitAuthor, 'revert', '--no-edit', 'HEAD');
+  await deliverOther(h);
+  assert.equal(await h.backend.deliveryOwner('1'), undefined);
+});
+
+test('cancelling paused rework lets the queue deliver the next issue without reclaiming the old one', async t => {
+  const h = await pausedRework(t, true);
+  const cancelled = await h.runCli('cancel', '--run', h.first.runId);
+  assert.equal(cancelled.code, 0, cancelled.stderr);
+  const writes = h.writes.length;
+  await deliverOther(h);
+  assert.ok(!h.writes.slice(writes).some(path => /^issues\/1(?:\/|$)/.test(path)));
+  assert.equal((await h.backend.deliveryOwner('1'))?.runId, h.first.runId);
+  assert.equal((await h.store.readState<DeliveryState>(h.first.runId))?.stage, 'Cancelled');
+  assert.equal(h.tip(h.mrs[0]!.source_branch), h.first.candidateSha);
+});
+
+for (const failure of ['before', 'after'] as const) {
+  test('hotfix resume keeps one handoff and MR after HTTP 503 ' + failure + ' comment storage', async t => {
+    const h = await policyFixture(t);
+    await h.approve();
+    h.production.failHandoff = failure;
+    const result = await h.runCli('gitlab', 'next', '--run');
+    assert.equal(result.code, 1);
+    const first = JSON.parse(result.stdout) as DeliveryState;
+    assert.equal(first.stage, 'Paused');
+    assert.match(first.reason!, /HTTP 503/);
+    assert.equal(h.mrs.length, 1);
+    const mr = h.mrs[0]!;
+    assert.equal(mr.target_branch, 'prod3');
+    assert.equal(h.tip(mr.source_branch), first.candidateSha);
+    const handoffs = () => h.notes.filter(note => note.issueIid === 2 && note.body.includes('kind=dev_handoff'));
+    const saved = failure === 'after' ? 1 : 0;
+    assert.equal(handoffs().length, saved);
+    const moved = failure === 'after' ? h.baseSha : h.integration;
+    h.set(mr.source_branch, moved);
+    const drift = await h.runCli('resume', '--run', first.runId);
+    assert.equal(drift.code, 1);
+    assert.equal(h.tip(mr.source_branch), moved);
+    assert.equal(handoffs().length, saved);
+    h.set(mr.source_branch, first.candidateSha);
+    const next = await h.deliver('resume', '--run', first.runId);
+    assert.equal(next.runId, first.runId);
+    assert.equal(next.candidateSha, first.candidateSha);
+    assert.equal(h.mrs.length, 1);
+    assert.equal(h.tip(mr.source_branch), first.candidateSha);
+    assert.equal(handoffs().length, 1);
+    assert.equal(h.mergeAttempts.length, 0);
+    assert.equal(h.tip('prod3'), h.baseSha);
+  });
+}
+
+test('hotfix approval with different-host QA rejects the whole plan before GitLab writes', async t => {
+  const h = await policyFixture(t, { requireDiffHost: true });
+  const result = await h.runCli('approve');
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /different.host|异机|跨主机|不同主机/i);
+  assert.deepEqual(h.writes, []);
+  assert.equal(h.tip('prod3'), h.baseSha);
+});
+
+test('hotfix status accepts the original timeout override and rejects a changed value', async t => {
+  const h = await policyFixture(t);
+  await h.approve();
+  const override = join(h.root, 'timeout.json');
+  await writeFile(override, JSON.stringify({ stage_timeout_ms: 900000 }));
+  const state = await h.deliver('run', 'delivery', '--plan-key', 'PATCH', '--override', override);
+  const writes = h.writes.length;
+  const status = async () => {
+    const result = await h.runCli('hotfix', 'status', '--run', state.runId, '--override', override);
+    assert.equal(result.code, 1, result.stderr);
+    return JSON.parse(result.stdout).stage;
+  };
+  assert.equal(await status(), 'awaiting_merge');
+  await writeFile(override, JSON.stringify({ stage_timeout_ms: 910000 }));
+  assert.equal(await status(), 'unverified');
+  const sha = state.candidateSha;
+  Object.assign(h.mrs[0]!, { state: 'merged', sha, merge_commit_sha: sha, merged_at: '2026-12-27T10:00:00Z' });
+  h.set('prod3', sha);
+  h.set('feature/test3', sha);
+  h.set('feature/test6', h.remote(...gitAuthor, 'commit-tree', h.integration + '^{tree}', '-p', h.integration, '-p', sha, '-m', 'sync'));
+  Object.assign(h.production, { deployed: sha, released: true });
+  Object.assign(h.issues[1]!, { state: 'closed', labels: ['stage:done'] });
+  const finish = () => h.runCli('hotfix', 'finalize', '--run', state.runId, '--deployed-sha', sha, '--override', override);
+  assert.notEqual((await finish()).code, 0);
+  await writeFile(override, JSON.stringify({ stage_timeout_ms: 900000 }));
+  const done = await finish();
+  assert.equal(done.code, 0, done.stderr);
+  assert.equal(JSON.parse(done.stdout).stage, 'Done');
+  assert.equal(h.writes.length, writes);
+});
+
+test('hotfix resume cannot recreate a missing issue owner after a lost handoff', async t => {
+  const h = await policyFixture(t);
+  await h.approve();
+  h.production.failHandoff = 'before';
+  const first = JSON.parse((await h.runCli('gitlab', 'next', '--run')).stdout);
+  assert.match(first.reason, /HTTP 503/);
+  const owner = h.backend.deliveryKey('2');
+  assert.equal((await h.backend.deliveryOwner('2'))?.runId, first.runId);
+  await rm(join(h.repo, '.agent-runtime', 'runs', owner, 'state.json'));
+  const count = h.writes.length;
+  const retry = await h.runCli('resume', '--run', first.runId);
+  assert.equal(retry.code, 1, retry.stdout);
+  assert.equal(await h.backend.deliveryOwner('2'), undefined);
+  assert.equal(h.writes.length, count);
+});
+
+test('hotfix pins both GitLab CI targets at approval and validates them again at dispatch', async t => {
+  const h = await policyFixture(t);
+  const { api_base_url, project_id, token_env } = h.gitlab;
+  const target = { kind: 'gitlab-ci', api_base_url, project_id, token_env, ref: 'verify', job_name: 'verify',
+    artifact_paths: [], known_commands: ['self', 'e2e'] };
+  const save = () => writeFile(h.configPath, JSON.stringify(h.cfg));
+  h.cfg.execution_targets.verify = target;
+  for (const name of ['dev', 'qa']) {
+    h.cfg.profiles[name].execution_target = 'verify';
+    await save();
+    const result = await h.runCli('approve');
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /expected_ref_sha/);
+    assert.deepEqual(h.writes, []);
+    h.cfg.profiles[name].execution_target = 'local';
+  }
+  h.cfg.profiles.dev.execution_target = 'verify';
+  h.cfg.execution_targets.verify = { ...target, expected_ref_sha: 'f'.repeat(40) };
+  await save();
+  await h.approve();
+  const writes = h.writes.length;
+  h.cfg.execution_targets.verify = target;
+  await save();
+  const rejected = await h.runCli('gitlab', 'next', '--run');
+  assert.equal(rejected.code, 1);
+  assert.match(rejected.stderr, /expected_ref_sha/);
+  assert.equal(h.writes.length, writes);
+  assert.equal(h.mrs.length, 0);
+});
+
+test('static review blocker with a missing supplement reference preserves the sealed failure and requests rework', async t => {
+  const h = await policyFixture(t, { hotfix: false, quick: false, queue: false });
+  h.cfg.auto_fix = false;
+  await writeFile(h.configPath, JSON.stringify(h.cfg));
+  await h.approve();
+  const script = (await readFile(h.script,'utf8')).replace('const ok = !conflict && proof.exit_code === 0;', 'const ok = false;')
+    .replace('producer: proof.producer, evidence_ref: proof.evidence_ref', "producer: 'qa_supplement', evidence_ref: null");
+  await writeFile(h.script, script);
+  const result = await h.runCli('gitlab', 'next', '--run');
+  const state = JSON.parse(result.stdout);
+  assert.equal(state.stage, 'Paused');
+  const report = JSON.parse((await h.store.readArtifact(state.runId, 'result.json'))!);
+  assert.equal(report.status, 'failed');
+  assert.equal(report.failure_kind, 'product_defect');
+  assert.equal(report.summary, 'App output is broken.');
+  assert.equal(report.acceptance[0].status, 'not_run');
+  assert.equal(report.acceptance[0].executed, false);
+  assert.equal(report.acceptance[0].evidence_ref, null);
+  assert.equal(report.tested_commit, state.candidateSha);
+  assert.ok(await h.store.readArtifact(state.runId, 'result-seal.json'));
+  assert.match((await h.store.readArtifact(state.runId, 'transcript.jsonl'))!, /QA review blocker retained/);
+  assert.deepEqual(h.issues[0]!.labels, ['stage:rework']);
+  assert.equal(state.passedQaSha, undefined);
+});
+
+test('quick-only rework validates the design before claiming and keeps the standard checks', async t => {
+  const h = await policyFixture(t, { hotfix: false, queue: false });
+  h.cfg.execution_targets.local.commands.full = { binary_path: process.execPath, args: ['--version'] };
+  await writeFile(h.configPath, JSON.stringify(h.cfg));
+  await writeFile(join(h.repo, '.workflow', 'project.yaml'), JSON.stringify({
+    delivery_policy: { quick_fix: { enabled: true, standard_checks: ['full'] } },
+  }));
+  await h.approve();
+  h.issues[0]!.labels = ['stage:rework'];
+  h.issues[1]!.labels = ['stage:blocked'];
+  await writeFile(join(h.repo, 'design.md'), '# Stale design');
+  h.git('add', 'design.md');
+  h.git(...gitAuthor, 'commit', '-qm', 'New design');
+  const start = await h.runCli('gitlab', 'next', '--run');
+  assert.match(start.stderr, /Design baseline is stale/i);
+  assert.equal(await h.backend.deliveryOwner('1'), undefined);
+  h.git(...gitAuthor, 'revert', '--no-edit', 'HEAD');
+  const state = await h.deliver('gitlab', 'next', '--run');
+  const selected = JSON.parse((await h.store.readArtifact(state.runId, 'check-selection.json'))!);
+  assert.equal(selected.mode, 'standard');
+  assert.ok(selected.checks.includes('full'));
 });

@@ -68,9 +68,9 @@ export function sensitiveFields(task: TaskSpec): string[] {
 }
 
 /** Classify effort only. The caller retains all original gates, checks, QA and repair limits. */
-export function quickDecision(task: TaskSpec, policy: QuickFixPolicy | undefined, actual?: Actual): Decision {
+export function quickDecision(task: TaskSpec, policy: (QuickFixPolicy & { forceStandard?: boolean }) | undefined, actual?: Actual): Decision {
   if (!policy?.enabled) return { mode: 'standard', reasons: ['disabled'], checks: [] };
-  const reasons: string[] = [];
+  const reasons: string[] = policy.forceStandard ? ['follow-up'] : [];
   const paths = [...new Set([...task.write_paths, ...(actual?.paths ?? [])])];
   const checks = new Set<string>();
   for (const [rule, commands] of Object.entries(policy.checks_by_path ?? {})) {

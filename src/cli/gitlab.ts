@@ -38,7 +38,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
     if (!values.run) {
       const { gitlab, priorityQueue } = await loadTaskBackendConfig(opts);
       if (!gitlab) throw new Error('GitLab configuration is required in .workflow/project.yaml (or external project binding)');
-      const backend = new GitLabTaskBackend(repo, gitlab, await loadTriggerActors(opts));
+      const backend = new GitLabTaskBackend(repo, gitlab, await loadTriggerActors(opts), { priority_queue: priorityQueue });
       console.log(JSON.stringify(await backend.nextBoardTask({ role, preferHotfix: priorityQueue }) ?? null, null, 2));
       return 0;
     }
@@ -109,7 +109,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
     };
     return withPriorityQueue({
       repo, role, dispatcherHost: dispatch.authorityHost, scope: { dispatch, policy },
-      backend: new GitLabTaskBackend(repo, dispatch.gitlab, dispatch.actors),
+      backend: new GitLabTaskBackend(repo, dispatch.gitlab, dispatch.actors, policy),
       checkScope,
       async prepare(next) {
         const loaded = await loadConfig({ ...opts, planKey: next.task.plan_key });

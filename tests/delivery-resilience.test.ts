@@ -389,3 +389,32 @@ async function assertDraftCleared(f: Awaited<ReturnType<typeof fixture>>, runId:
   await assert.rejects(git(f.repo, ['rev-parse', '--verify', draftRef(runId)]));
   assert.deepEqual(JSON.parse((await f.store.readArtifact(runId, 'orca-draft.json')) ?? '{}'), {});
 }
+
+test('a failed static review stays failed without claiming a supplement or normalizing any passing evidence', async () => {
+  const { validateContract } = await import('../dist/contracts/validator.js');
+  const identity = { actual_runtime: 'qa', actual_model: 'fixture' };
+  const finding = { ...identity, runner_host: 'local', acceptance_id: 'AC-1', executed: true,
+    status: 'failed', producer: 'qa_supplement', evidence_ref: null };
+  const report = { ...verdict, ...identity, actual_host: 'local', status: 'failed', failure_kind: 'product_defect',
+    summary: 'AC-1 src/app.ts:9 breaks on an empty string.', acceptance: [finding] };
+  assert.throws(() => validateContract('result', report), /evidence_ref/);
+  const corrected = normalizeQaReportIdentity(report, expected);
+  assert.deepEqual(corrected.body, { ...report, acceptance: [{ ...finding, executed: false, status: 'not_run' }] });
+  assert.equal(corrected.notes.length, 1);
+  validateContract('result', corrected.body);
+  assert.equal(finding.executed, true);
+  for (const invalid of [
+    { ...report, status: 'passed', failure_kind: undefined },
+    { ...report, summary: '' }, { ...report, unexpected: 'data' },
+    { ...report, acceptance: [finding, finding] }, { ...report, build_id: 'other' },
+    ...[{ producer: 'ci_fixed' }, { status: 'passed' }, { acceptance_id: 'unknown' }, { evidence_ref: 'invented' }]
+      .map(patch => ({ ...report, acceptance: [{ ...finding, ...patch }] })),
+  ]) assert.deepEqual(normalizeQaReportIdentity(invalid, expected), { body: invalid, notes: [] });
+  for (const receipts of [[], [receipt, receipt], [{ ...receipt, exit_code: 1 }], [receipt, { ...receipt, producer: 'qa_supplement' }]]) {
+    assert.deepEqual(normalizeQaReportIdentity(report, { ...expected, receipts }), { body: report, notes: [] });
+  }
+  for (const patch of [{ tested_commit: candidateSha.slice(0, 9) }, { request_id: requestId.slice(1) }]) {
+    const output = normalizeQaReportIdentity({ ...report, ...patch }, expected);
+    assert.throws(() => validateContract('result', output.body), /evidence_ref/);
+  }
+});

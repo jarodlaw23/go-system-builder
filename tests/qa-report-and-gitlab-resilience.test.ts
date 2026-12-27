@@ -362,6 +362,8 @@ test('QA prompt retains hard receipt checks and the tight envelope keeps the red
   assert.match(qa.directives.instructions, /Do not open summary by restating agreement among candidate_sha, build_id, and expected_ref_sha/);
   assert.match(qa.directives.instructions, /① 阻断缺陷.*→ ② 覆盖缺口与人工实测项 → ③ 结论/);
   assert.match(qa.directives.instructions, /single raw JSON object/);
+  assert.match(qa.directives.instructions, /fail overall even if checks pass.*Never invent qa_supplement/);
+  assert.ok(Buffer.byteLength(JSON.stringify(qa)) <= 65_536);
   assert.match(qa.directives.instructions, /unexecuted AC use skipped or not_run and a null evidence_ref/);
   const fix = prompts.find(p => p.stage === 'fix');
   assert.ok(Buffer.byteLength(JSON.stringify(fix)) <= 65_536);
