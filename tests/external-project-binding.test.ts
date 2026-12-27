@@ -9,7 +9,7 @@ import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const cli = fileURLToPath(new URL('../dist/cli/index.js', import.meta.url));
-const version = 'fw-v0.5.8';
+const version = 'fw-v0.5.9';
 const fakeKey = 'local-fixture-value-123';
 const projectYaml = `# Preserve this comment
 dev:

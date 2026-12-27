@@ -19,3 +19,11 @@ HKBCS Bot 反馈已合回的修复比父单多一项已通过的桌面检查。�
 - 2026-12-27，Node v22.22.2、darwin/x64。命令为 npm run build，隔离 HOME 中 node --experimental-strip-types --test --test-concurrency=3 覆盖 npm test 的全部测试文件。最终 425 项，424 通过、0 失败、1 跳过。跳过真实 Codex 和 Claude File-Out 冒烟，未另派模型开发或验收。测试输出在本机 output/fw0508/release.tap。
 - 使用独立 npm 安装目录、临时 Git 裸仓、模拟 GitLab 及测试运行时验证 0.5.7 到 0.5.8 的两条交接。旧版漏掉的修复专项能生成新的本次回执，原单开发返修能在发布断线后对账并在原 MR 完成。两项均通过，见本机 output/fw0508/migration.tap。已用临时安装目录验证升级、退回旧包、再升级和安装文件内容。
 - 框架交付包为 output/releases/agent-workflow-0.5.8.tgz。旧包 output/releases/agent-workflow-0.5.7.tgz 仅供不使用新交接记录时回退。业务侧的真实 GitLab 和 MiniMax 验收由项目 Bot 独占执行，以上测试不代替业务验收。
+
+## 0.5.9 原工单返修兼容修正
+
+2026-12-27，0.5.8 原单返修在真实已接管的 Issue 上未能通过只读预检。沿用本计划授权和原审批，不改命令、角色、权限、额度及业务工作流。修正发布器，让原文和接管标记一起输出，当前验收勾选不得覆盖历史或原文。原格式校验和防重复发布继续有效，不改写任何旧工单或运行记录来迁就错误。普通工单仍按原格式处理，已预留发布的正文摘要不得无故变化。回归需覆盖真实接管入口到返修、响应丢失恢复和再验收。使用原两份申请仅做只读预检，预检通过后由 HKBCS Bot 独占执行。保留 0.5.8 回退包，不推框架远端。
+
+- 已定位到返修发布器自行拼接原文，绕过统一格式化函数对接管标志的写入。修正后由同一函数生成标志、当前任务、历史和原文，拒绝接管状态改变或发送时会变形的内容。仅更新本轮的验收勾选。
+- 2026-12-27 本机 Node v22.22.2 运行 npm run build，并在隔离 HOME 下以 --test-concurrency=4 覆盖 npm test 全部文件。最终共 427 项，426 通过、0 失败、1 跳过（真实 Codex 与 Claude File-Out）。记录在 output/fw0509/release.tap。
+- 两个已安装版本在同一临时 Git 仓和模拟 GitLab 上先复现旧错误，再验证升级后返修、丢失响应恢复与换 QA，见 output/fw0509/migration.tap。两张真实申请只读预检通过，针对其内存副本模拟发布和恢复，原始需求与历史保持完整，见 output/fw0509/check-original.log。未将副本测试计为业务验收。已在隔离安装目录验证回退到 0.5.8 和再次升级，保留 output/releases/agent-workflow-0.5.8.tgz。

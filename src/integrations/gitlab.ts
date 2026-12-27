@@ -218,6 +218,7 @@ function managedSection(original: string, name: string, content: string): string
 const start = '<!-- workflow-handoff:start -->', end = '<!-- workflow-handoff:end -->';
 const specPrefix = '<!-- workflow-handoff-spec:', specSuffix = '-->';
 const originalMarker = '<!-- agent-workflow:original -->';
+const historyHeading = '<details><summary>返修前的任务记录（仅供查阅）</summary>';
 const unsafeIssueText = (text: string) => text.includes(REDACTED) || /^\s*\/[a-z]/imu.test(text);
 type Issue = {
   iid: number; title?: string; description: string | null; labels: string[]; updated_at: string;
@@ -441,7 +442,7 @@ function buildFrontmatterObject(
 
 function formatIssueDescription(
   task: TaskSpec, approval: DesignApproval, routing: GitLabRouting, config: Pick<GitLabConfig, 'base_branch' | 'target_branch' | 'post_merge_stage'>,
-  options?: { environmentSummary?: string; passedAcceptanceIds?: readonly string[] }, original?: string,
+  options?: { environmentSummary?: string; passedAcceptanceIds?: readonly string[] }, original?: string, history?: string,
 ): string {
   const fm = buildFrontmatterObject(task, approval, routing, config);
   if (original !== undefined) fm.adopted = true;
@@ -471,8 +472,9 @@ function formatIssueDescription(
     '## 验收条件（Given / When / Then / Evidence）',
     ...(acLines.length ? acLines : ['- [ ] 按任务目标完成开发与独立验收']),
   ].join('\n');
+  const archive = history ? `\n\n${historyHeading}\n\n${history}\n\n</details>` : '';
   const tail = original === undefined ? '' : `\n\n${originalMarker}${original}`;
-  return `---\n${yaml.stringify(fm)}---\n${body}${tail}`;
+  return `---\n${yaml.stringify(fm)}---\n${body}${archive}${tail}`;
 }
 
 function updateAcceptanceCheckboxes(body: string, passedIds: readonly string[]): string {
@@ -547,15 +549,16 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     const history = (item.format === 'legacy' ? managed!.slice(managed!.indexOf(end) + end.length)
       : managed!.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '')
         .replace(/^<!--\s*workflow-handoff-spec:\s*[A-Za-z0-9_-]+\s*-->/m, '')).trim();
-    const archive = history ? '\n\n<details><summary>返修前的任务记录（仅供查阅）</summary>\n\n' + history + '\n\n</details>' : '';
     const routing = { ...item.routing, request_id: run, candidate_sha: landed,
       last_test_host: undefined, last_test_model: undefined, passed_qa_sha: undefined };
-    const description = formatIssueDescription(task, item.approval, routing, this.config, { environmentSummary }) + archive +
-      (original === undefined ? '' : '\n\n' + originalMarker + original);
+    // Let the same formatter emit both the adopted flag and the original text.
+    const description = formatIssueDescription(task, item.approval, routing, this.config, { environmentSummary }, original, history);
     const decoded = handoff({ ...item.issue, description });
-    if (!isDeepStrictEqual(decoded?.task, task) || decoded?.routing.request_id !== run ||
+    if (decoded?.adopted !== item.adopted || !isDeepStrictEqual(decoded?.task, task) || decoded?.routing.request_id !== run ||
         decoded.routing.candidate_sha !== landed || this.redact(JSON.stringify(task)) !== JSON.stringify(task) ||
-        unsafeIssueText(description) || description.length > 1_000_000) throw new Error('Unsafe or invalid rework assignment');
+        unsafeIssueText(description) || description.length > 1_000_000 || this.redact(description) !== description) {
+      throw new Error('Unsafe or invalid rework assignment');
+    }
     return { description, publication: { before: issueRevision(current), after: issueRevision(description), stage: item.stage } };
   }
 
@@ -1143,7 +1146,8 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         if (this.redact(header) !== header || header.includes(start) || header.includes(end)) throw new Error('Sensitive issue handoff');
         let tail = current.description!.slice(fmMatch ? fmMatch[0].length : 0);
         if (resolved.passedAcceptanceIds !== undefined) {
-          const boundary = item.adopted ? tail.indexOf(originalMarker) : tail.length;
+          const history = tail.indexOf(historyHeading);
+          const boundary = Math.min(history < 0 ? tail.length : history, item.adopted ? tail.indexOf(originalMarker) : tail.length);
           tail = updateAcceptanceCheckboxes(tail.slice(0, boundary), resolved.passedAcceptanceIds) + tail.slice(boundary);
         }
         description = `---\n${header}---\n${tail}`;

@@ -1934,7 +1934,9 @@ test('linked repair merges only into its direct parent, then verifies each new h
   assert.equal((await h.runCli('approve','--merge','--run',newParent.runId)).code, 0);
 });
 
-test('authorized rework starts at the landed tree, preserves the original gate, and survives a lost publication response', async t => {
+for (const adopted of [false, true]) test(
+  'authorized rework starts at the landed tree, preserves the original gate, and survives a lost publication response' +
+  (adopted ? ' on an adopted issue' : ''), async t => {
   const linked = { mergeCommit: true, pushDenied: false, lostApproval: false, emptyList: false };
   const h = await harness(t, { linked });
   const backend = new GitLabTaskBackend(h.repo, h.gitlab);
@@ -1947,12 +1949,20 @@ test('authorized rework starts at the landed tree, preserves the original gate, 
       writeFileSync('src/extra.txt','ok reworked');
     } else writeFileSync('src/app.txt', prompt.task.plan_key === 'LEAF' ? 'ok child' : 'bad');
   `).replace("emit(JSON.stringify(out));", "if (prompt.task.acceptance.length === 2) out.acceptance.push({...out.acceptance[0], acceptance_id:'AC-2'}); emit(JSON.stringify(out));"));
+  const original = '会议需求\n- [ ] **AC-1**：人工核对\n- [x] **AC-2**：已确认';
   const deliver = async (key: string, parent?: DeliveryState) => {
-    await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [{
+    const approval = { designRef: 'design.md', specRevision: h.baseSha };
+    const plan = [{
       plan_key: key, title: key, depth: parent ? 'bug_fix' : 'feature', risks: [], depends_on: [],
       write_paths: ['src/app.txt'], forbidden_paths: ['deploy/'],
       acceptance: [{ id: 'AC-1', description: 'Check app output', required: true }],
-    }]);
+    }];
+    if (adopted && !parent) {
+      h.issues.push({ iid: 1, title: 'Existing parent', description: original, state: 'opened',
+        labels: ['stage:backlog', 'meeting'], updated_at: '2026-12-09T07:00:00.000Z', web_url: 'http://127.0.0.1/team/demo/-/issues/1' });
+      const preview = await backend.approveIssue(approval, plan, { iid: '1' });
+      await backend.approveIssue(approval, plan, { iid: '1', digest: preview.issue_digest });
+    } else await backend.syncPlanByKey(approval, plan);
     const target = h.mrs.at(-1)?.source_branch ?? h.gitlab.target_branch;
     await writeFile(join(h.repo, '.workflow', 'delivery.json'), JSON.stringify({
       planKey: key, developProfile: 'dev', testProfile: 'qa', baseBranch: target, targetBranch: target,
@@ -1994,6 +2004,9 @@ test('authorized rework starts at the landed tree, preserves the original gate, 
     return JSON.parse(r.stdout).confirm_rework;
   };
   h.issues[0]!.description += '\n\nHuman clarification: preserve customer input';
+  const marker = '<!-- agent-workflow:original -->';
+  const priorText = h.issues[0]!.description.split(marker)[1];
+  if (adopted) assert.ok(priorText?.includes(original));
   linked.emptyList = true;
   const store = new FileStateStore(h.repo);
   const old = (await store.readArtifact(parent.runId, 'delivery-input.json'))!;
@@ -2060,6 +2073,14 @@ test('authorized rework starts at the landed tree, preserves the original gate, 
   assert.equal(checked.candidateSha, next.candidateSha);
   assert.equal(h.mrs.length,2);
   assert.equal((await h.runCli('approve','--merge','--run',checked.runId)).code,0);
+  const finalIssue = h.issues[0]!;
+  assert.equal(finalIssue.description.split(marker).length, adopted ? 2 : 1);
+  assert.equal(finalIssue.description.split(marker)[1], priorText);
+  assert.equal(updated?.adopted === true, adopted);
+  if (adopted) {
+    assert.equal(finalIssue.title, 'Existing parent');
+    assert.ok(finalIssue.labels.includes('meeting'));
+  }
 });
 
 test('a rework push cannot overwrite drift, rewind or resurrect a deleted branch', async t => {

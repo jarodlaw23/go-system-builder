@@ -198,6 +198,44 @@ test('GitLab keeps explicit empty forbidden_paths through adoption and ordinary 
   assert.deepEqual(calls.filter(call => call.method !== 'GET').map(call => call.method), ['PUT', 'POST']);
 });
 
+test('rework of an adopted issue keeps one original, freezes history and preserves the approval on replay', async t => {
+  const { approval, task, issues, calls, backend } = await fixture(t);
+  const issue = meeting(), plan = task('receipt.rework');
+  issue.description += '客户原话 $& $1\n';
+  const original = issue.description;
+  issues.push(issue);
+  const preview = await backend.approveIssue(approval, [plan], { iid: '41' });
+  await backend.approveIssue(approval, [plan], { iid: '41', digest: preview.issue_digest });
+  await backend.setStage('41', 'stage:blocked');
+  const item = await backend.readRepairIssue('41');
+  const revised = { ...item.task, description: 'Save draft without overwriting existing details' };
+  const run = 'rework-parent', sha = approval.specRevision;
+  const mark = '<!-- agent-workflow:original -->';
+  const count = calls.length;
+  const draft = backend.reworkPublication(item, revised, run, sha, 'local');
+  assert.equal(calls.length, count);
+  assert.equal(draft.description.split(mark).length, 2);
+  assert.match(draft.description, /^adopted: true$/m);
+  assert.ok(draft.description.endsWith(mark + '\n## 原始需求\n' + original));
+  const publish = () => backend.publishRework('41', item.task, revised, approval, draft.publication, run, sha, 'local');
+  await publish();
+  await publish();
+  assert.equal(calls.slice(count).filter(c => c.method === 'PUT').length, 1);
+  const updated = await backend.readRepairIssue('41');
+  assert.equal(updated.adopted, true);
+  assert.deepEqual(updated.task, revised);
+  assert.deepEqual(updated.approval, approval);
+  await backend.updateHandoffRouting('41', { passed_qa_sha: sha }, { passedAcceptanceIds: ['AC-1'] });
+  const [current, past] = issue.description.split('<details>');
+  assert.match(current, /- \[x\] \*\*AC-1\*\*/);
+  assert.equal(past, draft.description.split('<details>')[1]);
+  assert.ok(issue.description.endsWith(mark + '\n## 原始需求\n' + original));
+  assert.equal(issue.title, meeting().title);
+  assert.ok(issue.labels.includes('客户反馈'));
+  issue.description = issue.description.replace(/^adopted: true$/m, '');
+  await assert.rejects(backend.readRepairIssue('41'), /Invalid GitLab issue handoff/);
+});
+
 test('adoption rejects stale content, wrong identity, unsafe state and conflicts before publication', async t => {
   const { approval, task, issues, calls, backend } = await fixture(t);
   const plan = task('receipt.meeting');
