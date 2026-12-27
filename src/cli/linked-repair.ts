@@ -5,6 +5,7 @@ import { assertDesignUnchanged, checkStaticDelta } from '../engine/gates.js';
 import { isSafeId, readLeaseOwner, withLease, type Lease } from '../engine/lease.js';
 import { checkRepairEvidence, type DeliveryInput } from '../engine/runner-delivery.js';
 import { validateRecipeTargetCommands, validateRecipeTaskCoverage } from '../engine/recipe-checks.js';
+import { assertNoPremerge, premergeName } from '../engine/store.js';
 import { transition } from '../engine/state-machine.js';
 import { assertDescendant, assertSafeBranchName, git, gitNetwork, isProtectedBranch, isSha, resolveCommit } from '../integrations/git.js';
 import { gitlabId, GitLabClient, GitLabTaskBackend } from '../integrations/gitlab.js';
@@ -36,7 +37,7 @@ function confirmation(pair: Pair, actor: string, time: number) {
 }
 
 async function binding(repo: string, backend: GitLabTaskBackend, run: Original, main: string, child: boolean, landed: boolean,
-  pending?: Journal) {
+  pending?: Pick<Journal, 'landed' | 'next'>, premerge = false) {
   const { state, saved: { recipe: r } } = run;
   const { gitlabIssue: issue, mrIid: mr, workBranch: source, targetBranch: target, baseSha: base } = r;
   requireMatch(issue && mr && source && target && base && state.requestId && state.specRevision &&
@@ -57,7 +58,14 @@ async function binding(repo: string, backend: GitLabTaskBackend, run: Original, 
     (amended || (isDeepStrictEqual(item.task, manifest.task) && route.candidate_sha === state.candidateSha &&
       (!route.request_id || [state.runId, state.requestId, state.retryFromRequestId].includes(route.request_id)))),
     '任务审批、请求、分支或候选交接已变更。');
-  if (child) {
+  if (premerge) {
+    requireMatch(state.stage === 'AwaitingMerge' && state.history.at(-1) === state.stage &&
+      state.qa === 'passed' && state.passedQaSha === state.candidateSha && target === main &&
+      isDeepStrictEqual(item.task, manifest.task) && (amended
+        ? item.stage === 'stage:rework' && !route.passed_qa_sha
+        : item.stage === 'stage:ready-merge' && route.passed_qa_sha === state.candidateSha),
+      '仅可返修当前独立 QA 已通过、等待合并的根开发单。');
+  } else if (child) {
     requireMatch(item.task.depth === 'bug_fix' && !item.task.depends_on.length &&
       (item.stage === 'stage:ready-merge' || (landed && item.stage === 'stage:repair-landed')) &&
       (state.stage === 'AwaitingMerge' || (landed && state.stage === 'Done')) &&
@@ -148,6 +156,7 @@ async function inspect(opts: Options, parentId: string, childId: string) {
   requireMatch(config?.target_branch, '需要已登记目标分支的 GitLab 项目。');
   const backend = new GitLabTaskBackend(repo, config, authority.explicitTriggerUsers);
   const child = await readReverifyRun(repo, childId), parent = await readReverifyRun(repo, parentId);
+  await assertNoPremerge(child.store, childId);
   const journal = await readJournal(child);
   const snapshot = await loadConfig({ ...opts, runId: childId });
   requireMatch(snapshot.config_hash === child.saved.configHash,
@@ -323,7 +332,7 @@ async function reworkTask(repo: string, head: string, manifest: Inspection['mani
 
 const hash = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 
-async function priorBudget(parent: Original) {
+async function priorBudget(parent: Original, premerge: boolean) {
   const counters = { productFixes: 0, testFixes: 0, selfFixes: 0 };
   const seen = new Set<string>();
   let state = parent.state;
@@ -340,20 +349,77 @@ async function priorBudget(parent: Original) {
       '无法确认原始返修次数。');
     state = prior;
   }
+  if (premerge) requireMatch(state.history.includes('Developing'),
+    '未找到原开发运行，不能把只读验收转换为开发。');
   requireMatch(counters.productFixes < 2 && counters.productFixes + counters.testFixes + counters.selfFixes < 3,
     '已用尽原单返修次数。');
   return counters;
 }
 
-export async function reworkParent(opts: Options, parentId: string, childId: string, file: string, token?: string) {
+type Premerge = { parent: string; landed: string; actor: string; next?: Journal['next'] };
+
+async function readPremerge(parent: Original) {
+  const { state, store } = parent;
+  const raw = await store.readArtifact(state.runId, premergeName);
+  if (raw === undefined) return;
+  const record = JSON.parse(raw) as Premerge;
+  requireMatch(record?.parent === state.runId && record.landed === state.candidateSha && record.actor &&
+    record.next?.rework?.publication?.afterStage === 'stage:rework' &&
+    record.next.run !== state.runId && isSafeId(record.next.run) && record.next.request === record.next.run,
+    '合并前返修记录损坏，请核对原调度端。');
+  return record;
+}
+
+async function inspectPremerge(opts: Options, parentId: string, request: unknown) {
   const repo = opts.projectRoot;
-  requireMatch(isSafeId(parentId) && isSafeId(childId) && parentId !== childId, '需要两个不同的运行。');
-  const child = await readReverifyRun(repo, childId);
-  const prior = await readJournal(child);
-  requireMatch(prior?.landed && prior.pair.parent.run === parentId && (!prior.next || prior.next.rework),
-    '需要尚未启动复验的原单及已确认的合回记录。');
-  if (prior.next) {
-    const existing = await child.store.readState<{ stage: string }>(prior.next.run);
+  const parent = await readReverifyRun(repo, parentId);
+  const authority = await reverifyAuthority(opts);
+  const config = authority.config.gitlab;
+  requireMatch(config?.target_branch, '需要 GitLab 开发根单。');
+  const backend = new GitLabTaskBackend(repo, config, authority.explicitTriggerUsers);
+  const reason = (request as { reason?: unknown })?.reason;
+  requireMatch(typeof reason === 'string' && reason.trim() && reason.length <= 6000 &&
+    Object.keys(request as object).length === 1 && backend.redact(reason) === reason,
+    '合并前返修只接受不含凭据的 reason，不能修改原批准范围。');
+  const pending = await readPremerge(parent);
+  const snapshot = await loadConfig({ ...opts, runId: parentId });
+  requireMatch(snapshot.config_hash === parent.saved.configHash, '原配置已变化，请先对当前候选重新验收。');
+  const auth = await authorizeReverify(repo, parent, authority, snapshot.config);
+  requireMatch(auth.allowed && auth.actor && (!pending || pending.actor === auth.actor),
+    auth.diagnostic ?? '请使用原预留返修的授权账号。');
+  const actor = auth.actor;
+  const { ref, item, manifest } = await binding(repo, backend, parent, config.target_branch, false, false, pending, true);
+  const owner = await backend.deliveryOwner(ref.issue);
+  requireMatch(owner && (owner.runId === parentId || owner.runId === pending?.next?.run), '原单已有其他交接。');
+  const pin = await checkCi(snapshot, parent.saved.recipe.testProfile);
+  const seal = await checkRepairEvidence(repo, parent.store, parent.state, manifest, pin);
+  const project = await backend.request<{id:number; default_branch:string}>('');
+  requireMatch(Number.isSafeInteger(project.id) && project.id > 0 && project.default_branch &&
+    project.default_branch !== ref.source, '禁止返修项目默认分支。');
+  const pair = { project: project.id, parent: ref, config: snapshot.config_hash, seal };
+  const journal: Premerge = pending ?? { parent: parentId, landed: ref.candidate, actor };
+  return { parent, backend, authority, actor, pair, journal, landing: { sha: ref.candidate },
+    item, manifest, childChecks: [], premergeReason: reason.trim() };
+}
+
+async function inspectLanded(opts: Options, parentId: string, childId: string) {
+  const info = await inspect(opts, parentId, childId);
+  const { journal, actor, landing, item, authority, pair } = info;
+  requireMatch(journal?.landed && landing && journal.actor === actor && info.child.state.stage === 'Done' &&
+    (!journal.next || journal.next.rework) && pair.parent.target === authority.config.gitlab?.target_branch &&
+    ['stage:blocked', 'stage:rework'].includes(item.stage), '只允许原合回操作者对待返修的根开发单发起一次返修。');
+  return { ...info, journal, landing };
+}
+
+export async function reworkParent(opts: Options, parentId: string, childId: string | undefined, file: string, token?: string) {
+  const repo = opts.projectRoot;
+  requireMatch(isSafeId(parentId) && (childId === undefined || (isSafeId(childId) && parentId !== childId)), '运行 ID 无效。');
+  const source = await readReverifyRun(repo, childId ?? parentId);
+  const prior = childId ? await readJournal(source) : await readPremerge(source);
+  if (childId) requireMatch(prior?.landed && 'pair' in prior && prior.pair.parent.run === parentId &&
+    (!prior.next || prior.next.rework), '需要尚未启动复验的原单及已确认的合回记录。');
+  if (prior?.next) {
+    const existing = await source.store.readState<{ stage: string }>(prior.next.run);
     if (existing) {
       console.log(JSON.stringify({ runId: prior.next.run, stage: existing.stage, already_started: true }));
       return ['Done', 'AwaitingMerge'].includes(existing.stage) ? 0 : 1;
@@ -361,15 +427,13 @@ export async function reworkParent(opts: Options, parentId: string, childId: str
   }
   const request = await readData(file);
   const prepare = async () => {
-    const info = await inspect(opts, parentId, childId);
+    const info = childId ? await inspectLanded(opts, parentId, childId) : await inspectPremerge(opts, parentId, request);
     const { pair, actor, journal, landing, item, manifest, backend, authority, parent } = info;
     const p = pair.parent;
-    requireMatch(journal?.landed && landing && journal.actor === actor && info.child.state.stage === 'Done' &&
-      (!journal.next || journal.next.rework) && p.target === authority.config.gitlab?.target_branch &&
-      ['stage:blocked', 'stage:rework'].includes(item.stage), '只允许原合回操作者对待返修的根开发单发起一次返修。');
-    await backend.checkReworkBranch(p.mr, p.source, p.target, landing.sha);
-    const budget = await priorBudget(parent);
-    const task = await reworkTask(repo, landing.sha, manifest, request);
+    const mr = await backend.checkReworkBranch(p.mr, p.source, p.target, landing.sha);
+    requireMatch(mr.source_project_id === pair.project, 'MR 不属于原项目。');
+    const budget = await priorBudget(parent, !childId);
+    const task = childId ? await reworkTask(repo, landing.sha, manifest, request) : manifest.task;
     const effective = await loadConfig({ ...opts, planKey: p.plan });
     const { config, config_hash } = effective;
     const auth = await authorizeReverify(repo, parent, authority, config);
@@ -380,16 +444,20 @@ export async function reworkParent(opts: Options, parentId: string, childId: str
       '必须沿用调度端已批准的开发与修复角色。');
     validateReverifyQa(config, selected.testProfile);
     await checkCi(effective, selected.testProfile);
-    const hosts = [...new Set([parent.state.developer!.actual_host, info.child.state.developer!.actual_host,
-      ...(parent.saved.recipe.repairHosts ?? []), ...(child.saved.recipe.repairHosts ?? [])])];
+    const child = 'child' in info ? info.child : undefined;
+    const hosts = [...new Set([parent.state.developer!.actual_host, ...(child ? [child.state.developer!.actual_host] : []),
+      ...(parent.saved.recipe.repairHosts ?? []), ...(child?.saved.recipe.repairHosts ?? [])])];
     for (const host of hosts) assertIndependentQaHost(config, host);
     const fixed = [...new Set([...(manifest.fixedCheckCommands ?? []), ...(selected.fixedCheckCommands ?? []), ...info.childChecks])];
     const recipe = { ...selected, gitlabIssue: p.issue, mrIid: p.mr, baseSha: p.base, baseBranch: p.target,
       targetBranch: p.target, finalTargetBranch: p.target, workBranch: p.source, repairHosts: hosts, reworkOrigin: parentId,
+      ...('premergeReason' in info && { premergeReason: info.premergeReason }),
       allowedFiles: manifest.allowedFiles ? [...manifest.allowedFiles] : undefined,
       selfCheckCommand: manifest.selfCheckCommand, fixedCheckCommands: fixed,
       supplementCommands: [...new Set([...manifest.supplementCommands, ...selected.supplementCommands])].filter(id => !fixed.includes(id)) };
     const qaTarget = config.execution_targets[config.profiles[recipe.testProfile]!.execution_target]!;
+    if (!childId) requireMatch(isDeepStrictEqual(qaTarget.build_checks, manifest.buildChecks),
+      '原单按路径触发的构建检查已变化。');
     validateRecipeTargetCommands(recipe, config.execution_targets[config.profiles[recipe.developProfile]!.execution_target]!, qaTarget);
     validateRecipeTaskCoverage(recipe, task, qaTarget);
     const summary = formatTopologySummary(config, recipe.developProfile, recipe.testProfile);
@@ -404,8 +472,10 @@ export async function reworkParent(opts: Options, parentId: string, childId: str
     return { ...info, journal, landing, task, effective, recipe, ticket, summary, budget };
   };
   const first = await prepare();
-  const ids = [parentId, childId].sort();
-  const deliveryIds = [first.pair.parent.issue, first.pair.child.issue].map(id => first.backend.deliveryKey(id)).sort();
+  const ids = childId ? [parentId, childId].sort() : [parentId];
+  const issues = [first.pair.parent.issue];
+  if ('child' in first.pair) issues.push(first.pair.child.issue);
+  const deliveryIds = issues.map(id => first.backend.deliveryKey(id)).sort();
   const confirm = (time: number) => time + '-' + hash([first.ticket.rework.authorization, time]);
   if (token === undefined) {
     for (const id of [...ids, ...deliveryIds]) requireMatch((await readLeaseOwner(repo, id)).status === 'none', '仍有任务持锁。');
@@ -426,8 +496,9 @@ export async function reworkParent(opts: Options, parentId: string, childId: str
       confirmCurrent();
       await check();
       await checkDelivery();
-      if (!journal.next) await child.store.writeArtifact(childId, journalName, JSON.stringify({ ...journal, next: ticket }));
-      await child.store.writeArtifact(ticket.run, 'rework-source.json', JSON.stringify({
+      if (!journal.next) await source.store.writeArtifact(childId ?? parentId, childId ? journalName : premergeName,
+        JSON.stringify({ ...journal, next: ticket }));
+      await source.store.writeArtifact(ticket.run, 'rework-source.json', JSON.stringify({
         parent: parentId, child: childId, landed: landing.sha, actor: info.actor, request, authorization: ticket.rework.authorization }));
       await backend.publishRework(pair.parent.issue, manifest.task, task, manifest.approval, ticket.rework.publication,
         ticket.run, landing.sha, summary);

@@ -9,7 +9,7 @@ import { handoffGate } from '../engine/gates.js';
 import { assertDispatcherHost, errorCode, isSafeId, readLeaseOwner, withLease } from '../engine/lease.js';
 import { checkRepairEvidence, type DeliveryInput, type DeliveryState } from '../engine/runner-delivery.js';
 import { countReverifyAttempts, resolveReverifyDepth } from '../engine/run-observability.js';
-import { FileStateStore } from '../engine/store.js';
+import { assertNoPremerge, FileStateStore } from '../engine/store.js';
 import { assertCleanCandidate, git, isSha, resolveCommit } from '../integrations/git.js';
 import { GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertIsolatedWorktree } from '../integrations/worktree.js';
@@ -262,6 +262,7 @@ export async function reverify(opts: AuthorityOptions & { overridePath?: string 
   const repo = opts.projectRoot;
   return withLease(repo, runId, async () => {
     const original = await readReverifyRun(repo, runId);
+    await assertNoPremerge(original.store, runId);
     const { state, saved } = original;
     const authority = await reverifyAuthority(opts);
     await checkRetainedDraft(repo, original, false);

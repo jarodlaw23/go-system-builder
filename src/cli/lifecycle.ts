@@ -11,7 +11,7 @@ import { isSafeId, requestLeaseCancellation, requestLeasePause, withLease } from
 import { assertManifestTimeoutsMatch, type DeliveryInput, type DeliveryState, runDelivery, runSnapshot, sessionSummary, verifySealedPass } from '../engine/runner-delivery.js';
 import { assertObservabilityOptions, formatRunSummary, readRunObservability } from '../engine/run-observability.js';
 import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
-import { FileStateStore } from '../engine/store.js';
+import { assertNoPremerge, FileStateStore } from '../engine/store.js';
 import { isAncestor, isSha, pinCandidate, resolveCommit } from '../integrations/git.js';
 import { GitLabHttpError, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertWorktreeCapability, recoverOwnedWorktree } from '../integrations/worktree.js';
@@ -47,9 +47,9 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
   const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override };
   if (command === 'rework' || values['confirm-rework'] !== undefined) {
     const valid = new Set(['project', 'global', 'run', 'after-repair', 'request', 'confirm-rework']);
-    if (command !== 'rework' || !values.run || !values['after-repair'] || !values.request ||
+    if (command !== 'rework' || !values.run || values['after-repair'] === '' || !values.request ||
         Object.keys(values).some(k => !valid.has(k))) {
-      throw new Error('Use rework --run PARENT --after-repair CHILD --request FILE [--confirm-rework VALUE]');
+      throw new Error('Use rework --run CURRENT [--after-repair CHILD] --request FILE [--confirm-rework VALUE]');
     }
     return reworkParent(opts, values.run, values['after-repair'], values.request, values['confirm-rework']);
   }
@@ -218,6 +218,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
   }
   if (command === 'approve' && values.merge) {
     return withLease(repo, runId, async lease => {
+      await assertNoPremerge(store, runId);
       const state = await read();
       const backend = taskBackend(repo, config);
       if (state.stage !== 'Done' && state.stage !== 'AwaitingMerge') throw new Error('An independent QA pass is required');

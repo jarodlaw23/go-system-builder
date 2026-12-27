@@ -44,7 +44,7 @@ export interface DeliveryRecipe { planKey: string; gitlabIssue?: string | null; 
   baseSha?: string; baseBranch?: string; finalTargetBranch?: string; targetBranch?: string; workBranch?: string; candidateSha?: string; mrIid?: number;
   developer?: DeliveryInput['developer']; mergeRef?: string; selfCheckCommand: string; supplementCommands: string[];
   fixedCheckCommands?: string[]; allowedFiles?: string[]; verificationOnly?: boolean; reverify?: boolean;
-  repairHosts?: string[]; reworkOrigin?: string; }
+  repairHosts?: string[]; reworkOrigin?: string; premergeReason?: string; }
 
 const tokenFields = ['inputTokens', 'outputTokens', 'cachedInputTokens'] as const;
 type TokenTotals = Pick<AgentUsage, typeof tokenFields[number]>;
@@ -744,7 +744,11 @@ export async function deliveryRecipe(
       runId: ctx.runId, store, qaBaseline,
     });
     const secrets = environmentSecrets();
-    let stageDirectives = directives as {
+    let stageDirectives = (recipe.premergeReason ? {
+      ...directives, premerge_reason: recipe.premergeReason,
+      instructions: ((directives as { instructions?: string }).instructions ?? '') +
+        ' 合并前补测发现见 premerge_reason。以当前提交为起点，勿重放历史补丁。开发在原审批范围内修复，独立 QA 逐项核验这些场景，证据不足不得通过。',
+    } : directives) as {
       design_resume?: { conflict_summary?: string }; worktree_wip_summary?: string; allowed_paths?: readonly string[];
       evidence?: readonly { evidence_ref?: string; path?: string }[]; receipt_bodies_omitted?: boolean; instructions?: string;
     };
@@ -1512,7 +1516,7 @@ export async function beginDelivery(repo: string, config: AgentConfig, configHas
     throw new Error('Use the authorized reverify command');
   }
   const { timeouts = resolveEffectiveTimeouts(config), reverifyFrom, reserveReverify, reworkClaim, ...runOptions } = execution;
-  if (recipe.reworkOrigin || execution.reworkStart || reworkClaim) {
+  if (recipe.reworkOrigin || (recipe.premergeReason !== undefined && !recipe.reverify) || execution.reworkStart || reworkClaim) {
     if (!reworkClaim || !execution.reworkStart || !config.gitlab || request || recipe.reverify ||
         recipe.verificationOnly || recipe.candidateSha || recipe.reworkOrigin !== reworkClaim.parent) {
       throw new Error('Use the authorized rework command');

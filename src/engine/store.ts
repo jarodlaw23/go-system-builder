@@ -30,6 +30,13 @@ async function readText(path: string): Promise<string | undefined> {
   finally { await file?.close(); }
 }
 
+export const premergeName = 'premerge-rework.json';
+export async function assertNoPremerge(store: FileStateStore, runId: string) {
+  if (await store.readArtifact(runId, premergeName) !== undefined) {
+    throw new Error('[AW_PREMERGE_RESERVED] 已预留合并前返修。请用相同申请重新预检 rework，按新运行继续。');
+  }
+}
+
 export class FileStateStore {
   private readonly root: string;
   constructor(projectRoot: string) { this.root = resolve(projectRoot); }

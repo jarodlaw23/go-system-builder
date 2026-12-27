@@ -49,6 +49,7 @@ agent-workflow approve [--request FILE] [--brief] [--issue IID (--preview | --is
 agent-workflow approve --merge [--execute] --run ID [--close]
 agent-workflow approve --merge --run CHILD --repair-of PARENT [--execute --confirm-exclusive VALUE]
 agent-workflow reverify --run PARENT --after-repair CHILD
+agent-workflow rework --run CURRENT --request FILE [--confirm-rework VALUE] (before merge, reason only)
 agent-workflow rework --run PARENT --after-repair CHILD --request FILE [--confirm-rework VALUE]
 agent-workflow submit --run ID --commit SHA
 agent-workflow dispatch --once [--probe-qa] [--plan-key KEY | --recipe FILE] [--notes FILE] [--project DIR]

@@ -459,3 +459,14 @@ agent-workflow rework --run PARENT --after-repair CHILD --request rework.json --
 同一调度端和原合回账号必须持有 GitLab 开发分支实际写权限。保持分支和 MR 独占，确认值仅用于核对申请内容。开发从合回后的实际提交开始，按原始基线累计检查，使用原 MR。新提交通过全部门禁后仍须按项目要求另行合并。
 
 若发布原单时断线，保留运行目录和申请，恢复后用相同申请重新预检、对账，不另开单。已启动的交接返回新运行 ID，后续按新运行恢复。已选开发返修和已选合回后复验不可互换。已发生写入的运行应使用支持该入口的版本完成对账，不能直接降版回到旧归属。
+
+### 合并前发现遗漏
+
+待合并根单（AwaitingMerge）补测又发现明确缺陷时，先暂停合并。用当前运行执行 `agent-workflow rework --run CURRENT --request FILE` 只读预检，勿重放旧的 `--after-repair`。FILE 只写 `{"reason":"复现、预期和回归要求"}`，不得扩权。核实授权、分支独占、候选、剩余次数和必检后，五分钟内加 `--confirm-rework VALUE`。原通过不能再放行，断线用同一申请重新预检，已启动则跟进新 ID。新提交须重跑原门禁及独立 QA，补验缺陷后再按授权合并。
+
+```sh
+agent-workflow rework --run CURRENT --request finding.json
+agent-workflow rework --run CURRENT --request finding.json --confirm-rework VALUE
+```
+
+这个入口只适用于当前调度端持有的 GitLab 开发根单。请求不改原批准内容，开发和 QA 都会收到本次缺陷说明。检查来自原单及已经合回的专项，原始基线和返修计数保留。已耗尽次数、分支漂移、批准变更或授权不足时停下核对。旧通过记录仍可查阅，但预留后无法再用旧运行合并或复验。没有开发缺陷、仅需更换验收模型时仍用只读 `reverify`。

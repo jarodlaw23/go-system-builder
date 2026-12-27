@@ -97,4 +97,6 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 
 关联修复只合回直接父开发分支。用 `approve --merge --run CHILD --repair-of PARENT` 只读预检。核对父子、目标和提交，获本次授权并确认两分支及两 MR 无人并行修改，才可加 `--execute --confirm-exclusive VALUE`。无法确认就停。断线先对账，不重复合并、不改指主线。仅确认合回后，按授权用 `reverify --run PARENT --after-repair CHILD` 完整重验新提交。逐层使用新的运行 ID，原需求通过前不得部署。合回后保留原单和已核验修复单的固定检查，在新提交上重新取证。0.5.7 已合回且父单因遗漏专项暂停时，核对候选、权限和剩余次数，用 `reverify --run 已暂停的父单新运行ID` 重新验收。不要重放合回、复用旧回执或修改审批。
 
+待合并根单（AwaitingMerge）补测又发现明确缺陷时，先暂停合并。用当前运行执行 `agent-workflow rework --run CURRENT --request FILE` 只读预检，勿重放旧的 `--after-repair`。FILE 只写 `{"reason":"复现、预期和回归要求"}`，不得扩权。核实授权、分支独占、候选、剩余次数和必检后，五分钟内加 `--confirm-rework VALUE`。原通过不能再放行，断线用同一申请重新预检，已启动则跟进新 ID。新提交须重跑原门禁及独立 QA，补验缺陷后再按授权合并。
+
 有明确的原单缺陷时，在根单合回后、启动复验前选择开发返修。先执行 `agent-workflow rework --run PARENT --after-repair CHILD --request FILE` 只读核对。FILE 的 `reason` 写明已复现的现象、应保留的行为和回归要求。`add_write_paths` 只列另获批准的现有文件，`add_acceptance` 只追加带已登记检查命令的必验项。有本轮开发授权、分支独占且预检范围一致才可附加 `--confirm-rework VALUE`。沿用原 Issue、原 MR 和开发角色，按原始基线跑累计门禁及独立 QA。无开发缺陷时继续用 `reverify`。两种交接互斥，断线重试同一申请，已启动时按返回的新运行 ID 查状态。不得让 QA 代写代码。

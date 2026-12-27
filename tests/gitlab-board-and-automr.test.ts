@@ -32,7 +32,7 @@ async function harness(t: TestContext, options: {
   offlineDuringFix?: boolean; preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean; stackOnReadyMerge?: boolean;
   removeSourceBranch?: boolean; autoMerge?: boolean; beforeMerge?: () => number | void;
   fastFixOnCheckFailure?: boolean;
-  linked?: { emptyList?: boolean; pushDenied?: boolean; lostApproval?: boolean; protect?: boolean; mergeCommit?: boolean; wrongProject?: boolean; uncertain?: boolean; interrupt?: string };
+  linked?: { emptyList?: boolean; pushDenied?: boolean; lostApproval?: boolean; rejectPublication?: boolean; protect?: boolean; mergeCommit?: boolean; wrongProject?: boolean; uncertain?: boolean; interrupt?: string };
   deployment?: { job: Record<string, unknown>; ancestors: string[] };
 } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'gitlab-automr-')));
@@ -188,6 +188,7 @@ async function harness(t: TestContext, options: {
       if (!issue) { res.writeHead(404).end(); return; }
       if (method === 'GET') return json(issue);
       if (method === 'PUT') {
+        if (options.linked?.rejectPublication && input.description) return res.writeHead(503).end();
         if (input.title !== undefined) issue.title = input.title;
         if (input.description !== undefined) issue.description = input.description;
         if (input.state_event === 'close') issue.state = 'closed';
@@ -1937,18 +1938,22 @@ test('linked repair merges only into its direct parent, then verifies each new h
 for (const adopted of [false, true]) test(
   'authorized rework starts at the landed tree, preserves the original gate, and survives a lost publication response' +
   (adopted ? ' on an adopted issue' : ''), async t => {
-  const linked = { mergeCommit: true, pushDenied: false, lostApproval: false, emptyList: false };
+  const linked = { mergeCommit: true, pushDenied: false, lostApproval: false, rejectPublication: false, emptyList: false };
   const h = await harness(t, { linked });
   const backend = new GitLabTaskBackend(h.repo, h.gitlab);
   const cfg = JSON.parse(await readFile(h.configPath, 'utf8'));
   const script = cfg.runtimes.codex.node_script_path;
   const fixture = await readFile(script, 'utf8');
   await writeFile(script, fixture.replace("writeFileSync('src/app.txt', val);", `
-    if (prompt.task.description?.includes('preserve account')) {
+    if (prompt.directives.premerge_reason === 'check list permissions') {
+      if (readFileSync('src/extra.txt','utf8') !== 'ok reworked') throw Error('lost previous edits');
+      writeFileSync('src/extra.txt','ok restricted');
+    } else if (prompt.task.description?.includes('preserve account')) {
       if (readFileSync('src/app.txt','utf8') !== 'ok child') throw Error('lost repair');
       writeFileSync('src/extra.txt','ok reworked');
     } else writeFileSync('src/app.txt', prompt.task.plan_key === 'LEAF' ? 'ok child' : 'bad');
-  `).replace("emit(JSON.stringify(out));", "if (prompt.task.acceptance.length === 2) out.acceptance.push({...out.acceptance[0], acceptance_id:'AC-2'}); emit(JSON.stringify(out));"));
+  `).replace('const conflict =', "if (readFileSync('src/extra.txt','utf8') === 'ok restricted' && !prompt.directives.premerge_reason) throw Error('missing QA detail'); const conflict =")
+    .replace("emit(JSON.stringify(out));", "if (prompt.task.acceptance.length === 2) out.acceptance.push({...out.acceptance[0], acceptance_id:'AC-2'}); emit(JSON.stringify(out));"));
   const original = '会议需求\n- [ ] **AC-1**：人工核对\n- [x] **AC-2**：已确认';
   const deliver = async (key: string, parent?: DeliveryState) => {
     const approval = { designRef: 'design.md', specRevision: h.baseSha };
@@ -2073,6 +2078,76 @@ for (const adopted of [false, true]) test(
   assert.equal(checked.candidateSha, next.candidateSha);
   assert.equal(h.mrs.length,2);
   assert.equal((await h.runCli('approve','--merge','--run',checked.runId)).code,0);
+  // After a QA model change, a last-minute defect belongs to the current owner.
+  const beforeMerge = ['rework', '--run', checked.runId, '--request', file];
+  const premerge = async () => {
+    const writes = h.writes.length;
+    const r = await h.runCli(...beforeMerge);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(h.writes.length, writes);
+    const plan = JSON.parse(r.stdout);
+    assert.equal(plan.landed, checked.candidateSha);
+    assert.equal(plan.budget.productFixes, 1);
+    assert.ok(plan.checks.includes('e2e'));
+    return plan.confirm_rework;
+  };
+  const finding = { reason: 'check list permissions' };
+  const writes = h.writes.length;
+  assert.notEqual((await h.runCli(...beforeMerge)).code, 0); // old request includes added permissions
+  await save(finding);
+  assert.notEqual((await h.runCli('rework','--run',next.runId,'--request',file)).code, 0);
+  const approval = await premerge();
+  const run = (token: string) => h.runCli(...beforeMerge, '--confirm-rework', token);
+  await save({ reason: 'changed finding' });
+  assert.notEqual((await run(approval)).code, 0);
+  await save(finding);
+  linked.pushDenied = true;
+  assert.notEqual((await run(approval)).code, 0);
+  linked.pushDenied = false;
+  assert.equal(h.writes.length, writes);
+  assert.equal(await store.readArtifact(checked.runId, 'premerge-rework.json'), undefined);
+  // A lost write before GitLab changes cannot resurrect the old pass.
+  linked.rejectPublication = true;
+  assert.match((await run(approval)).stderr, /503/);
+  linked.rejectPublication = false;
+  assert.ok(h.issues[0]!.labels.includes('stage:ready-merge'));
+  const reserved = JSON.parse((await store.readArtifact(checked.runId, 'premerge-rework.json'))!).next.run;
+  for (const cmd of [['approve','--merge'], ['approve','--merge','--execute'], ['reverify']]) {
+    assert.match((await h.runCli(...cmd,'--run',checked.runId)).stderr, /AW_PREMERGE_RESERVED/);
+  }
+  linked.lostApproval = true;
+  assert.match((await run(await premerge())).stderr, /503/);
+  linked.lostApproval = false;
+  assert.ok(h.issues[0]!.labels.includes('stage:rework'));
+  assert.ok(!h.issues[0]!.labels.includes('stage:ready-merge'));
+  const pending = await backend.getEntry('PARENT');
+  assert.equal(pending?.routing.passed_qa_sha, undefined);
+  assert.equal(pending?.routing.request_id, reserved);
+  await assert.rejects(backend.withDeliveryLease({ planKey: 'PARENT', gitlabIssue: '1' }, reserved, false,
+    async () => assert.fail('cannot take over a reserved rework')), /AW_PREMERGE_RESERVED/);
+  const r = await run(await premerge());
+  assert.equal(r.code, 0, r.stderr + r.stdout);
+  const latest = JSON.parse(r.stdout) as DeliveryState;
+  assert.equal(latest.runId, reserved);
+  assert.equal(latest.stage, 'AwaitingMerge');
+  assert.equal(latest.qa, 'passed');
+  assert.equal(latest.productFixes, 2);
+  assert.equal(latest.gateBase, h.baseSha);
+  assert.ok(latest.history.includes('Testing'));
+  assert.equal(h.git('rev-parse',latest.candidateSha + '^'),checked.candidateSha);
+  assert.equal(h.git('show',latest.candidateSha + ':src/extra.txt'),'ok restricted');
+  assert.equal(latest.passedQaSha, latest.candidateSha);
+  assert.equal(h.mrs.length, 2);
+  assert.equal(h.mergeAttempts.length, 1);
+  const after = await backend.getEntry('PARENT');
+  assert.deepEqual(after?.task, updated?.task);
+  assert.deepEqual(after?.approval, updated?.approval);
+  assert.equal(after?.routing.passed_qa_sha, latest.candidateSha);
+  assert.equal(JSON.parse((await run(approval)).stdout).runId, reserved);
+  assert.equal(JSON.parse((await h.runCli(...args)).stdout).runId, next.runId);
+  assert.match((await h.runCli('rework','--run',reserved,'--request',file)).stderr, /已用尽原单返修次数/);
+  assert.equal((await h.runCli('approve','--merge','--run',reserved)).code, 0);
+  assert.match(h.issues[0]!.description, /Human clarification: preserve customer input/);
   const finalIssue = h.issues[0]!;
   assert.equal(finalIssue.description.split(marker).length, adopted ? 2 : 1);
   assert.equal(finalIssue.description.split(marker)[1], priorText);
@@ -2081,6 +2156,41 @@ for (const adopted of [false, true]) test(
     assert.equal(finalIssue.title, 'Existing parent');
     assert.ok(finalIssue.labels.includes('meeting'));
   }
+});
+
+test('a pending premerge rework blocks stale stacked development without hiding unrelated work', async t => {
+  const linked = { rejectPublication: false };
+  const h = await harness(t, { linked });
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  const root = {
+    plan_key: 'ROOT', title: 'Root', depth: 'feature', risks: [], depends_on: [],
+    write_paths: ['src/app.txt'], acceptance: [{ id: 'AC-1', description: 'Output is ok', required: true }],
+  };
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [
+    root, { ...root, plan_key: 'STACK', depends_on: ['ROOT'] }, { ...root, plan_key: 'OTHER' },
+  ]);
+  await writeFile(join(h.repo, '.workflow', 'delivery.json'), JSON.stringify({
+    planKey: 'ROOT', developProfile: 'dev', testProfile: 'qa', fixProfile: 'fix', baseBranch: h.gitlab.target_branch,
+    targetBranch: h.gitlab.target_branch, baseSha: h.baseSha, fixedCheckCommands: ['e2e'], selfCheckCommand: 'self', supplementCommands: [],
+  }));
+  const delivery = await h.runCli('run','delivery');
+  assert.equal(delivery.code, 0, delivery.stderr + delivery.stdout);
+  const current = JSON.parse(delivery.stdout);
+  assert.equal(current.stage, 'AwaitingMerge');
+  assert.equal((await backend.resolveStackBase('STACK'))?.baseSha, current.candidateSha);
+  assert.equal((await backend.nextBoardTask())?.task.plan_key, 'STACK');
+  const file = join(h.root, 'finding.json');
+  await writeFile(file, JSON.stringify({ reason: 'a reproduced omission' }));
+  const args = ['rework','--run',current.runId,'--request',file];
+  const preview = await h.runCli(...args);
+  assert.equal(preview.code, 0, preview.stderr);
+  linked.rejectPublication = true;
+  const paused = await h.runCli(...args,'--confirm-rework',JSON.parse(preview.stdout).confirm_rework);
+  assert.match(paused.stderr, /503/);
+  assert.ok(h.issues[0]!.labels.includes('stage:ready-merge'));
+  await assert.rejects(backend.assertReady('STACK'), /AW_PREMERGE_RESERVED/);
+  await assert.rejects(backend.resolveStackBase('STACK'), /AW_PREMERGE_RESERVED/);
+  assert.equal((await backend.nextBoardTask())?.task.plan_key, 'OTHER');
 });
 
 test('a rework push cannot overwrite drift, rewind or resurrect a deleted branch', async t => {

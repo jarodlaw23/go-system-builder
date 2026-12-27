@@ -31,7 +31,7 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本源码版本为 `fw-v0.5.9`（[FW-0508 原单返修与已接管工单修正](docs/plans/fw-v0.5.8.md) · [FW-0507 QA 报告与关联修复](docs/plans/fw-v0.5.7.md) · [FW-0506 QA 切换预检](docs/plans/fw-v0.5.6.md) · [FW-0505 原型范式](docs/plans/fw-v0.5.5.md) · [FW-0504 只读基线包](docs/plans/fw-v0.5.4.md) · [FW-0503 可观测与熔断](docs/plans/fw-v0.5.3.md) · [ADR-003 架构治理](docs/decisions/ADR-003-v05-architecture-and-governance.md)）。Orca 开发与返修会话在超时、异常降级或运行暂停时先将未提交改动快照保存至 `refs/agent-workflow/drafts/<runId>` 再回滚工作树并清理复用记录，无头回退与 Orca 共用同一阶段超时预算。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本源码版本为 `fw-v0.5.10`（[合并前原单返修](docs/plans/fw-v0.5.10.md) · [FW-0508 原单返修与已接管工单修正](docs/plans/fw-v0.5.8.md) · [FW-0507 QA 报告与关联修复](docs/plans/fw-v0.5.7.md) · [FW-0506 QA 切换预检](docs/plans/fw-v0.5.6.md) · [FW-0505 原型范式](docs/plans/fw-v0.5.5.md) · [FW-0504 只读基线包](docs/plans/fw-v0.5.4.md) · [FW-0503 可观测与熔断](docs/plans/fw-v0.5.3.md) · [ADR-003 架构治理](docs/decisions/ADR-003-v05-architecture-and-governance.md)）。Orca 开发与返修会话在超时、异常降级或运行暂停时先将未提交改动快照保存至 `refs/agent-workflow/drafts/<runId>` 再回滚工作树并清理复用记录，无头回退与 Orca 共用同一阶段超时预算。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
 
 ```bash
 which agent-workflow
@@ -269,6 +269,7 @@ qa: { runtime: review, model: review-model, effort: medium }
 | 实时查看脱敏运行日志 | `agent-workflow logs --run RUN_ID -f` |
 | 暂停 / 插话纠偏 / 续跑 | `agent-workflow pause --run RUN_ID` → `steer --run RUN_ID --message TEXT` → `resume --run RUN_ID` |
 | 取消运行或合前确认 | `agent-workflow cancel --run RUN_ID` / `agent-workflow approve --merge [--execute] --run RUN_ID` |
+| 待合并时补测发现缺陷，沿用原开发范围 | `agent-workflow rework --run CURRENT --request FILE`（仅 reason） |
 | 合回后仍需开发的原单 | `agent-workflow rework --run PARENT --after-repair CHILD --request FILE` |
 | 关联修复合回预检 / 合回后重验原单 | `agent-workflow approve --merge --run CHILD --repair-of PARENT` / `agent-workflow reverify --run PARENT --after-repair CHILD` |
 | 已配置环境验收的项目获授权后逐单关闭 | `agent-workflow gitlab close --plan-key KEY --evidence FILE` |
