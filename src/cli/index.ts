@@ -60,6 +60,7 @@ agent-workflow submit --run ID --commit SHA
 agent-workflow dispatch --once [--probe-qa] [--plan-key KEY | --recipe FILE] [--notes FILE] [--project DIR]
 agent-workflow run test --request FILE [--plan-key KEY | --recipe FILE]
 agent-workflow status --run ID [--summary]
+agent-workflow review-qa --run ID [--request FILE] [--project DIR] [--global FILE] [--override FILE]
 agent-workflow resume|pause|cancel --run ID
 agent-workflow runs [--project DIR] [--limit N] [--json]
 agent-workflow gc [--project DIR] [--json]
@@ -442,7 +443,7 @@ async function main([command, ...argv]: string[]): Promise<number> {
   if (command === 'triage') return (await import('./triage.js')).triageCli(argv);
   if (command === 'role') return roleCli(argv);
   if (command === 'gitlab') return gitlabCli(argv);
-  if (['approve', 'submit', 'dispatch', 'status', 'resume', 'pause', 'cancel', 'reverify', 'rework'].includes(command)) {
+  if (['approve', 'submit', 'dispatch', 'status', 'resume', 'pause', 'cancel', 'reverify', 'rework', 'review-qa'].includes(command)) {
     return lifecycle(command, argv);
   }
   if (command === 'run' && argv[0] === 'test') return lifecycle('test', argv.slice(1));

@@ -4,6 +4,7 @@ import { loadConfig, readData, type ConfigOptions } from '../config/loader.js';
 import { assertDesignUnchanged, checkStaticDelta } from '../engine/gates.js';
 import { isSafeId, readLeaseOwner, withLease, type Lease } from '../engine/lease.js';
 import { checkRepairEvidence, type DeliveryInput } from '../engine/runner-delivery.js';
+import { requirePublished } from '../engine/publication.js';
 import { validateRecipeTargetCommands, validateRecipeTaskCoverage } from '../engine/recipe-checks.js';
 import { assertNoPremerge, premergeName } from '../engine/store.js';
 import { transition } from '../engine/state-machine.js';
@@ -11,7 +12,7 @@ import { assertDescendant, assertSafeBranchName, git, gitNetwork, isProtectedBra
 import { gitlabId, GitLabClient, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { validatePlan, type TaskSpec } from '../integrations/task-backend.js';
 import { journalName, readJournal, type Journal, type Pair } from './repair-journal.js';
-import { authorizeReverify, readReverifyRun, requireRepairHandoff, reserveReverify, reverifyAuthority } from './reverify.js';
+import { authorizeReverify, readReverifyRun, requireRepairHandoff, reserveReverify, retainedBuildChecks, reverifyAuthority, sealedRunConfig } from './reverify.js';
 import { assertIndependentQaHost, beginDelivery, deriveDeliveryRecipe, formatTopologySummary, validateReverifyQa } from './workflows.js';
 
 type Options = Pick<ConfigOptions, 'projectRoot' | 'globalPath'>;
@@ -39,6 +40,8 @@ function confirmation(pair: Pair, actor: string, time: number) {
 async function binding(repo: string, backend: GitLabTaskBackend, run: Original, main: string, child: boolean, landed: boolean,
   pending?: Pick<Journal, 'landed' | 'next'>, premerge = false) {
   const { state, saved: { recipe: r } } = run;
+  await requirePublished(run.store, state);
+  requireMatch(!state.reviewPending && !state.reviewedFix, '总控须先完成原单 QA 复核或已批准的返修。');
   const { gitlabIssue: issue, mrIid: mr, workBranch: source, targetBranch: target, baseSha: base } = r;
   requireMatch(issue && mr && source && target && base && state.requestId && state.specRevision &&
     r.finalTargetBranch === main && r.baseBranch === target && source !== target && source !== main,
@@ -160,7 +163,7 @@ async function inspect(opts: Options, parentId: string, childId: string) {
   const child = await readReverifyRun(repo, childId), parent = await readReverifyRun(repo, parentId);
   await assertNoPremerge(child.store, childId);
   const journal = await readJournal(child);
-  const snapshot = await loadConfig({ ...opts, runId: childId });
+  const snapshot = journal?.landed ? await sealedRunConfig(opts, child) : await loadConfig({ ...opts, runId: childId });
   requireMatch(snapshot.config_hash === child.saved.configHash,
     '修复单配置已变更。请对修复单当前候选 reverify，使用新通过的运行。');
   const auth = await authorizeReverify(repo, child, authority, snapshot.config);
@@ -208,7 +211,8 @@ async function restartParent(opts: Options, info: Inspection, check: () => Promi
   for (const host of hosts) assertIndependentQaHost(effective.config, host);
   const { config_hash, config } = effective;
   // Re-run the approved child checks on the actual landing, never copy its receipts.
-  const fixed = [...new Set([...(manifest.fixedCheckCommands ?? []), ...(selected.fixedCheckCommands ?? []), ...info.childChecks])];
+  const fixed = [...new Set([...(manifest.fixedCheckCommands ?? []), ...(selected.fixedCheckCommands ?? []), ...info.childChecks,
+    ...await retainedBuildChecks(repo, parent, manifest)])];
   const recipe = { ...prior, ...selected, reworkOrigin: undefined, candidateSha: landing.sha, developer: parent.state.developer,
     fixedCheckCommands: fixed, supplementCommands: selected.supplementCommands.filter(id => !fixed.includes(id)),
     repairHosts: hosts, fixProfile: undefined, reverify: true, verificationOnly: true };
@@ -450,16 +454,20 @@ export async function reworkParent(opts: Options, parentId: string, childId: str
     const hosts = [...new Set([parent.state.developer!.actual_host, ...(child ? [child.state.developer!.actual_host] : []),
       ...(parent.saved.recipe.repairHosts ?? []), ...(child?.saved.recipe.repairHosts ?? [])])];
     for (const host of hosts) assertIndependentQaHost(config, host);
-    const fixed = [...new Set([...(manifest.fixedCheckCommands ?? []), ...(selected.fixedCheckCommands ?? []), ...info.childChecks])];
+    // The rework authorization includes the entire recipe. When the rules
+    // are unchanged the engine already runs them, so keep existing tickets valid.
+    const qaTarget = config.execution_targets[config.profiles[selected.testProfile]!.execution_target]!;
+    const sameRules = isDeepStrictEqual(qaTarget.build_checks, manifest.buildChecks);
+    if (!childId) requireMatch(sameRules, '原单按路径触发的构建检查已变化。');
+    const builds = sameRules ? [] : await retainedBuildChecks(repo, parent, manifest);
+    const fixed = [...new Set([...(manifest.fixedCheckCommands ?? []), ...(selected.fixedCheckCommands ?? []),
+      ...info.childChecks, ...builds])];
     const recipe = { ...selected, gitlabIssue: p.issue, mrIid: p.mr, baseSha: p.base, baseBranch: p.target,
       targetBranch: p.target, finalTargetBranch: p.target, workBranch: p.source, repairHosts: hosts, reworkOrigin: parentId,
       ...('premergeReason' in info && { premergeReason: info.premergeReason }),
       allowedFiles: manifest.allowedFiles ? [...manifest.allowedFiles] : undefined,
       selfCheckCommand: manifest.selfCheckCommand, fixedCheckCommands: fixed,
       supplementCommands: [...new Set([...manifest.supplementCommands, ...selected.supplementCommands])].filter(id => !fixed.includes(id)) };
-    const qaTarget = config.execution_targets[config.profiles[recipe.testProfile]!.execution_target]!;
-    if (!childId) requireMatch(isDeepStrictEqual(qaTarget.build_checks, manifest.buildChecks),
-      '原单按路径触发的构建检查已变化。');
     validateRecipeTargetCommands(recipe, config.execution_targets[config.profiles[recipe.developProfile]!.execution_target]!, qaTarget);
     validateRecipeTaskCoverage(recipe, task, qaTarget);
     const summary = formatTopologySummary(config, recipe.developProfile, recipe.testProfile);

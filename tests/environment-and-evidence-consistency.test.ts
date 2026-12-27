@@ -10,7 +10,7 @@ import { beginDelivery, deliveryRecipe, publishDelivery, type DeliveryRecipe } f
 import { loadConfig, type AgentConfig } from '../dist/config/loader.js';
 import { withLease } from '../dist/engine/lease.js';
 import { assembleStageContext } from '../dist/engine/prompt-builder.js';
-import { runDelivery, verifySealedPass, type DeliveryState } from '../dist/engine/runner-delivery.js';
+import { deliveryClientId, runDelivery, verifySealedPass, type DeliveryState } from '../dist/engine/runner-delivery.js';
 import { FileStateStore } from '../dist/engine/store.js';
 import { git, headSha } from '../dist/integrations/git.js';
 import { GitLabTaskBackend, parseIssueHandoffHeader } from '../dist/integrations/gitlab.js';
@@ -302,9 +302,19 @@ test('Issue, current MR and merge approval share one sealed PASS decision', asyn
   const { state, store, issue, mr, issueNotes, mrNotes, writes } = f;
   const publish = (attempt = state) => publishDelivery(f.repo, { gitlab }, f.task.plan_key, attempt);
   const put = (name: string, raw: string) => store.writeArtifact(state.runId, name, raw);
-  const seal = (raw: string, requestId = state.requestId) => JSON.stringify({ requestId, digest: hash(raw) });
-  const raw = JSON.stringify({ request_id: state.requestId, tested_commit: state.candidateSha,
-    status: 'passed', summary: 'verified', acceptance: [{ acceptance_id: 'AC-1', status: 'passed' }] });
+  const clientRequestId = deliveryClientId(state.requestId!, 'ReadyForTest', 'verify');
+  const ref = 'fixed-' + clientRequestId + '.json';
+  const proof = { producer: 'ci_fixed', commandId: 'verify', exitCode: 0 };
+  await put('delivery-input.json', JSON.stringify({ ...parse(await store.readArtifact(state.runId, 'delivery-input.json')),
+    base: f.baseSha, approval: f.approval, expectedBuildId: 'qa-build', configHash: f.configHash,
+    fixedCheckCommands: ['verify'], supplementCommands: [] }));
+  await put(ref, JSON.stringify({ ...proof, clientRequestId, candidateSha: state.candidateSha, request_id: state.requestId,
+    evidence_ref: ref, command_id: 'verify', aborted: false, timedOut: false, exit_code: 0 }));
+  const seal = (raw: string, requestId = state.requestId) => JSON.stringify({ requestId, digest: hash(raw), proofs: { [ref]: proof } });
+  const raw = JSON.stringify({ request_id: state.requestId, tested_commit: state.candidateSha, build_id: 'qa-build',
+    status: 'passed', summary: 'verified', actual_host: hostname(), actual_runtime: 'fixture', actual_model: 'offline-fixture',
+    acceptance: [{ acceptance_id: 'AC-1', status: 'passed', executed: true, producer: 'ci_fixed', evidence_ref: ref,
+      runner_host: hostname(), actual_runtime: 'fixture', actual_model: 'offline-fixture' }] });
   await put('result.json', raw);
   t.mock.method(console, 'log', () => {});
 
@@ -374,6 +384,11 @@ test('Issue, current MR and merge approval share one sealed PASS decision', asyn
   await publish();
   await assertBlocked();
   await put('result-seal.json', seal(raw));
+  // Restoring the local result alone does not release a blocked GitLab handoff.
+  await assert.rejects(f.runCommand('approve', state.runId, '--merge', '--execute'), /stage:ready-merge/);
+  assert(!writes.some(path => path.endsWith('/merge')));
+  await publish();
+  assert.deepEqual(issue.labels, ['stage:ready-merge']);
   assert.equal(await f.runCommand('approve', state.runId, '--merge', '--execute'), 0);
   assert.equal(writes.filter(path => path.endsWith('/merge')).length, 1);
   assert.equal((await store.readState<DeliveryState>(state.runId))?.stage, 'Done');

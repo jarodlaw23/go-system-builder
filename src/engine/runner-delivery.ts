@@ -12,6 +12,7 @@ import {
   acceptanceGate, assertDesignUnchanged, checkStaticDelta, designGate, evidenceReceiptGate,
   handoffGate, isTest, mergeHeadGate, selfCheckGate, testRepairPaths,
 } from './gates.js';
+import { publicationFile, publicationKey } from './publication.js';
 import { quickDecision } from './quick-fix.js';
 import type { DeliveryPolicy } from '../config/loader.js';
 import { FileStateStore } from './store.js';
@@ -27,7 +28,12 @@ type DesignResumeRecord = {
   oldBaseSha?: string; oldCandidateSha: string; oldSpecRevision: string; newBaseSha: string;
   conflictSummary?: string; status?: DesignResumeStatus;
 };
+export type QaReview = {
+  decision: 'fix' | 'hold' | 'recheck'; scope: string; evidence: string; reason: string;
+  review_id: string; actor: string; source: 'gitlab' | 'local'; time: string;
+};
 export type DeliveryContext = {
+  approvedReview?: QaReview;
   cwd: string; candidateSha: string; requestId: string; task: TaskSpec;
   approval: DesignApproval; signal?: AbortSignal;
   runId: string; stage: DeliveryStage; lease: Lease;
@@ -90,6 +96,7 @@ export interface DeliveryInput extends ReverifyLineage {
   resumeStage?: PauseSource | 'ReadyForDev'; recoverUnstarted?: boolean;
   overrideSnapshot?: Record<string, unknown>; reverify?: boolean; repairHosts?: readonly string[];
   fastFixOnCheckFailure?: boolean;
+  reviewQaFindings?: true;
   redlineReviewed?: boolean;
 }
 export interface DeliveryState extends ReverifyLineage {
@@ -101,6 +108,8 @@ export interface DeliveryState extends ReverifyLineage {
   specRevision?: string;
   gateBase?: string; scopeKind?: 'development' | 'manual' | FixKind; developer?: AgentIdentity;
   editKind?: FixKind | 'self_check'; retryFromRequestId?: string;
+  reviewPending?: { report: string; last?: QaReview };
+  reviewedFix?: { report: string; approval: QaReview };
   reworkPublishedRequestId?: string; reworkLanding?: string;
   pause_reason?: 'budget' | 'manual'; worktreePreserved?: boolean; consumedInterventionIds?: string[];
   sessionId?: string; sessions?: { runtime: string; sessionId: string }[];
@@ -158,20 +167,25 @@ export function deliveryClientId(requestId: string, stage: string, command: stri
   return `client-${digest(JSON.stringify([requestId, stage, command])).slice(0, 32)}`;
 }
 
-// A repair's gateBase covers only the last edit. Recompute against the locked task
-// baseline on every attempt, including a replay of a previously sealed QA report.
-async function candidateChecks(input: Pick<DeliveryInput, 'repo' | 'task' | 'quickFixPolicy' | 'buildChecks' | 'fixedCheckCommands' | 'supplementCommands'>,
-  base: string, state: Pick<DeliveryState, 'candidateSha' | 'productFixes' | 'testFixes' | 'selfFixes'>) {
-  const candidate = state.candidateSha, policy = input.quickFixPolicy;
+export function matchedBuildChecks(buildChecks: DeliveryInput['buildChecks'], changes: Awaited<ReturnType<typeof gitDiffEntries>>) {
   const builds = new Set<string>();
-  const changes = input.buildChecks || policy ? await gitDiffEntries(input.repo, base, candidate) : [];
-  if (input.buildChecks) {
-    for (const [command, paths] of Object.entries(input.buildChecks)) {
+  if (buildChecks) {
+    for (const [command, paths] of Object.entries(buildChecks)) {
       if (paths.some(rule => changes.some(({ path }) => rule.endsWith('/') ? path.startsWith(rule) : path === rule))) {
         builds.add(command);
       }
     }
   }
+  return builds;
+}
+
+// A repair's gateBase covers only the last edit. Recompute against the locked task
+// baseline on every attempt, including a replay of a previously sealed QA report.
+async function candidateChecks(input: Pick<DeliveryInput, 'repo' | 'task' | 'quickFixPolicy' | 'buildChecks' | 'fixedCheckCommands' | 'supplementCommands'>,
+  base: string, state: Pick<DeliveryState, 'candidateSha' | 'productFixes' | 'testFixes' | 'selfFixes'>) {
+  const candidate = state.candidateSha, policy = input.quickFixPolicy;
+  const changes = input.buildChecks || policy ? await gitDiffEntries(input.repo, base, candidate) : [];
+  const builds = matchedBuildChecks(input.buildChecks, changes);
   let selection: ReturnType<typeof quickDecision> | undefined;
   if (policy) {
     // Never persist the patch. An unreadable or oversized diff requires the standard checks.
@@ -374,6 +388,12 @@ export async function checkRepairEvidence(repo: string, store: FileStateStore, s
     requiredAcceptanceIds: criteria.filter(ac => ac.required).map(ac => ac.id),
     evidenceRoot: resolve(repo, '.agent-runtime', 'runs', runId),
   }, proofs, new Map(criteria.filter(ac => ac.command).map(ac => [ac.id, ac.command!])), commands.fixedCheckCommands);
+  // A lost path rule must not erase an additional fixed receipt recorded at QA time.
+  for (const [name, proof] of Object.entries(pass.seal.proofs ?? {})) {
+    if ((typeof proof === 'string' ? proof : proof?.producer) === 'ci_fixed' && !proofs.has(name)) {
+      throw new Error('Missing or mismatched fixed check receipt in the QA seal');
+    }
+  }
   return pass.seal.digest;
 }
 
@@ -553,6 +573,10 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   const required = task.acceptance?.filter(ac => ac.required).map(ac => ac.id) ?? [];
   const previous = await store.readState<DeliveryState>(runId);
   const resume = input.resumeStage;
+  if (previous?.reviewPending) throw new Error('[AW_QA_REVIEW] 请先由总控执行 review-qa --run ' + runId);
+  if (previous?.reviewedFix && (input.candidateSha || resume !== (previous.editKind === 'product_defect' ? 'FixingProduct' : 'FixingTest'))) {
+    throw new Error('[AW_QA_REVIEW] 仅可继续已批准的原单返修。');
+  }
   if (!previous && task.task_mode === 'test_only' && (!input.candidateSha || !input.developer)) {
     throw new Error('test_only requires a candidate SHA and developer identity');
   }
@@ -630,6 +654,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     state.gateBase = gateBase;
     state.scopeKind = kind;
     if (committed) {
+      delete state.reviewedFix;
       state.consumedInterventionIds = [...(state.consumedInterventionIds ?? []), ...pendingIds];
     }
     if (stage === 'StaticGating' || stage === 'PausedDesign') delete state.worktreePreserved;
@@ -649,6 +674,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     devExpectedBuildId: input.devExpectedBuildId !== expectedBuildId ? input.devExpectedBuildId : undefined,
     stageTimeoutMs: input.stageTimeoutMs, checkTimeoutMs: input.checkTimeoutMs, stageStallTimeoutMs: input.stageStallTimeoutMs,
     selfCheckCommand: input.selfCheckCommand, fastFixOnCheckFailure: input.fastFixOnCheckFailure,
+    reviewQaFindings: input.reviewQaFindings,
     supplementCommands: input.supplementCommands, fixedCheckCommands: input.fixedCheckCommands,
     buildChecks: input.buildChecks, quickFixPolicy: input.quickFixPolicy, allowedFiles: input.allowedFiles, configHash: input.configHash, reverify: input.reverify,
     ...lineage });
@@ -741,9 +767,10 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           if ((report.status === 'blocked' || report.status === 'inconclusive') &&
               report.request_id === previous.requestId && report.tested_commit === previous.candidateSha &&
               proof.requestId === previous.requestId && proof.digest === digest(saved)) {
-            await artifact(`qa-${digest(previous.requestId)}.json`, JSON.stringify({ report, seal: proof }, null, 2));
+            const nextRequestId = randomUUID();
+            await artifact(`qa-${digest(previous.requestId)}.json`, JSON.stringify({ report, seal: proof, nextRequestId }, null, 2));
             state.retryFromRequestId = previous.requestId;
-            state.requestId = randomUUID();
+            state.requestId = nextRequestId;
             delete state.qa;
           }
         }
@@ -806,7 +833,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       }, { baseSha: base }) : (input.allowedFiles ?? task.write_paths);
       if (!paths.length) throw new Error(`No authorized paths for ${failure} repair`);
       developer = await actions.fix({
-        ...await editContext(), failureKind: failure,
+        ...await editContext(), failureKind: failure, approvedReview: state.reviewedFix?.approval,
         qaRepairAttempt: failure === 'self_check' ? 0 : state.productFixes + state.testFixes,
       }, failure, paths);
       pendingSha = await headSha(cwd);
@@ -1088,6 +1115,11 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
               : reason, result.status);
           } else if (result.status === 'passed') {
             state.qa = 'passed';
+            // A crash between local PASS and the first GitLab request must
+            // leave enough information to finish publication without new QA.
+            if (input.recipe && 'gitlabIssue' in input.recipe && input.recipe.gitlabIssue) {
+              await artifact(publicationFile, publicationKey(state, JSON.stringify(seal)));
+            }
             await mark('AwaitingMerge', { passedQaSha: ctx.candidateSha });
           } else {
             state.qa = result.failure_kind;
@@ -1131,6 +1163,20 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       const count = failure === 'product_defect' ? 'productFixes' : 'testFixes';
       if (!actions.fix || state[count] >= 2 || state.productFixes + state.testFixes + state.selfFixes >= 3) {
         await pause('Repair budget exhausted or no authorized fix'); break;
+      }
+      if (input.reviewQaFindings) {
+        const raw = await store.readArtifact(runId, 'result.json');
+        const seal = await store.readArtifact(runId, 'result-seal.json');
+        if (!raw || !seal) throw new Error('[AW_QA_REVIEW] Missing QA report');
+        state.reviewPending = { report: digest(JSON.stringify([raw, seal])) };
+        if (input.recipe && 'gitlabIssue' in input.recipe && input.recipe.gitlabIssue) {
+          await artifact(publicationFile, publicationKey(state, seal));
+        }
+        state.reason = '[AW_QA_REVIEW] 总控先核实问题和修复必要性。review-qa --run ' + runId;
+        state.pausedFrom = 'Testing';
+        state.exitCode = 1;
+        await mark('Paused');
+        break;
       }
       await mark(failure === 'product_defect' ? 'FixingProduct' : 'FixingTest');
       await actions.onRework?.(context(cwd), state);

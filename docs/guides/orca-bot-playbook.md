@@ -18,9 +18,17 @@
 3. **一需求一独立会话**：
    - 每个独立业务功能或专项修复建议在 Bot 下新开一个 Chat 会话；`Home` 会话留作跨任务总控看板（查询进度、汇总批次环境验收）。
 
-已登记仓外项目的 Bot 按自定义区指定的主检出运行 `agent-workflow project show --project DIR --orca-bot NAME`。报告列出安装版本、配置来源、受管规则和 Skill 遮蔽项。Bot 托管块与当前安装包匹配时显示 `current`，旧版显示 `outdated`。确认原工作全部收尾且已授权升级到 `fw-v0.6.2` 后，对已接入项目先用 `agent-workflow sync DIR --dry-run` 核对差异，确认后用 `agent-workflow sync DIR` 同步托管文件。用 `agent-workflow setup --orca-bot NAME` 刷新 Bot 托管区，再核对项目状态和 Bot 的 `current` 标记。进行中的会话需要单独交接已授权的范围和操作次序。损坏标记退出 1，先检查自定义区和标记，再授权刷新。给业务仓接入私有配置时，`project bind` 先预览，确认后才加 `--apply`。[仓外绑定操作参考](advanced-reference.md#external-project)
+已登记仓外项目的 Bot 按自定义区指定的主检出运行 `agent-workflow project show --project DIR --orca-bot NAME`。报告列出安装版本、配置来源、受管规则和 Skill 遮蔽项。Bot 托管块与当前安装包匹配时显示 `current`，旧版显示 `outdated`。确认原工作全部收尾且已授权升级到 `fw-v0.6.3` 后，对已接入项目先用 `agent-workflow sync DIR --dry-run` 核对差异，确认后用 `agent-workflow sync DIR` 同步托管文件。用 `agent-workflow setup --orca-bot NAME` 刷新 Bot 托管区，再核对项目状态和 Bot 的 `current` 标记。进行中的会话需要单独交接已授权的范围和操作次序。损坏标记退出 1，先检查自定义区和标记，再授权刷新。给业务仓接入私有配置时，`project bind` 先预览，确认后才加 `--apply`。[仓外绑定操作参考](advanced-reference.md#external-project)
 
 ---
+
+## Bot 怎样处理 QA 的意见
+
+QA 提出缺陷时由总控逐项对照原需求、验收条件、候选代码和回执，主动复现并判断影响、必要性与权限。QA 建议只作线索。对可返修的新单，见 `AW_QA_REVIEW` 主动执行 `agent-workflow review-qa --run ID`，不得照抄模型结论或把普通复核转交主人。用 `review-qa --run ID --request FILE` 记录最新 `review_id`、`decision`、`evidence`（事实和验收项）、`reason`（必要性）、`scope`（采纳项及排除项）。均为非空字符串。在原授权内确需修选 `fix`，再 `resume --run ID`。疑似误报选 `recheck`，依原授权和预算用 `reverify --run ID` 取新证据。缺证、越界或需业务决定选 `hold`，说明依据，按需请主人拍板。拒绝建议不能改判通过。只读单或无额度时只核实、说明结论并沿用已有权限。确定性必检失败仍可按原配置快修。
+
+例如报价单验收要求保存后重开金额不变。QA 同时说金额丢失、按钮应该改成绿色。Bot 查到相同权限下保存 123.45 元后重开显示 0 元，原需求并未要求按钮颜色。它只批准金额修复，把改色列为排除项，修完后让独立 QA 验证新提交。若金额实际保留、只是 QA 打开了另一张草稿，Bot 要写明两个草稿编号如何区分，并在正确草稿上重验。你无需逐条审批已有授权内的技术问题。
+
+遇交接中断先用 `status --run ID --summary` 核对原运行。新版本有待补交接时按原配置 `resume --run ID`，只补原报告，待复核仍会返回暂停。禁止重领退回单、重置预算、盲目重推或覆盖人工阻塞。热修回流显示提交已包含时仍须逐分支验证实际效果。 详见[审批命令与例子](advanced-reference.md#总控复核独立-qa-意见)。
 
 ## 二、标准日常闭环（从一句话提需求到合并关单）
 
@@ -33,7 +41,7 @@ Bot 只读查代码 → 与你对齐需求、写入边界和验收标准
   ↓
 Bot 完成适用的设计期只读方案审查 → 你拍板“确认开干”
   ↓
-Bot 锁设计 SHA → 建单 → 自动调度隔离开发 + 自测 + 独立只读 QA（失败自动返修）
+Bot 锁设计 SHA → 建单 → 自动调度隔离开发 + 自测 + 独立只读 QA（模型提出缺陷时由 Bot 核实后决定）
   │   └─ 若同一方案拆成 2～4 个前后依赖切片：默认连续堆叠跑完本组全部 QA，中途不打断催合 MR
   ↓
 整组切片全部到达待合并（ready-merge） → Bot 一次性呈报 MR、变更摘要与测试/截图证据
@@ -51,7 +59,7 @@ Bot 锁设计 SHA → 建单 → 自动调度隔离开发 + 自测 + 独立只�
    - Bot 将原型接缝、视觉复验与组件复用规则或其要点传给新会话；若项目已有 `docs/design/ui.md` 或认可的视觉样板，先实际查看样板与项目约定再组织原型。你可以要求探索布局，或明确沿用项目技术栈和成熟组件。重要页面交付时查看实际桌面与窄屏渲染、键盘焦点和适用状态，记录脱敏截图及缺口。原型演示、真实实现和部署实测分别取证。[原型接缝](../../.agents/references/ui-prototype-seam.md) · [视觉复验](../../.agents/references/ui-design-quality.md) · [组件复用](../../.agents/references/ui-component-reuse.md)
 2. **同需求多切片默认连续堆叠交付（中途零打扰）**：
    - 当一个大功能（例如年度申报、多步结算）在同一份设计基线下拆成 `01 → 02 → 03` 三个关联 Issue 时，你确认开干后，Bot 默认按依赖顺序**连续堆叠跑完 3 单**（每单各自过独立开发自测与远程/本地只读 QA；下游自动基于上游已过 QA 的分支切出堆叠 MR）。
-   - **什么时候才会中途停下找你？** 只有某单遇到设计冲突（`design_defect`）或超出返修预算暂停时。否则等 3 单全部到达 `stage:ready-merge` 后，Bot 才一次性把 3 个 MR 汇总给你按序合入；且绝不会误触看板上其他会话的无关待办 Issue。
+   - **什么时候才会中途停下找你？** 设计冲突、越权、需业务取舍、证据不足或预算用完时再请你决定。否则等 3 单全部到达 `stage:ready-merge` 后，Bot 才一次性把 3 个 MR 汇总给你按序合入；且绝不会误触看板上其他会话的无关待办 Issue。
 3. **先建好会议待办 Issue，会后再让 Bot 领单**：
    - 开会时可先在 GitLab 建普通需求 Issue 并打上 `stage:backlog`。会后直接对 Bot 说：*“读取 GitLab Issue 48，先和我对齐方案与验收标准”*，确认后即可原地转入正式交付。
 4. **合入 ≠ 关单（启用 `post_merge_stage` 的项目）**：

@@ -32,7 +32,7 @@ async function fixture(t: TestContext) {
   return { root, repo, base };
 }
 
-test('candidate push retries only transient failures, including during the task-branch fallback', async t => {
+test('candidate push retries only transient failures, and never force-overwrites a divergent branch', async t => {
   const root = await mkdtemp(join(tmpdir(), 'candidate-push-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const path = process.env.PATH;
@@ -62,8 +62,11 @@ test('candidate push retries only transient failures, including during the task-
   await pushCandidateBranch(root, options);
   assert.deepEqual(await pushed(), [ref, ref, ref]);
   await setup(['non-fast-forward', 'remote end hung up']);
-  await pushCandidateBranch(root, options);
-  assert.deepEqual(await pushed(), [ref, '+' + ref, '+' + ref]);
+  await assert.rejects(pushCandidateBranch(root, options), /Git push failed/);
+  assert.deepEqual(await pushed(), [ref]);
+  await setup(['HTTP 503 from server']);
+  await pushCandidateBranch(root, { ...options, createOnly: true });
+  assert.deepEqual(await pushed(), [ref, ref]);
   for (const error of ['RPC failed; HTTP 401', 'RPC failed; HTTP 403', 'remote: protected branch', 'repository not found']) {
     await setup([error]);
     await assert.rejects(pushCandidateBranch(root, options), /Git push failed/);

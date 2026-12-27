@@ -5,14 +5,16 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { loadConfig, type ConfigOptions } from '../config/loader.js';
+import { validateBuildChecks } from '../contracts/validator.js';
 import { validateRecipeTargetCommands } from '../engine/recipe-checks.js';
 import { checkProductionTargets } from './production.js';
+import { requirePublished } from '../engine/publication.js';
 import { handoffGate } from '../engine/gates.js';
 import { assertDispatcherHost, errorCode, isSafeId, readLeaseOwner, withLease } from '../engine/lease.js';
-import { checkRepairEvidence, type DeliveryInput, type DeliveryState } from '../engine/runner-delivery.js';
+import { checkRepairEvidence, matchedBuildChecks, verifySealedPass, type DeliveryInput, type DeliveryState } from '../engine/runner-delivery.js';
 import { countReverifyAttempts, resolveReverifyDepth } from '../engine/run-observability.js';
 import { assertNoPremerge, FileStateStore } from '../engine/store.js';
-import { assertCleanCandidate, git, isSha, resolveCommit } from '../integrations/git.js';
+import { assertCleanCandidate, git, gitDiffEntries, isSha, resolveCommit } from '../integrations/git.js';
 import { GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertIsolatedWorktree } from '../integrations/worktree.js';
 import { readJournal } from './repair-journal.js';
@@ -36,6 +38,26 @@ export async function readReverifyRun(repo: string, runId: string): Promise<Orig
   const state = await store.readState<DeliveryState>(runId);
   if (!state?.stage || state.runId !== runId) throw new Error('Delivery run not found');
   return { store, state, saved: await savedRecipe(repo, runId) };
+}
+
+// A later model switch may postdate the repair. Only the sealed QA model
+// may be substituted in memory, and the entire original hash must still match.
+export async function sealedRunConfig(opts: AuthorityOptions, { state, saved, store }: OriginalRun) {
+  const current = await loadConfig({ ...opts, runId: state.runId });
+  if (current.config_hash === saved.configHash) return current;
+  const role = saved.recipe.testProfile;
+  const pass = await verifySealedPass(store, state);
+  const model = pass.result?.actual_model;
+  const message = '[AW_REPAIR_CONFIG] 原运行配置指纹已改变，请核对原配置和调度端。';
+  if (!(pass.ok && typeof model === 'string' && Object.hasOwn(current.config.profiles, role) &&
+    current.config.profiles[role]!.model !== model)) throw new Error(message);
+  const override = current.overrideSnapshot() ?? {};
+  const profiles = (override.profiles ?? {}) as Record<string, object>;
+  const original = await loadConfig({ ...opts, override: { ...override, profiles: {
+    ...profiles, [role]: { ...profiles[role], model },
+  } } });
+  if (original.config_hash !== saved.configHash) throw new Error(message);
+  return original;
 }
 
 export async function reverifyAuthority(opts: AuthorityOptions) {
@@ -207,14 +229,26 @@ function qaDescription(loaded: Loaded, name: string) {
     allowedTools: config.tool_profiles[profile.tool_profile]!.allowed_tools } : null;
 }
 
+// Preserve the command IDs, never their previous receipts. A new QA target
+// may add checks, but dropping an old path rule must not turn a failure green.
+export async function retainedBuildChecks(repo: string, original: OriginalRun, prior: HandoffManifest) {
+  if (!prior.buildChecks) return [];
+  validateBuildChecks(prior.buildChecks);
+  const changes = await gitDiffEntries(repo, prior.base, original.state.candidateSha);
+  return [...matchedBuildChecks(prior.buildChecks, changes)];
+}
+
 // Preview and execution must agree about local mandatory checks. Only the
 // authorized execution path reconstructs additional checks from sealed landings.
-function reverifyChecks(config: Loaded['config'], original: OriginalRun, task: HandoffManifest['task'], inherited: readonly string[] = []) {
+async function reverifyChecks(repo: string, config: Loaded['config'], original: OriginalRun, prior: HandoffManifest,
+  inherited: readonly string[] = []) {
+  const { task } = prior;
+  const builds = await retainedBuildChecks(repo, original, prior);
   const { state, saved: { recipe } } = original;
   const selected = deriveDeliveryRecipe(config, recipe.planKey, { task }, state.candidateSha, { skipSelfCheck: true });
   const quick = config.delivery_policy?.quick_fix;
   const fixedCheckCommands = [...new Set([...recipe.fixedCheckCommands ?? [], ...selected.fixedCheckCommands ?? [],
-    ...inherited, ...(quick?.enabled ? quick.standard_checks ?? [] : [])])];
+    ...inherited, ...builds, ...(quick?.enabled ? quick.standard_checks ?? [] : [])])];
   const supplementCommands = selected.supplementCommands.filter(id => !fixedCheckCommands.includes(id));
   const testProfile = selected.testProfile;
   const target = (name: string) => config.execution_targets[config.profiles[name]!.execution_target]!;
@@ -222,6 +256,12 @@ function reverifyChecks(config: Loaded['config'], original: OriginalRun, task: H
     target(recipe.developProfile), target(testProfile), { skipSelfCheck: true });
   if (task.hotfix) checkProductionTargets(config, recipe.developProfile, testProfile);
   return { testProfile, fixedCheckCommands, supplementCommands };
+}
+
+function assertReviewAllowsRecheck(state: DeliveryState) {
+  if ((state.reviewPending && state.reviewPending.last?.decision !== 'recheck') || state.reviewedFix) {
+    throw new Error('[AW_QA_REVIEW] 总控须先核实缺陷并选择 recheck。已有返修批准时请继续原运行。');
+  }
 }
 
 export async function checkReverify(opts: AuthorityOptions, original: OriginalRun, authority: Loaded, effective: Loaded) {
@@ -245,6 +285,9 @@ export async function checkReverify(opts: AuthorityOptions, original: OriginalRu
       ({ handoff: { status, detail }, budget });
     if (invalidStage(state.stage)) return result('invalid', missingHandoff);
     try {
+      await assertNoPremerge(original.store, state.runId);
+      await requirePublished(original.store, state);
+      assertReviewAllowsRecheck(state);
       const lease = await readLeaseOwner(repo, state.runId);
       if (lease.status === 'invalid') return result('invalid', '无法核对原运行的锁。请在原调度端查看运行状态。');
       if (lease.status === 'live' || lease.status === 'unknown_host') {
@@ -267,11 +310,15 @@ export async function checkReverify(opts: AuthorityOptions, original: OriginalRu
       } catch {
         return result('invalid', '项目要求开发与 QA 分属不同主机。请在符合要求且持有原归属的受信调度端复验。');
       }
-      reverifyChecks(effective.config, original, prior.task);
+      await reverifyChecks(repo, effective.config, original, prior);
       const budget = await readBudget(original, authority.config.max_reverify ?? 2);
       if (budget.usedAttempts >= budget.limit) return result('limit', limitMessage(budget), budget);
       return result('ready', '本地候选和开发交接可核对。请在正式复验前确认原运行仍处于可切换节点。', budget);
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && /^\[AW_(?:PREMERGE_RESERVED|QA_REVIEW|PUBLICATION)\]/.test(error.message)) return result('invalid', error.message);
+      if (error instanceof Error && error.message.startsWith('[AW_UNKNOWN_CHECK_COMMAND]')) {
+        return result('invalid', '[AW_UNKNOWN_CHECK_COMMAND] 拟选 QA 目标缺少原候选或当前任务所需的检查。请先登记对应命令。');
+      }
       return result('invalid', '本地交接、候选、保留草稿或拟选检查配置无法核实。请核对原运行的交接与配置。');
     }
   }
@@ -282,6 +329,8 @@ export async function reverify(opts: AuthorityOptions & { overridePath?: string 
   return withLease(repo, runId, async () => {
     const original = await readReverifyRun(repo, runId);
     await assertNoPremerge(original.store, runId);
+    await requirePublished(original.store, original.state);
+    assertReviewAllowsRecheck(original.state);
     const { state, saved } = original;
     const authority = await reverifyAuthority(opts);
     await checkRetainedDraft(repo, original, false);
@@ -304,7 +353,7 @@ export async function reverify(opts: AuthorityOptions & { overridePath?: string 
     if (saved.recipe.gitlabIssue && saved.recipe.gitlabIssue !== approved.id) throw new Error('Reverify requires the original task backend');
     const inherited = backend instanceof GitLabTaskBackend && saved.recipe.repairHosts
       ? await landedChecks(repo, original, backend) : [];
-    const checks = reverifyChecks(config, original, approved.task, inherited);
+    const checks = await reverifyChecks(repo, config, original, prior, inherited);
     validateReverifyQa(config, checks.testProfile);
     const recipe: DeliveryRecipe = {
       ...saved.recipe, reworkOrigin: undefined, ...checks,

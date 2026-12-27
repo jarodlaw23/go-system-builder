@@ -1,7 +1,8 @@
+import { approveFixtureFix } from './review-helper.ts';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { hostname, tmpdir } from 'node:os';
+import { hostname, tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -72,6 +73,8 @@ console.log(JSON.stringify({request_id:p.request_id,tested_commit:p.candidate_sh
 console.log(JSON.stringify({candidate_sha:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),build_id:'synthetic-demo'}));`);
   const config = { ...await readData('config/agents.example.yaml') as object,
     ...await readData('config/project.example.yaml') as object } as AgentConfig;
+  config.allowed_trigger_users = [userInfo().username];
+  config.dispatcher_host = hostname();
   config.runtimes.codex = { kind: 'codex', node_script_path: worker };
   config.runtimes.qa = { kind: 'generic-cli', node_script_path: qa, args: ['{{model}}'] };
   config.tool_profiles.write = { allowed_tools: ['workspace-write'] };
@@ -107,7 +110,15 @@ console.log(JSON.stringify({candidate_sha:execFileSync('git',['rev-parse','HEAD'
     return state;
   };
   const active = async () => {
-    const done = run(['run', 'delivery', '--request', recipePath], ['--global', configPath]);
+    let done = run(['run', 'delivery', '--request', recipePath], ['--global', configPath]);
+    if (repairing) {
+      const pending = JSON.parse((await done).out);
+      await approveFixtureFix(temp, pending, async (...args) => {
+        const result = await run(args, ['--global', configPath]);
+        return { code: result.code!, stdout: result.out, stderr: result.err };
+      });
+      done = run(['resume', '--run', pending.runId], ['--global', configPath]);
+    }
     const expired = Symbol();
     const seen = await Promise.race([until(async () => JSON.parse(await readFile(ready, 'utf8'))), done.then(() => expired)]);
     if (seen === expired) assert.fail(`Expected live edit: ${JSON.stringify(await done)}`);

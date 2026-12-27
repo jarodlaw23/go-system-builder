@@ -55,7 +55,7 @@ async function fixture(t) {
     const issue = issues.find(row => row.iid === Number(issueId));
     if (path === 'issues' && method === 'GET') return json(issues);
     if (path === 'issues' && method === 'POST') {
-      const created = { iid: issues.length + 1, title: input.title, description: input.description, labels: input.labels.split(','),
+      const created = { iid: issues.length + 1, state: 'opened', title: input.title, description: input.description, labels: input.labels.split(','),
         updated_at: issueTime };
       issues.push(created);
       return json(created);

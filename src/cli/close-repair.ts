@@ -1,14 +1,14 @@
+import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { loadConfig } from '../config/loader.js';
 import { isSafeId, readLeaseOwner } from '../engine/lease.js';
-import { checkRepairEvidence, verifySealedPass } from '../engine/runner-delivery.js';
+import { checkRepairEvidence } from '../engine/runner-delivery.js';
 import { assertNoPremerge } from '../engine/store.js';
 import { assertDescendant, isProtectedBranch, isSha } from '../integrations/git.js';
 import { GitLabTaskBackend, gitlabId } from '../integrations/gitlab.js';
 import { proveLanding, readPremerge, withRepairLeases } from './linked-repair.js';
 import { readJournal, type Journal, type Pair } from './repair-journal.js';
-import { authorizeReverify, readReverifyRun, requireRepairHandoff, reverifyAuthority } from './reverify.js';
+import { authorizeReverify, readReverifyRun, requireRepairHandoff, reverifyAuthority, sealedRunConfig } from './reverify.js';
 
 type Run = Awaited<ReturnType<typeof readReverifyRun>>;
 type Entry = Awaited<ReturnType<GitLabTaskBackend['readRepairIssue']>>;
@@ -32,16 +32,42 @@ function sameTask(run: Run, expected: Binding) {
     '后续运行与原任务、设计版本、分支或 MR 不符。');
 }
 
+// A blocked/inconclusive retry changes the QA request, but neither the run nor
+// the commit. Older archives can prove just the final hop via retryFromRequestId.
+async function checkQaRetries({ state, store }: Run, first: string, landed: string) {
+  const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+  const seen = new Set<string>();
+  let request = first, previous: string | undefined;
+  while (request !== state.requestId) {
+    verify(isSafeId(request) && !seen.has(request) && seen.size < state.history.length, '复验请求历史重复或无效。');
+    seen.add(request);
+    const raw = await store.readArtifact(state.runId, 'qa-' + digest(request) + '.json');
+    const retry = JSON.parse(raw ?? 'null');
+    const report = retry?.report;
+    verify(report?.request_id === request && report.tested_commit === landed &&
+      (report.status === 'blocked' || report.status === 'inconclusive') &&
+      retry.seal?.requestId === request && retry.seal.digest === digest(JSON.stringify(report, null, 2)),
+      '复验重试归档或封存校验失败，请从原调度端核对运行记录。');
+    const next = retry.nextRequestId ?? (state.retryFromRequestId === request ? state.requestId : undefined);
+    verify(typeof next === 'string' && isSafeId(next),
+      '缺少连续复验的请求交接，旧版多次重试无法自动追溯。请由总控核对原调度端记录及各次验收报告，人工确认后处理。');
+    previous = request;
+    request = next;
+  }
+  verify(previous === state.retryFromRequestId, '复验请求与最近重试记录不符。');
+}
+
 async function checkTicket(run: Run, ticket: Ticket, parent: Binding, landed: string, child?: string) {
   const { state, saved, store } = run;
   verify(ticket.run === state.runId && ticket.config === saved.configHash &&
-    (ticket.rework ? ticket.request === ticket.run : ticket.request === state.requestId || ticket.request === state.retryFromRequestId), '后续运行请求或配置不符。');
+    (!ticket.rework || ticket.request === ticket.run), '后续运行请求或配置不符。');
   if (ticket.rework) {
     const source = JSON.parse(await store.readArtifact(state.runId, 'rework-source.json') ?? 'null');
     verify(state.reworkLanding === landed && saved.recipe.reworkOrigin === parent.run && source?.parent === parent.run && source.child === child &&
       source.landed === landed && source.authorization && source.authorization === ticket.rework.authorization,
       '缺少对应的原单返修授权或返修起点。');
   } else {
+    await checkQaRetries(run, ticket.request, landed);
     const source = JSON.parse(await store.readArtifact(state.runId, 'repair-source.json') ?? 'null');
     verify(child && source?.child === child && source.previous === parent.candidate && source.landed === landed &&
       state.reverifyFromRunId === parent.run && saved.recipe.reverify && state.candidateSha === landed,
@@ -49,9 +75,10 @@ async function checkTicket(run: Run, ticket: Ticket, parent: Binding, landed: st
   }
 }
 
-// Follow actual ownership backwards through same-candidate QA retries and
-// authorized pre-merge edits. An ancestor in Git alone cannot prove this handoff.
-async function verifyContinuation(repo: string, current: Run, journal: Journal, ids: Set<string>) {
+// Follow actual ownership backwards. A later repair of the same MR must
+// independently prove its child, landing and ticket, not just Git ancestry.
+async function verifyContinuation(repo: string, current: Run, journal: Journal, ids: Set<string>,
+  inspectSibling: (id: string) => Promise<Journal>) {
   const { pair: { parent, child }, next, landed } = journal;
   verify(next && landed, '尚未确认合回和原单重验。');
   const original = await readReverifyRun(repo, parent.run);
@@ -72,8 +99,18 @@ async function verifyContinuation(repo: string, current: Run, journal: Journal, 
     const priorId = state.reverifyFromRunId ?? saved.recipe.reworkOrigin;
     verify(priorId && priorId !== parent.run, '无法追溯原单当前候选到合回后的运行。');
     const prior = await readReverifyRun(repo, priorId);
-    if (state.reverifyFromRunId) {
-      verify(saved.recipe.reverify && prior.state.candidateSha === state.candidateSha, '复验期间提交发生变化。');
+    const sourceName = state.reverifyFromRunId ? 'repair-source.json' : 'rework-source.json';
+    const raw = await run.store.readArtifact(state.runId, sourceName);
+    const source = raw === undefined ? undefined : JSON.parse(raw);
+    if (source?.child !== undefined) {
+      verify(typeof source.child === 'string' && isSafeId(source.child), '同层修复来源无效。');
+      const sibling = await inspectSibling(source.child);
+      verify(sibling.landed && sibling.next && isDeepStrictEqual(sibling.pair.parent, reference(prior)) &&
+        Boolean(sibling.next.rework) === !state.reverifyFromRunId, '同层修复与上次父单候选不符。');
+      await checkTicket(run, sibling.next, sibling.pair.parent, sibling.landed, source.child);
+      await assertDescendant(repo, sibling.landed, state.candidateSha);
+    } else if (state.reverifyFromRunId) {
+      verify(raw === undefined && saved.recipe.reverify && prior.state.candidateSha === state.candidateSha, '复验期间提交发生变化。');
     } else {
       const record = await readPremerge(prior);
       verify(record?.next, '缺少合并前返修记录。');
@@ -87,26 +124,6 @@ async function verifyContinuation(repo: string, current: Run, journal: Journal, 
 
 type Options = { projectRoot: string; globalPath?: string };
 
-// A later model switch may postdate the repair. Only the sealed QA model
-// may be substituted in memory, and the entire original hash must still match.
-async function closureConfig(opts: Options, { state, saved, store }: Run) {
-  const current = await loadConfig({ ...opts, runId: state.runId });
-  if (current.config_hash === saved.configHash) return current;
-  const role = saved.recipe.testProfile;
-  const pass = await verifySealedPass(store, state);
-  const model = pass.result?.actual_model;
-  const message = '原运行配置指纹已改变，请核对原配置和调度端。';
-  verify(pass.ok && typeof model === 'string' && Object.hasOwn(current.config.profiles, role) &&
-    current.config.profiles[role]!.model !== model, message);
-  const override = current.overrideSnapshot() ?? {};
-  const profiles = (override.profiles ?? {}) as Record<string, object>;
-  const original = await loadConfig({ ...opts, override: { ...override, profiles: {
-    ...profiles, [role]: { ...profiles[role], model },
-  } } });
-  verify(original.config_hash === saved.configHash, message);
-  return original;
-}
-
 async function inspect(opts: Options, childId: string, rootId: string) {
   const repo = opts.projectRoot;
   const authority = await reverifyAuthority(opts);
@@ -118,16 +135,15 @@ async function inspect(opts: Options, childId: string, rootId: string) {
   const ids = new Set<string>(), entries: Entry[] = [], seen = new Set<string>();
   const bindings: Binding[] = [];
   let actor: string | undefined;
-  let run = await readReverifyRun(repo, childId);
-  for (;;) {
+  const inspectRun = async (run: Run, root: boolean) => {
     const { state, saved, store } = run;
-    const ref = reference(run), root = ref.run === rootId;
+    const ref = reference(run);
     verify(!seen.has(ref.issue) && !bindings.some(b => b.mr === ref.mr || b.plan === ref.plan), '关联修复关系重复或循环。');
     ids.add(ref.run);
     seen.add(ref.issue);
     bindings.push(ref);
     await assertNoPremerge(store, ref.run);
-    const snapshot = await closureConfig(opts, run);
+    const snapshot = await sealedRunConfig(opts, run);
     const auth = await authorizeReverify(repo, run, authority, snapshot.config);
     verify(auth.source === 'gitlab' && auth.allowed && auth.actor && (!actor || actor === auth.actor) &&
       (await backend.deliveryOwner(ref.issue))?.runId === ref.run, '当前账号或运行归属不符。');
@@ -160,11 +176,10 @@ async function inspect(opts: Options, childId: string, rootId: string) {
       mr.target_branch === ref.target && ref.source === backend.canonicalWorkBranch(ref.issue, item.task) &&
       ref.source !== config.target_branch && ref.source !== project.default_branch && !isProtectedBranch(ref.source),
       '项目、已合并 MR、来源、目标或提交不符。');
-    entries.push(item);
     const journal = await readJournal(run);
     if (root) {
-      verify(entries.length > 1 && !journal && ref.target === config.target_branch, '必须指定实际合入集成分支的最终根单。');
-      break;
+      verify(entries.length > 0 && !journal && ref.target === config.target_branch, '必须指定实际合入集成分支的最终根单。');
+      return { item, journal: undefined };
     }
     verify(journal?.landed && journal.next && item.task.depth === 'bug_fix' && !item.task.depends_on.length &&
       ref.target !== config.target_branch && journal.pair.project === project.id &&
@@ -175,12 +190,24 @@ async function inspect(opts: Options, childId: string, rootId: string) {
       '缺少匹配的合回记录或指定的根单不正确。');
     await assertDescendant(repo, ref.base, ref.candidate);
     await proveLanding(repo, undefined, journal.pair, { sha: journal.landed, squash: mr.squash_commit_sha });
+    return { item, journal };
+  };
+  const inspectSibling = async (id: string) => {
+    const { journal } = await inspectRun(await readReverifyRun(repo, id), false);
+    verify(journal, '缺少同层修复的合回记录。');
+    return journal;
+  };
+  let run = await readReverifyRun(repo, childId);
+  for (;;) {
+    const { item, journal } = await inspectRun(run, run.state.runId === rootId);
+    entries.push(item);
+    if (!journal) break;
     const owner = await backend.deliveryOwner(journal.pair.parent.issue);
     verify(owner?.runId, '无法确认父单当前归属。');
     run = await readReverifyRun(repo, owner.runId);
-    await verifyContinuation(repo, run, journal, ids);
+    await verifyContinuation(repo, run, journal, ids, inspectSibling);
   }
-  const locks = [...Array.from(ids).sort(), ...entries.map(e => backend.deliveryKey(e.id)).sort()];
+  const locks = [...Array.from(ids).sort(), ...Array.from(seen, id => backend.deliveryKey(id)).sort()];
   return { backend, entries, locks, actor, bindings };
 }
 

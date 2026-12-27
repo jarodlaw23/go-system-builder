@@ -13,6 +13,8 @@ import { authorizeReverify, reverifyAuthority, readReverifyRun, requireRepairHan
 type Stage = 'unverified' | 'awaiting_merge' | 'awaiting_deployment' | 'rolled_back' | 'awaiting_sync' | 'verified';
 type Branch = { branch: string; head: string; contains_fix: boolean };
 type Status = {
+  // contains_fix is the legacy ancestry flag. A revert can retain that ancestry.
+  effect_verified: false;
   closed?: boolean; run_id: string; stage: Stage; next: string; rolled_back: boolean | null; rollback_ref?: string;
   issue?: string; mr_iid?: number; candidate_sha?: string; production_branch?: string; base_sha?: string;
   merged_sha?: string; environment?: string; deployment_id?: number; deployed_sha?: string;
@@ -110,7 +112,7 @@ export async function latestProduction(backend: GitLabTaskBackend, environment: 
 
 export async function checkHotfixStatus(repo: string, runId: string, globalPath?: string, overridePath?: string): Promise<Status> {
   if (!isSafeId(runId)) throw new Error('Invalid run ID');
-  const status: Status = { run_id: runId, stage: 'unverified', rolled_back: null,
+  const status: Status = { run_id: runId, effect_verified: false, stage: 'unverified', rolled_back: null,
     next: '核对原运行、项目配置指纹及热修审批。若使用过 --override，请提供原覆盖文件。' };
   const report = (stage: Stage, next: string): Status => ({ ...status, stage, next });
   try {
@@ -207,7 +209,7 @@ export async function checkHotfixStatus(repo: string, runId: string, globalPath?
       await head(api, integration) === status.integration.head && await head(api, stage) === status.staging.head &&
       isDeepStrictEqual(await latestProduction(api, environment), current) && (await api.deliveryOwner(issue))?.runId === runId);
     await assertNoPremerge(store, runId);
-    return report('verified', '已核实生产合并、生产发布及两个分支的提交包含关系。本次查询未执行部署或关单。');
+    return report('verified', '已核实生产合并、生产发布及两个分支的提交包含关系。实际修复效果尚未验证，请在两个回流分支分别执行缺陷回归，核对后续提交是否撤销修复。本次查询未执行部署或关单。');
   } catch {
     // Keep local paths, responses and credentials out of the status JSON.
     return { ...report('unverified', status.next), rolled_back: null };

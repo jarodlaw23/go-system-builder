@@ -1,3 +1,4 @@
+import { approveFixtureFix } from './review-helper.ts';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -148,7 +149,13 @@ async function cliFixture(t: TestContext) {
   };
   const start = async () => {
     await approve(f.base, task);
-    const result = await run('run', 'delivery', '--plan-key', task.plan_key);
+    let result = await run('run', 'delivery', '--plan-key', task.plan_key);
+    for (let i = 0; i < 2; i++) {
+      const pending = JSON.parse(result.stdout);
+      assert.equal(pending.testFixes, i);
+      await approveFixtureFix(f.root, pending, run);
+      result = await run('resume', '--run', pending.runId);
+    }
     assert.equal(result.code, 1, result.stderr || result.stdout);
     const state = JSON.parse(result.stdout) as DeliveryState;
     assert.equal(state.stage, 'PausedDesign', state.reason + '\n' +
@@ -156,7 +163,12 @@ async function cliFixture(t: TestContext) {
     assert.equal(state.testFixes, 2);
     return state;
   };
-  const resume = (runId: string) => run('resume', '--run', runId);
+  const resume = async (runId: string) => {
+    const result = await run('resume', '--run', runId);
+    if (!result.stdout || !JSON.parse(result.stdout).reviewPending) return result;
+    await approveFixtureFix(f.root, JSON.parse(result.stdout), run);
+    return run('resume', '--run', runId);
+  };
   const json = async (runId: string, name: string) => JSON.parse((await f.store.readArtifact(runId, name))!);
   const save = (runId: string, name: string, value: object) => f.store.writeArtifact(runId, name, JSON.stringify(value));
   const stages = async () => (await readFile(capture, 'utf8')).trim().split('\n').map(line => JSON.parse(line));

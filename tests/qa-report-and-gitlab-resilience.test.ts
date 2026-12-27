@@ -145,7 +145,7 @@ async function gitlabFixture(t: TestContext) {
   };
   const prefix = '/api/v4/projects/42/';
   const respond = async (url: URL, method: string, raw: string) => {
-    if (url.pathname === '/api/v4/user') return Response.json({ id: 101 });
+    if (url.pathname === '/api/v4/user') return Response.json({ id: 101, username: userInfo().username });
     if (!url.pathname.startsWith(prefix)) return new Response(null, { status: 404 });
     const path = url.pathname.slice(prefix.length);
     const input = raw ? JSON.parse(raw) : {};
@@ -346,15 +346,33 @@ if (p.stage !== 'test') {
     } },
   }));
   const prompts = async () => (await readFile(paths.prompts, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-  return { ...f, flags, approve, run, control, prompts };
+  const review = async (id: string) => {
+    const args = [...flags, '--run', id];
+    assert.equal(await lifecycle('review-qa', args), 0);
+    const { review_id } = JSON.parse(String(display.mock.calls.at(-1)!.arguments[0]));
+    const file = join(f.root, 'decision.json');
+    await writeFile(file, JSON.stringify({ review_id, decision: 'fix', scope: 'Only the reported issue',
+      evidence: 'Reproduced on the original candidate', reason: 'Required by approved design' }));
+    assert.equal(await lifecycle('review-qa', [...args, '--request', file]), 0);
+  };
+  return { ...f, flags, approve, run, control, prompts, review };
 }
 
 test('QA prompt retains hard receipt checks and the tight envelope keeps the redacted repair dossier', async t => {
   const f = await deliveryFixture(t);
+  const previous = process.env.WORKFLOW_RESILIENCE_FIXTURE_TOKEN;
+  process.env.WORKFLOW_RESILIENCE_FIXTURE_TOKEN = 'synthetic-fake-local-api-credential';
+  t.after(() => {
+    if (previous === undefined) delete process.env.WORKFLOW_RESILIENCE_FIXTURE_TOKEN;
+    else process.env.WORKFLOW_RESILIENCE_FIXTURE_TOKEN = previous;
+  });
   const description = 'observed behavior '.repeat(3_345);
   const item = task('BUDGET', { risks: ['product issue'], description });
   await f.approve(f.base, [item]);
-  const run = await f.run('start', item.plan_key);
+  const paused = await f.run('start', item.plan_key);
+  assert.ok(paused.reviewPending);
+  await f.review(paused.runId);
+  const run = await f.run('resume', paused.runId);
   assert.equal(run.stage, 'AwaitingMerge', run.reason + '\n' + await f.store.readArtifact(run.runId, 'transcript.jsonl'));
   const prompts = await f.prompts();
   const qa = prompts.find(p => p.stage === 'test');

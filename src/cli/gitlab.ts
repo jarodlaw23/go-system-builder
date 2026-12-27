@@ -1,3 +1,4 @@
+import { recoverQaPublication } from './qa-publication.js';
 import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
@@ -116,6 +117,7 @@ export async function gitlabCli(argv: string[]): Promise<number> {
       repo, role, dispatcherHost: dispatch.authorityHost, scope: { dispatch, policy },
       backend: new GitLabTaskBackend(repo, dispatch.gitlab, dispatch.actors, policy),
       checkScope,
+      recoverPublication: (run, ticket) => recoverQaPublication(opts, run, ticket),
       async prepare(next) {
         const loaded = await loadConfig({ ...opts, planKey: next.task.plan_key });
         const { config, config_hash, overrideSnapshot } = loaded;

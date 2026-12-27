@@ -26,6 +26,7 @@ const finished = (state: DeliveryState) => (state.stage === 'AwaitingMerge' || s
 export async function withPriorityQueue<T>(options: {
   repo: string; dispatcherHost: string; role: Role; scope: unknown; backend: Board;
   checkScope(): Promise<void>;
+  recoverPublication?(run: string, ticket: { issue: string; plan: string }): Promise<boolean>;
   prepare(task: Task): Promise<{ configHash: string; start(runId: string, recovering: boolean): Promise<DeliveryState> }>;
 }, drain: (pick: PickTask, dispatch: Dispatch) => Promise<T>): Promise<T> {
   const { repo, dispatcherHost, role, backend } = options;
@@ -76,7 +77,12 @@ export async function withPriorityQueue<T>(options: {
         id = origin;
       }
       if (state.stage !== 'Cancelled') {
+        if (state.reviewPending) {
+          await options.recoverPublication?.(run, ticket);
+          return stop('[AW_QA_REVIEW] 保留原运行，请由总控核实事实与必要性。review-qa --run ' + run);
+        }
         if (!finished(state)) return resume(run);
+        if (state.stage === 'AwaitingMerge') await options.recoverPublication?.(run, ticket);
         const published = await backend.getEntry(ticket.plan);
         if (published?.id !== ticket.issue || published.routing.passed_qa_sha !== state.passedQaSha ||
             published.routing.candidate_sha !== state.candidateSha ||

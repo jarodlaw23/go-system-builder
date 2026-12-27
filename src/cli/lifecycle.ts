@@ -1,3 +1,6 @@
+import { requirePublished } from '../engine/publication.js';
+import { createIntent } from './production.js';
+import { recoverQaPublication } from './qa-publication.js';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { hostname, userInfo } from 'node:os';
@@ -8,7 +11,7 @@ import { loadConfig, readData } from '../config/loader.js';
 import { consumeTestRequest, dispatchOnce, type Consume, type TestNote, type TestRequest } from '../engine/dispatcher.js';
 import { mergeHeadGate } from '../engine/gates.js';
 import { isSafeId, requestLeaseCancellation, requestLeasePause, withLease } from '../engine/lease.js';
-import { assertManifestTimeoutsMatch, type DeliveryInput, type DeliveryState, runDelivery, runSnapshot, sessionSummary, verifySealedPass } from '../engine/runner-delivery.js';
+import { assertManifestTimeoutsMatch, checkRepairEvidence, type DeliveryInput, type DeliveryState, runDelivery, runSnapshot, sessionSummary, verifySealedPass } from '../engine/runner-delivery.js';
 import { assertObservabilityOptions, formatRunSummary, readRunObservability } from '../engine/run-observability.js';
 import { isPauseSource, isTerminal, transition } from '../engine/state-machine.js';
 import { assertNoPremerge, FileStateStore } from '../engine/store.js';
@@ -17,6 +20,7 @@ import { GitLabHttpError, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertWorktreeCapability, recoverOwnedWorktree } from '../integrations/worktree.js';
 import { clearOrcaDraft, finalizeOrcaRun } from '../integrations/orca.js';
 import { reverify } from './reverify.js';
+import { reviewQa, checkReviewedFix } from './review-qa.js';
 import { linkedRepair, reworkParent } from './linked-repair.js';
 import { beginDelivery, deliveryRecipe, deriveDeliveryRecipe, publishDelivery, readWorkflowInput, requireQaProbe, resolveApprovedTask, resolveEffectiveTimeouts, runWorkflowCommand, savedRecipe, taskBackend, type DeliveryRecipe } from './workflows.js';
 
@@ -46,6 +50,13 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
   } });
   const repo = await realpath(resolve(values.project ?? '.')), store = new FileStateStore(repo);
   const opts = { projectRoot: repo, globalPath: values.global, overridePath: values.override };
+  if (command === 'review-qa') {
+    if (!values.run || values.request === '' ||
+        Object.keys(values).some(key => !['project', 'global', 'override', 'run', 'request'].includes(key))) {
+      throw new Error('Use review-qa --run ID [--request FILE]');
+    }
+    return reviewQa(opts, values.run, values.request);
+  }
   if (command === 'rework' || values['confirm-rework'] !== undefined) {
     const valid = new Set(['project', 'global', 'run', 'after-repair', 'request', 'confirm-rework']);
     if (command !== 'rework' || !values.run || values['after-repair'] === '' || !values.request ||
@@ -218,10 +229,10 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       'For a different configuration start a new run with fresh QA evidence.');
   }
   if (command === 'approve' && values.merge) {
-    return withLease(repo, runId, async lease => {
+    const backend = taskBackend(repo, config);
+    const approve = () => withLease(repo, runId, async lease => {
       await assertNoPremerge(store, runId);
       const state = await read();
-      const backend = taskBackend(repo, config);
       if (state.stage !== 'Done' && state.stage !== 'AwaitingMerge') throw new Error('An independent QA pass is required');
       const { planKey, mrIid, baseSha } = saved.recipe;
       const gitlab = backend instanceof GitLabTaskBackend ? backend : undefined;
@@ -243,15 +254,17 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       if (mr && (!finalTarget || !mr.targetBranch)) throw new Error('Missing GitLab MR target branch');
       if (gitlab && entry) {
         const owner = await gitlab.deliveryOwner(entry.id);
-        if ((owner && owner.runId !== runId) || (route?.request_id &&
-            ![runId, state.requestId].includes(route.request_id))) throw new Error('Superseded GitLab QA owner or request');
+        if ((saved.recipe.gitlabIssue && saved.recipe.gitlabIssue !== entry.id) ||
+            (owner && owner.runId !== runId) || (route?.request_id &&
+            ![runId, state.requestId, state.retryFromRequestId].includes(route.request_id))) throw new Error('Superseded GitLab QA owner or request');
         const originalTarget = saved.recipe.targetBranch ?? route?.target_branch;
         if (originalTarget !== finalTarget && (!originalTarget || !entry.task.depends_on.length ||
             !(await gitlab.assertDependenciesMerged(planKey)).includes(originalTarget))) {
           throw new Error('The GitLab MR does not target the intended branch. For a linked repair use --repair-of PARENT.');
         }
       }
-      if ((route?.mr_iid && route.mr_iid !== mrIid) || (route?.passed_qa_sha && route.passed_qa_sha !== state.passedQaSha) ||
+      if ((route?.work_branch && saved.recipe.workBranch && route.work_branch !== saved.recipe.workBranch) ||
+          (route?.mr_iid && route.mr_iid !== mrIid) || (route?.passed_qa_sha && route.passed_qa_sha !== state.passedQaSha) ||
           (route?.candidate_sha && route.candidate_sha !== state.candidateSha)) {
         throw new Error('GitLab handoff no longer matches the approved candidate');
       }
@@ -262,6 +275,28 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       const requireSealedPass = async () => {
         const passCheck = await verifySealedPass(store, state);
         if (!passCheck.ok) throw new Error('Cannot merge or confirm PASS: ' + passCheck.reason);
+        // Reconciliation records a merge that already happened. Only a new
+        // merge can be stopped when the supporting command receipts are lost.
+        if (state.stage === 'Done' || mr?.state === 'merged') return;
+        const input = JSON.parse(manifest);
+        const profile = config.profiles[saved.recipe.testProfile];
+        const target = profile && config.execution_targets[profile.execution_target];
+        // Legacy task-only snapshots have no receipt index. Do not downgrade a
+        // modern snapshot with a damaged seal to that older format.
+        if (!gitlab && Object.keys(input).every(key => key === 'task') && !passCheck.seal?.proofs &&
+            !passCheck.seal?.files && !saved.recipe.fixedCheckCommands?.length && !saved.recipe.supplementCommands.length) return;
+        try {
+          if (!profile || !target || !isSha(input.base) || input.base !== saved.recipe.baseSha || !input.expectedBuildId ||
+              !isDeepStrictEqual(input.buildChecks, target.build_checks) ||
+              input.expectedBuildId !== config.environment_targets[profile.environment_target]?.expected_build_id ||
+              (input.configHash && input.configHash !== config_hash) ||
+              !isDeepStrictEqual(input.approval, approved.approval) ||
+              !isDeepStrictEqual(input.fixedCheckCommands ?? [], saved.recipe.fixedCheckCommands ?? []) ||
+              !isDeepStrictEqual(input.supplementCommands, saved.recipe.supplementCommands)) throw new Error();
+          await checkRepairEvidence(repo, store, state, input, target.kind === 'gitlab-ci' ? target.expected_ref_sha : undefined);
+        } catch {
+          throw new Error('Cannot merge or confirm PASS: QA receipts missing or inconsistent. Restore original evidence or reverify the candidate.');
+        }
       };
       if (state.stage === 'Done') {
         // A durable merge confirmation can outlive a failed task-store update.
@@ -280,6 +315,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       let stage: 'Done' | 'StaticGating' = mergeHeadGate(live, state.passedQaSha).status === 'passed' ? 'Done' : 'StaticGating';
       if (stage === 'Done') await requireSealedPass();
       if (stage === 'Done' && gitlab && mr && mrIid) {
+        if (mr.state !== 'merged') await requirePublished(store, state);
         const parents = await gitlab.assertDependenciesMerged(planKey);
         await gitlab.assertReady(planKey);
         const wrongTarget = mr.targetBranch !== finalTarget;
@@ -289,15 +325,15 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         }
         if (mr.state !== 'merged') {
           if (mr.state !== 'opened') throw new Error('The GitLab MR is neither open nor merged');
-          if (wrongTarget) await gitlab.retargetMergeRequest(mrIid, finalTarget!);
+          await gitlab.assertMergeReady(entry!, runId, mrIid, state.passedQaSha, mr.targetBranch!);
+          if (wrongTarget) await lease.fenced(() => gitlab.retargetMergeRequest(mrIid, finalTarget!));
           if (!values.execute) {
             console.log(JSON.stringify({ ...state, merge_check: 'ready_to_merge', mr_state: mr.state,
               ...(wrongTarget ? { retargeted_to: finalTarget } : {}),
               message: 'Confirm the run again after the MR is merged in GitLab.' }));
             return 0;
           }
-          if (wrongTarget) mr = await gitlab.getMergeRequestStatus(mrIid);
-          if (mr.targetBranch !== finalTarget) throw new Error('The GitLab MR does not target the intended branch');
+          if (wrongTarget) await gitlab.assertMergeReady(entry!, runId, mrIid, state.passedQaSha, finalTarget!);
           const expectedHeadSha = state.passedQaSha;
           try {
             mr = await lease.fenced(() => gitlab.mergeMergeRequest(mrIid, { expectedHeadSha }));
@@ -337,10 +373,22 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       console.log(JSON.stringify(output));
       return next.exitCode;
     });
+    return backend instanceof GitLabTaskBackend && saved.recipe.gitlabIssue
+      ? withLease(repo, backend.deliveryKey(saved.recipe.gitlabIssue), approve) : approve();
+  }
+  if (command === 'resume' && !values.to && config.gitlab) {
+    const current = await read();
+    if ((current.stage === 'AwaitingMerge' || current.reviewPending) && await recoverQaPublication(opts, runId)) {
+      const restored = await read();
+      console.log(JSON.stringify(restored));
+      return restored.exitCode;
+    }
   }
   const backend = taskBackend(repo, config);
   const resume = async () => {
     const state = await read();
+    if (state.reviewPending) throw new Error('[AW_QA_REVIEW] 总控先核实问题和修复必要性。review-qa --run ' + runId);
+    if (state.reviewedFix) await checkReviewedFix(opts, state);
     const resumeStage = command === 'submit' ? 'StaticGating' : values.to ??
       (state.stage === 'Paused' ? state.paused_from_stage : state.stage === 'PausedDesign' ? 'ReadyForDev' :
         state.stage === 'PausedRedline' ? 'StaticGating' : state.stage);
@@ -389,7 +437,9 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         recipe.baseBranch = config.gitlab?.base_branch ?? finalTargetBranch;
       }
     }
-    const { input, actions, settleOrca, stopProgress } = await deliveryRecipe(repo, config, recipe, false, { timeouts });
+    const pendingCreate = resumeStage === 'SelfChecking' && !!saved.recipe.mrIid &&
+      !!JSON.parse(await store.readArtifact(runId, createIntent) ?? 'null');
+    const { input, actions, settleOrca, stopProgress } = await deliveryRecipe(repo, config, recipe, false, { timeouts, pendingCreate });
     if (state.stage === 'PausedDesign' && resumeStage === 'ReadyForDev' && input.approval.specRevision !== recipe.baseSha) {
       throw new Error('Approved design changed during resume. Resume again with the current approval.');
     }
@@ -397,6 +447,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     try {
       const next = await runDelivery({ ...input, runId, resumeStage: resumeStage as DeliveryInput['resumeStage'],
         configHash: config_hash, recipe, redlineReviewed: values['redline-reviewed'] === true,
+        reviewQaFindings: locked.reviewQaFindings,
         fastFixOnCheckFailure: locked.fastFixOnCheckFailure ?? false,
         reverifyFromRunId: state.reverifyFromRunId, reverifyDepth: state.reverifyDepth,
         reverifyAttempts: state.reverifyAttempts }, actions);

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import type { FileStateStore } from '../engine/store.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentConfig } from '../config/loader.js';
 import { designGate } from '../engine/gates.js';
@@ -51,7 +53,7 @@ export async function checkProduction(repo: string, config: AgentConfig, api: Gi
 }
 
 export function bindHotfix(api: GitLabTaskBackend, source: { id: string; task: TaskSpec; routing: GitLabRouting },
-  recipe: DeliveryRecipe, starting: boolean): DeliveryRecipe {
+  recipe: DeliveryRecipe, starting: boolean, pendingCreate = false): DeliveryRecipe {
   const { task, id, routing } = source;
   const pin = task.hotfix!, target = pin.production_branch;
   const branch = api.canonicalWorkBranch(id, task);
@@ -60,7 +62,8 @@ export function bindHotfix(api: GitLabTaskBackend, source: { id: string; task: T
     routing.base_sha === pin.deployed_sha && (!routing.work_branch || routing.work_branch === branch) &&
     (!recipe.workBranch || recipe.workBranch === branch) && (!recipe.baseSha || recipe.baseSha === pin.deployed_sha) &&
     [recipe.baseBranch, recipe.targetBranch, recipe.finalTargetBranch].every(x => x === undefined || x === target) &&
-    (recipe.mrIid ?? null) === (routing.mr_iid ?? null), '审批、热修分支、MR 或生产基线不一致。');
+    ((recipe.mrIid ?? null) === (routing.mr_iid ?? null) ||
+      (pendingCreate && !starting && recipe.mrIid && !routing.mr_iid && !routing.passed_qa_sha)), '审批、热修分支、MR 或生产基线不一致。');
   requirePin(!starting || (recipe.reverify && recipe.mrIid && recipe.candidateSha === routing.candidate_sha) ||
     (!recipe.candidateSha && !recipe.verificationOnly && !recipe.mrIid && !routing.candidate_sha),
     '热修只能新建独立开发单，或沿原运行续跑、复验。');
@@ -79,8 +82,41 @@ export async function checkHotfixMr(repo: string, api: GitLabTaskBackend, mr: nu
   return current;
 }
 
+export const createIntent = 'hotfix-mr-create.json';
+
+// A source branch alone cannot identify a POST whose response was lost. Bind
+// a fresh nonce to this run before the first POST. On retry, list all states
+// (including closed or retargeted MRs) and accept only the unique original.
+export async function firstHotfixMr(store: FileStateStore, api: GitLabTaskBackend, ctx: DeliveryContext,
+  input: { project: number; actor: string; issue: string; source: string; mr?: number }) {
+  const { mr, ...origin } = input;
+  const raw = await store.readArtifact(ctx.runId, createIntent);
+  if (mr && (!raw || raw === 'null')) return;
+  const pin = ctx.task.hotfix!;
+  const key = { ...origin, run: ctx.runId, request: ctx.requestId, sha: ctx.candidateSha,
+    revision: ctx.approval.specRevision, target: pin.production_branch, base: pin.deployed_sha };
+  const prior = raw ? JSON.parse(raw) : undefined;
+  requirePin(!raw || (prior && isDeepStrictEqual(prior.key, key) && typeof prior.nonce === 'string' &&
+    /^[a-f0-9-]{36}$/.test(prior.nonce)), '首次建单记录与原热修不符。');
+  const existing = await api.pages<{ iid: number }>(
+    'merge_requests?source_branch=' + encodeURIComponent(input.source), ctx.signal, 20);
+  requirePin(existing.length <= 1 && (!existing.length || prior) && (!mr || mr === existing[0]?.iid),
+    '无法确认唯一的原热修 MR，请核对创建记录和源分支。');
+  const nonce = prior?.nonce ?? randomUUID();
+  if (prior && !existing.length) {
+    // A retry may only reuse the already pushed candidate. Never resurrect
+    // a branch an operator deleted or overwrite one they moved.
+    const branch = await api.request<{ name: string; commit: { id: string }; protected: boolean; default: boolean; can_push: boolean }>(
+      'repository/branches/' + encodeURIComponent(input.source));
+    requirePin(branch.name === input.source && branch.commit?.id === ctx.candidateSha && branch.protected === false &&
+      branch.default === false && branch.can_push === true, '首次建单时推送的热修分支已变更。');
+  }
+  return { marker: '热修交接编号 ' + nonce, iid: existing[0]?.iid,
+    record: prior ? undefined : JSON.stringify({ key, nonce }) };
+}
+
 export async function checkHotfixPublication(repo: string, api: GitLabTaskBackend, ctx: DeliveryContext,
-  binding: { project: number; actor: string; issue: string; mr: number; source: string; host: string; previous: string; stage?: string }) {
+  binding: { project: number; actor: string; issue: string; mr: number; source: string; host: string; previous: string; stage?: string; first?: string }) {
   const { project, actor, issue, mr, source, host, previous, stage } = binding;
   const pin = ctx.task.hotfix!, candidate = ctx.candidateSha;
   const repair = previous !== pin.deployed_sha;
@@ -91,6 +127,10 @@ export async function checkHotfixPublication(repo: string, api: GitLabTaskBacken
   }
   // A first publication's predecessor is the deployed baseline, never a valid MR head.
   const current = await checkHotfixMr(repo, api, mr, source, pin, candidate, repair ? previous : undefined);
+  if (binding.first) {
+    requirePin(!repair && current.description?.split(/\r?\n/).includes(binding.first) &&
+      current.author?.username === actor, '首次热修 MR 创建标识或创建账号不符。');
+  }
   const item = await api.getEntry(ctx.task.plan_key);
   requirePin(current.source_project_id === project && item?.id === issue && item.issue.state === 'opened' &&
     (item.issue.project_id === undefined || item.issue.project_id === project) &&
@@ -103,10 +143,13 @@ export async function checkHotfixPublication(repo: string, api: GitLabTaskBacken
   // An interrupted second push can advance the MR before its Issue is updated.
   // Only accept the recorded direct repair predecessor, never a foreign SHA.
   const pendingRepair = repair && current.sha === candidate && route.candidate_sha === previous;
-  requirePin(source === api.canonicalWorkBranch(issue, ctx.task) && route.work_branch === source &&
-    route.mr_iid === mr && route.base_sha === pin.deployed_sha && route.base_branch === pin.production_branch &&
+  const pendingFirst = Boolean(binding.first && current.sha === candidate &&
+    (!route.work_branch || route.work_branch === source) && (!route.mr_iid || route.mr_iid === mr) &&
+    (!route.candidate_sha || route.candidate_sha === candidate));
+  requirePin(source === api.canonicalWorkBranch(issue, ctx.task) &&
+    (pendingFirst || (route.work_branch === source && route.mr_iid === mr)) && route.base_sha === pin.deployed_sha && route.base_branch === pin.production_branch &&
     route.target_branch === pin.production_branch && route.final_target_branch === pin.production_branch &&
-    (route.candidate_sha === current.sha || pendingRepair) && !route.passed_qa_sha &&
+    (route.candidate_sha === current.sha || pendingRepair || pendingFirst) && !route.passed_qa_sha &&
     (!route.request_id || [ctx.requestId, ctx.runId, ctx.retryFromRequestId].includes(route.request_id)),
     '热修分支、候选或 MR 交接已变更。');
   if (current.sha !== candidate) return; // A genuine repair still needs a push against the previous commit.
@@ -117,5 +160,5 @@ export async function checkHotfixPublication(repo: string, api: GitLabTaskBacken
     `issues/${issue}/notes`, ctx.signal, 20);
   const replied = notes.some(note => !note.system && note.author?.username === actor &&
     note.body.startsWith('<!-- workflow-dispatcher:reply kind=dev_handoff -->\n') && note.body.split(/\r?\n/).includes(snapshot));
-  return { iid: mr, replied, pendingRepair, webUrl: 'web_url' in current && typeof current.web_url === 'string' ? current.web_url : undefined };
+  return { iid: mr, replied, pendingRepair, pendingFirst, webUrl: 'web_url' in current && typeof current.web_url === 'string' ? current.web_url : undefined };
 }

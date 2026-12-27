@@ -7,7 +7,7 @@
 ```text
 你（在 T3 Code / Orca 中只和总控对话）
   └─▶ Orchestrator 总控（AGENTS.md 自动识别需求 / Bug，全程人话汇报）
-        └─▶ agent-workflow 确定性引擎（隔离 Worktree · 静态删测红线 · 开发→独立只读 QA→按需返修→合并前核对）
+        └─▶ agent-workflow 确定性引擎（隔离 Worktree · 静态删测红线 · 开发→独立只读 QA→总控复核缺陷→按需返修→合并前核对）
 ```
 
 ---
@@ -31,7 +31,7 @@ npm run build
 | **全局安装** | `npm install -g .` | 稳定版本分发 | 更新后需重新 `npm run build && npm install -g .` |
 | **免装直跑** | `node /path/to/go-system-builder/dist/cli/index.js ...` | 临时试用 / 隔离环境 | 直接拉代码重编即可，不改全局 `PATH` |
 
-**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本源码版本为 `fw-v0.6.2`（[关联修复单收尾](docs/guides/advanced-reference.md#关联修复单收尾) · [快修、生产热修和队列](docs/guides/fast-fixes-and-hotfixes.md) · [合并前原单返修](docs/plans/fw-v0.5.10.md) · [FW-0508 原单返修与已接管工单修正](docs/plans/fw-v0.5.8.md) · [FW-0507 QA 报告与关联修复](docs/plans/fw-v0.5.7.md) · [FW-0506 QA 切换预检](docs/plans/fw-v0.5.6.md) · [FW-0505 原型范式](docs/plans/fw-v0.5.5.md) · [FW-0504 只读基线包](docs/plans/fw-v0.5.4.md) · [FW-0503 可观测与熔断](docs/plans/fw-v0.5.3.md) · [ADR-003 架构治理](docs/decisions/ADR-003-v05-architecture-and-governance.md)）。Orca 开发与返修会话在超时、异常降级或运行暂停时先将未提交改动快照保存至 `refs/agent-workflow/drafts/<runId>` 再回滚工作树并清理复用记录，无头回退与 Orca 共用同一阶段超时预算。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
+**团队升级**　维护人在已核准的源码版本运行 `npm ci && npm run build && npm pack`，经团队内部渠道分发生成的 `.tgz`。同事用 `npm install -g <tgz文件路径>` 安装，再到业务仓核对版本和 QA 目标。本源码版本为 `fw-v0.6.3`（[总控复核与交接恢复](docs/guides/advanced-reference.md#总控复核独立-qa-意见) · [关联修复单收尾](docs/guides/advanced-reference.md#关联修复单收尾) · [快修、生产热修和队列](docs/guides/fast-fixes-and-hotfixes.md) · [合并前原单返修](docs/plans/fw-v0.5.10.md) · [FW-0508 原单返修与已接管工单修正](docs/plans/fw-v0.5.8.md) · [FW-0507 QA 报告与关联修复](docs/plans/fw-v0.5.7.md) · [FW-0506 QA 切换预检](docs/plans/fw-v0.5.6.md) · [FW-0505 原型范式](docs/plans/fw-v0.5.5.md) · [FW-0504 只读基线包](docs/plans/fw-v0.5.4.md) · [FW-0503 可观测与熔断](docs/plans/fw-v0.5.3.md) · [ADR-003 架构治理](docs/decisions/ADR-003-v05-architecture-and-governance.md)）。Orca 开发与返修会话在超时、异常降级或运行暂停时先将未提交改动快照保存至 `refs/agent-workflow/drafts/<runId>` 再回滚工作树并清理复用记录，无头回退与 Orca 共用同一阶段超时预算。启用会话持久化后，自测返修和首轮 QA 返修可复用，第二轮 QA 返修起开启新会话。
 
 ```bash
 which agent-workflow
@@ -174,7 +174,7 @@ qa:  { runtime: claude, model: sonnet,      effort: medium }
 fix: { runtime: codex,  model: gpt-6.2-sol, effort: low }
 ```
 
-- 全局配置、项目层和任务或运行覆盖逐层按字段覆盖。项目层来自仓内 `.workflow/agents.yaml` 和 `.workflow/project.yaml`，或者一份互斥的仓外项目配置。同一文件内简写优先于同名 `profiles`。单改模型保留工具限制、主机和测试目标。没有配置 `fix` 时沿用 `dev`，`setup --dev` 已写入独立 `fix`。设置 `auto_fix: false` 可关闭自动返修。
+- 全局配置、项目层和任务或运行覆盖逐层按字段覆盖。项目层来自仓内 `.workflow/agents.yaml` 和 `.workflow/project.yaml`，或者一份互斥的仓外项目配置。同一文件内简写优先于同名 `profiles`。单改模型保留工具限制、主机和测试目标。没有配置 `fix` 时沿用 `dev`，`setup --dev` 已写入独立 `fix`。设置 `auto_fix: false` 可关闭自动返修。从 0.6.3 起，新运行的模型缺陷先由总控复核，`review-qa` 只允许批准限定范围的返修、要求复验或暂缓。固定命令失败仍按原配置快速处理。
 - `agent-workflow doctor --project .` 显示各角色的请求值和来源。省略 `--effort` 会继承原值。用 `role set --effort default` 清除继承并交给客户端决定。明确指定时 Codex 使用 `model_reasoning_effort`，Claude、agy 和 Orca Chat 使用 `--effort`。
 - Codex 的 `gpt-6.2-sol` 可指定 `low / medium / high / xhigh / max / ultra`。本次验证的客户端将 `max` 标为最高推理深度，`ultra` 还允许自动委派。使用前核对当前客户端的 [model/list](https://developers.openai.com/codex/app-server/) 或 Orca 的 `agent models --agent codex --json`。项目默认值不会被升级改写。
 - 新 QA 通道可按需运行 `agent-workflow doctor --project . --plan-key KEY --probe-qa`。仅支持固定参数的 Codex、Claude 和 agy。这会发起真实的只读模型调用，可能消耗额度。有 Read 权限时读取临时合成文件，否则只验证内联合成内容的 JSON 回复。普通 doctor 不做这次推理。探测通过仅说明该样本可用，别名背后的实际模型、强度和可用额度仍取决于客户端及服务。

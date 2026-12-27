@@ -105,7 +105,7 @@ export async function currentBranch(repo: string, options?: { signal?: AbortSign
 
 export async function pushCandidateBranch(repo: string, options: {
   remote?: string; candidateSha: string; branch: string; extraProtected?: Iterable<string>; signal?: AbortSignal;
-  expectedHead?: string; createOnly?: boolean;
+  expectedHead?: string; createOnly?: boolean; revisedBase?: string;
   retryDelaysMs?: readonly number[];
 }): Promise<void> {
   const remote = options.remote ?? 'origin';
@@ -116,45 +116,32 @@ export async function pushCandidateBranch(repo: string, options: {
     throw new Error(`Refusing to push candidate onto protected branch: ${options.branch}`);
   }
   const refspec = `${options.candidateSha}:refs/heads/${options.branch}`;
-  if (options.createOnly) {
-    // An empty lease creates only an absent ref. No retry may overwrite another author's hotfix.
-    if (options.expectedHead !== undefined) throw new Error('Ambiguous branch lease');
-    await gitNetwork(repo, ['push', '--porcelain', '--force-with-lease=refs/heads/' + options.branch + ':',
-      '--', remote, refspec], { signal: options.signal });
-    return;
-  }
+  if (options.createOnly && options.expectedHead !== undefined) throw new Error('Ambiguous branch lease');
   if (options.expectedHead !== undefined) {
     if (!isSha(options.expectedHead) || options.expectedHead === options.candidateSha) throw new Error('Expected a new repair commit');
-    await assertDescendant(repo, options.expectedHead, options.candidateSha);
-    // Compare the exact previous tip atomically. Never fall back to a blind push.
-    await gitNetwork(repo, ['push', '--porcelain', '--force-with-lease=refs/heads/' + options.branch + ':' + options.expectedHead,
-      '--', remote, refspec], { signal: options.signal });
-    return;
+    // Only a new design with a verified carry-over can replace the exact old tip on its new baseline.
+    if (options.revisedBase !== undefined && !isSha(options.revisedBase)) throw new Error('Invalid revised design baseline');
+    await assertDescendant(repo, options.revisedBase ?? options.expectedHead, options.candidateSha);
   }
+  // Every retry carries the original lease. A rejected update must never become an unconditional force push.
+  const lease = options.createOnly || options.expectedHead !== undefined
+    ? ['--force-with-lease=refs/heads/' + options.branch + ':' + (options.expectedHead ?? '')] : [];
   const { signal, retryDelaysMs = [3000, 10000] } = options;
   const denied = /\b(?:401|403)\b|auth(?:entication|orization) failed|permission denied|access denied|protected branch|remote rejected|pre-receive hook declined/i;
   const nonFastForward = /non-fast-forward|fetch first/i;
   const transient = /HTTP (?:error )?5\d\d\b|returned error: 5\d\d\b|RPC failed|unexpected disconnect|sideband packet|remote end hung up|connection reset|timed out|temporary failure|could not resolve/i;
-  const push = async (target: string) => {
-    signal?.throwIfAborted();
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await gitNetwork(repo, ['push', '--porcelain', '--', remote, target], { signal });
-        return;
-      } catch (error) {
-        const wait = retryDelaysMs[attempt];
-        if (signal?.aborted || wait === undefined || !(error instanceof Error) ||
-            denied.test(error.message) || nonFastForward.test(error.message) || !transient.test(error.message)) throw error;
-        await delay(wait, undefined, { signal });
-        signal?.throwIfAborted();
-      }
+  signal?.throwIfAborted();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await gitNetwork(repo, ['push', '--porcelain', ...lease, '--', remote, refspec], { signal });
+      return;
+    } catch (error) {
+      const wait = retryDelaysMs[attempt];
+      if (signal?.aborted || wait === undefined || !(error instanceof Error) ||
+          denied.test(error.message) || nonFastForward.test(error.message) || !transient.test(error.message)) throw error;
+      await delay(wait, undefined, { signal });
+      signal?.throwIfAborted();
     }
-  };
-  try {
-    await push(refspec);
-  } catch (error) {
-    if (signal?.aborted || !(error instanceof Error) || denied.test(error.message) || !nonFastForward.test(error.message)) throw error;
-    await push(`+${refspec}`);
   }
 }
 

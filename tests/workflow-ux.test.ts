@@ -1,3 +1,4 @@
+import { approveFixtureFix } from './review-helper.ts';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -361,11 +362,18 @@ for (const [kind, producer, repairStage] of [
     const f = await fixture(t, kind);
     if (producer === 'ci_fixed') await writeFile(f.configPath, JSON.stringify({ ...f.config, fast_fix_on_check_failure: false }));
     await f.approve();
-    const delivery = await f.run('run', 'delivery');
+    const first = await f.run('run', 'delivery');
+    assert.equal(first.code, 1, first.stderr);
+    const pending = JSON.parse(first.stdout);
+    await approveFixtureFix(f.root, pending, f.run);
+    const delivery = await f.run('resume', '--run', pending.runId);
     assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
     const state = JSON.parse(delivery.stdout) as DeliveryState;
     assert.equal(state.stage, 'AwaitingMerge');
     assert.equal(state.passedQaSha, state.candidateSha);
+    const fix = JSON.parse(await readFile(f.capture + '.fix', 'utf8'));
+    assert.equal(fix.directives.qa_review.scope, 'Only the reported fixture regression');
+    assert.doesNotMatch(fix.directives.instructions, /Resolve every issue/);
     const repair = state.history.indexOf(repairStage);
     assert(repair > state.history.indexOf('Testing'));
     assert.equal(state.history[repair + 1], 'StaticGating');
@@ -403,13 +411,18 @@ test('test repair compacts oversized path hints and retains the current failure 
   allowedFiles.push('receipt.txt', 'tests/receipt-check.txt');
   await writeFile(f.recipePath, JSON.stringify({ ...f.recipe, allowedFiles }));
   await f.approve();
-  const delivery = await f.run('run', 'delivery');
+  const first = await f.run('run', 'delivery');
+  assert.equal(first.code, 1, first.stderr);
+  const pending = JSON.parse(first.stdout);
+  await approveFixtureFix(f.root, pending, f.run);
+  const delivery = await f.run('resume', '--run', pending.runId);
   assert.equal(delivery.code, 0, delivery.stderr || delivery.stdout);
   const state = JSON.parse(delivery.stdout) as DeliveryState;
   assert.equal(state.stage, 'AwaitingMerge');
   const body = await readFile(f.capture + '.fix', 'utf8');
   assert(Buffer.byteLength(body) <= 65_536);
   const prompt = JSON.parse(body);
+  assert.equal(prompt.directives.qa_review.scope, 'Only the reported fixture regression');
   assert.deepEqual(prompt.directives.allowed_paths, [
     ...allowedFiles.slice(0, 32), '... (449 more authorized paths; enforced by git static gate)',
   ]);
