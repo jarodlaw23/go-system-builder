@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { environmentSecrets, redactText, runProcess } from '../adapters/process-tree.js';
 import { optionError, runtimeAdvice, runtimeFailure, type RuntimeFailure } from '../adapters/options.js';
 import type { TranscriptEntry } from '../adapters/interface.js';
+import { isSafeId } from '../engine/lease.js';
 import type { FileStateStore } from '../engine/store.js';
 import type { DesignApproval } from '../engine/gates.js';
 import type { TaskSpec } from './task-backend.js';
@@ -551,6 +552,25 @@ export class OrcaBridge {
   }
 }
 
+async function inheritedTaskWorktree(store: FileStateStore, runId: string, preferredPath?: string): Promise<string | undefined> {
+  const visited = new Set([runId]);
+  for (;;) {
+    const state = await store.readState<{ reverifyFromRunId?: unknown }>(runId);
+    const raw = state?.reverifyFromRunId == null ? await store.readArtifact(runId, 'local-recipe.json') : undefined;
+    const recipe = raw ? JSON.parse(raw) as { recipe?: { reworkOrigin?: unknown } } : undefined;
+    const parent = state?.reverifyFromRunId ?? recipe?.recipe?.reworkOrigin;
+    if (typeof parent !== 'string' || !isSafeId(parent) || visited.has(parent)) return;
+    visited.add(parent);
+    const bridge = await store.readArtifact(parent, 'orca-bridge.json');
+    const saved = bridge ? JSON.parse(bridge) as OrcaBridgeState : undefined;
+    const path = saved?.taskWorktreePath;
+    if (saved?.taskWorktreeOwned === true && typeof path === 'string' && path.length > 0) {
+      return preferredPath === undefined || preferredPath === path ? path : undefined;
+    }
+    runId = parent;
+  }
+}
+
 export async function finalizeOrcaRun(
   repo: string, store: FileStateStore, runId: string, planKey: string, finalStatus: 'completed' | 'todo',
 ): Promise<void> {
@@ -559,11 +579,17 @@ export async function finalizeOrcaRun(
   const check = await callOrca(repo, ['worktree', 'show', '--worktree', `path:${repo}`, '--json']);
   if (!check) return;
   try {
-    const raw = await store.readArtifact(runId, 'orca-bridge.json');
-    const saved = raw ? JSON.parse(raw) as OrcaBridgeState : undefined;
-    if (process.env.AGENT_WORKFLOW_ORCA_MODE !== 'bridge' && saved?.taskWorktreeOwned === true && saved.taskWorktreePath) {
-      const child = await registeredSecondary(saved.taskWorktreePath, await secondaryWorktrees(repo));
-      if (child) await callOrca(repo, ['worktree', 'rm', '--worktree', `path:${child}`, '--force', '--delete-branch', '--json']);
+    if (process.env.AGENT_WORKFLOW_ORCA_MODE !== 'bridge') {
+      const raw = await store.readArtifact(runId, 'orca-bridge.json');
+      const saved = raw ? JSON.parse(raw) as OrcaBridgeState : undefined;
+      let path = saved?.taskWorktreePath;
+      if (saved?.taskWorktreeOwned !== true) {
+        path = finalStatus === 'completed' ? await inheritedTaskWorktree(store, runId, path) : undefined;
+      }
+      if (path) {
+        const child = await registeredSecondary(path, await secondaryWorktrees(repo));
+        if (child) await callOrca(repo, ['worktree', 'rm', '--worktree', `path:${child}`, '--force', '--delete-branch', '--json']);
+      }
     }
   } catch { /* Non-fatal UI cleanup */ }
   const note = finalStatus === 'completed' ? `[${planKey}] 已合并收尾` : `[${planKey}] 已取消运行`;

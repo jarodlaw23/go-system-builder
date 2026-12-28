@@ -11,6 +11,7 @@ import { repairHistory } from '../engine/repair-history.js';
 import { transition } from '../engine/state-machine.js';
 import { assertDescendant, assertSafeBranchName, git, gitNetwork, isProtectedBranch, isSha, resolveCommit } from '../integrations/git.js';
 import { gitlabId, GitLabClient, GitLabTaskBackend } from '../integrations/gitlab.js';
+import { finalizeOrcaRun } from '../integrations/orca.js';
 import { validatePlan, type TaskSpec } from '../integrations/task-backend.js';
 import { requireMergeTargetProof } from './merge-target.js';
 import { journalName, readJournal, type Journal, type Pair } from './repair-journal.js';
@@ -329,6 +330,7 @@ export async function linkedRepair(opts: Options, parentId: string, childId: str
       await child.store.writeState(childId, { ...done, history: [...child.state.history, 'Done'], exitCode: 0 });
       await child.store.appendEvent(childId, { stage: 'Done', action: 'repair-landed', parent: parentId, landed: landing.sha });
     }
+    await finalizeOrcaRun(repo, child.store, childId, pair.child.plan, 'completed');
     console.log(JSON.stringify({ repair: childId, parent: parentId, landed: landing.sha, stage: 'repair-landed',
       message: '仅已合回父开发分支。根单若仍有明确缺陷且获开发授权，先预检 rework。否则 reverify --run ' + parentId + ' --after-repair ' + childId }));
     return 0;
