@@ -79,7 +79,11 @@ export async function withPriorityQueue<T>(options: {
       if (state.stage !== 'Cancelled') {
         if (state.reviewPending) {
           await options.recoverPublication?.(run, ticket);
-          return stop('[AW_QA_REVIEW] 保留原运行，请由总控核实事实与必要性。review-qa --run ' + run);
+          if (state.reviewPending.last?.decision !== 'hold') {
+            return stop('[AW_QA_REVIEW] 保留原运行，请由总控核实事实与必要性。review-qa --run ' + run);
+          }
+          await save(null);
+          return true;
         }
         if (!finished(state)) return resume(run);
         if (state.stage === 'AwaitingMerge') await options.recoverPublication?.(run, ticket);

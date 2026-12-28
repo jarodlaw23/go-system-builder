@@ -534,15 +534,46 @@ function formatIssueDescription(
   return `---\n${yaml.stringify(fm)}---\n${body}${archive}${tail}`;
 }
 
-function updateAcceptanceCheckboxes(body: string, passedIds: readonly string[]): string {
+function updateAcceptanceCheckboxes(body: string, passedIds: readonly string[], registeredIds?: ReadonlySet<string>): string {
   const passed = new Set(passedIds);
   return body.replace(
     /^(\s*[-*]\s+)\[(?: |x|X)\](\s+(?:\*\*([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\*\*|([A-Za-z0-9][A-Za-z0-9_.-]{0,127}))(?:\s*[（(](?:必选|可选)[)）])?(?:[:：]|\s))/gmu,
-    (_full, prefix: string, rest: string, boldId?: string, plainId?: string) => {
+    (full, prefix: string, rest: string, boldId?: string, plainId?: string) => {
       const idVal = boldId ?? plainId ?? '';
+      if (registeredIds && !registeredIds.has(idVal)) return full;
       return `${prefix}[${passed.has(idVal) ? 'x' : ' '}]${rest}`;
     },
   );
+}
+
+function updateManagedAcceptance(body: string, passedIds: readonly string[], item: Entry): string {
+  const registered = new Set((item.task.acceptance ?? []).map(ac => ac.id));
+  if (!registered.size) return body;
+  const headingMatch = /^##\s*验收条件[^\r\n]*\r?\n?/mu.exec(body);
+  if (!headingMatch) {
+    return item.format === 'web' ? updateAcceptanceCheckboxes(body, passedIds, registered) : body;
+  }
+  const sectionStart = headingMatch.index + headingMatch[0].length;
+  const rest = body.slice(sectionStart);
+  const nextHeading = /^##\s/mu.exec(rest);
+  const sectionEnd = nextHeading ? sectionStart + nextHeading.index : body.length;
+  return body.slice(0, sectionStart) +
+    updateAcceptanceCheckboxes(body.slice(sectionStart, sectionEnd), passedIds, registered) +
+    body.slice(sectionEnd);
+}
+
+function allowedReverifyStages(
+  prior: { stage?: string; qa?: string; reviewPending?: unknown },
+  hasRepairBase: boolean,
+  priorReportStatus?: string,
+): LocalTask['stage'][] {
+  if (hasRepairBase) return ['stage:ready-test', 'stage:rework', 'stage:blocked'];
+  if (prior.reviewPending) return ['stage:rework'];
+  if (prior.stage === 'AwaitingMerge' && prior.qa === 'passed') return ['stage:ready-merge'];
+  if (prior.qa === 'product_defect' || prior.qa === 'test_defect' || prior.qa === 'stale' || priorReportStatus === 'failed') {
+    return ['stage:rework'];
+  }
+  return ['stage:ready-test', 'stage:blocked', 'stage:testing', 'stage:in-test'];
 }
 
 export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
@@ -678,9 +709,75 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     }
   }
 
+  async isAllowedMrTarget(
+    planKey: string,
+    actualTarget: string | undefined,
+    expectedTarget: string | undefined,
+    finalTarget?: string,
+  ): Promise<boolean> {
+    if (!expectedTarget || !actualTarget || actualTarget === expectedTarget) return true;
+    const resolvedFinal = finalTarget ?? this.config.target_branch;
+    if (resolvedFinal && actualTarget === resolvedFinal && expectedTarget !== resolvedFinal) {
+      return (await this.assertDependenciesMerged(planKey).catch((): string[] => [])).includes(expectedTarget);
+    }
+    return false;
+  }
+
+  async assertReverifyReady(
+    recipe: { planKey: string; gitlabIssue?: string | null; mrIid?: number; workBranch?: string; targetBranch?: string; finalTargetBranch?: string },
+    prior: { runId: string; requestId?: string; retryFromRequestId?: string; candidateSha: string; specRevision?: string; stage?: string; qa?: string; reviewPending?: unknown },
+    expected?: { task: TaskSpec; approval: DesignApproval },
+  ): Promise<void> {
+    if (!recipe.gitlabIssue) return;
+    const iid = gitlabId(recipe.gitlabIssue);
+    const item = handoff(await this.request<Issue>(issuePath(iid)));
+    if (!item || item.id !== iid || item.task.plan_key !== recipe.planKey || item.issue.state !== 'opened') {
+      throw new Error('Stale GitLab issue binding');
+    }
+    await this.assertPublished(item, item.issue);
+    if (expected && (!isDeepStrictEqual(item.task, expected.task) || !isDeepStrictEqual(item.approval, expected.approval))) {
+      throw new Error('Approved design or task changed since the candidate handoff');
+    }
+    const owner = await this.deliveryOwner(iid);
+    const { routing } = item;
+    if (!await this.matchesDeliveryOwner(owner, prior.runId) || item.approval.specRevision !== prior.specRevision ||
+        routing.candidate_sha !== prior.candidateSha || !recipe.mrIid || routing.mr_iid !== recipe.mrIid ||
+        (routing.request_id && ![prior.runId, prior.requestId, prior.retryFromRequestId].includes(routing.request_id))) {
+      throw new Error('Reverify requires the current GitLab delivery owner and candidate handoff');
+    }
+    let priorReportStatus: string | undefined;
+    try {
+      const savedReport = JSON.parse(await this.store.readArtifact(prior.runId, 'result.json') ?? 'null');
+      if (savedReport?.request_id === prior.requestId && savedReport?.tested_commit === prior.candidateSha) {
+        priorReportStatus = savedReport.status;
+      }
+    } catch { /* Ignore absent or unreadable report. */ }
+    const allowed = allowedReverifyStages(prior, false, priorReportStatus);
+    const local = 'claimed:' + defaultHostLabel(this.config.host_label);
+    const claims = item.issue.labels.filter(l => l.startsWith('claimed:'));
+    const mustBeUnclaimed = prior.reviewPending || (prior.stage === 'AwaitingMerge' && prior.qa === 'passed');
+    if (!allowed.includes(item.stage) || (mustBeUnclaimed ? claims.length > 0 : claims.some(l => l !== local))) {
+      throw new Error('GitLab delivery stage or claim changed before reverify');
+    }
+    const expectedSource = recipe.workBranch ?? routing.work_branch;
+    const expectedTarget = recipe.targetBranch ?? routing.target_branch;
+    if ((recipe.workBranch && routing.work_branch && recipe.workBranch !== routing.work_branch) ||
+        (recipe.targetBranch && routing.target_branch && recipe.targetBranch !== routing.target_branch)) {
+      throw new Error('GitLab handoff branch binding changed');
+    }
+    const mr = await this.getMergeRequestStatus(recipe.mrIid, undefined, expectedSource || undefined);
+    if (mr.state !== 'opened' || mr.headSha !== prior.candidateSha) {
+      throw new Error('GitLab MR or candidate is stale');
+    }
+    if (!await this.isAllowedMrTarget(recipe.planKey, mr.targetBranch, expectedTarget, recipe.finalTargetBranch ?? routing.final_target_branch)) {
+      throw new Error('GitLab MR target branch changed');
+    }
+  }
+
   // One dispatcher directory. The run lease alone cannot exclude a second run ID.
   async withDeliveryLease<T>(binding: {
-    planKey: string; gitlabIssue?: string | null; candidateSha?: string; mrIid?: number; workBranch?: string;
+    planKey: string; gitlabIssue?: string | null; candidateSha?: string; mrIid?: number;
+    workBranch?: string; targetBranch?: string; finalTargetBranch?: string;
   }, runId: string, resume: boolean, work: () => Promise<T>, request?: TestRequest, options?: {
     reworkFrom?: string;
     reverifyFrom?: { runId: string; requestId: string; specRevision: string; repairBase?: string };
@@ -747,6 +844,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       if (reverify) {
         const prior = await this.store.readState<{
           requestId?: string; retryFromRequestId?: string; candidateSha: string; specRevision?: string;
+          stage?: string; qa?: string; reviewPending?: unknown;
         }>(reverify.runId);
         if (resume || request || reverify.runId === runId || !await this.matchesDeliveryOwner(owner, reverify.runId) ||
             !prior || prior.requestId !== reverify.requestId || prior.specRevision !== reverify.specRevision ||
@@ -756,8 +854,18 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
             (routing.request_id && ![reverify.runId, reverify.requestId, prior.retryFromRequestId].includes(routing.request_id))) {
           throw new Error('Reverify requires the current GitLab delivery owner and candidate handoff');
         }
-        allowed.splice(0, allowed.length, 'stage:ready-test', 'stage:ready-merge', 'stage:rework', 'stage:blocked',
-          'stage:testing', 'stage:in-test');
+        if (!reverify.repairBase && (prior.reviewPending || (prior.stage === 'AwaitingMerge' && prior.qa === 'passed')) &&
+            item.issue.labels.some(l => l.startsWith('claimed:'))) {
+          throw new Error('GitLab delivery already claimed before reverify');
+        }
+        let priorReportStatus: string | undefined;
+        try {
+          const savedReport = JSON.parse(await this.store.readArtifact(reverify.runId, 'result.json') ?? 'null');
+          if (savedReport?.request_id === prior.requestId && savedReport?.tested_commit === prior.candidateSha) {
+            priorReportStatus = savedReport.status;
+          }
+        } catch { /* Ignore absent or unreadable report. */ }
+        allowed.splice(0, allowed.length, ...allowedReverifyStages(prior, Boolean(reverify.repairBase), priorReportStatus));
       }
       if (request) {
         if (resume || request.issue !== iid || request.request_id !== runId ||
@@ -788,7 +896,14 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         throw new Error('[AW_QA_REVIEW] 无法核实原运行归属。');
       }
       if (previous && routing.request_id && ![runId, previous.requestId, previous.retryFromRequestId].includes(routing.request_id)) {
-        throw new Error('Stale GitLab test request. Resume only the bound request or start fresh QA for the current request.');
+        let promotedMatches = false;
+        try {
+          const promoted = JSON.parse(await this.store.readArtifact(runId, 'promoted-reverify.json') ?? 'null');
+          promotedMatches = Boolean(promoted && [promoted.priorRequestId, promoted.priorRetryFromRequestId].includes(routing.request_id));
+        } catch { /* Unreadable promotion record cannot authorize a stale request. */ }
+        if (!promotedMatches) {
+          throw new Error('Stale GitLab test request. Resume only the bound request or start fresh QA for the current request.');
+        }
       }
       const candidate = previous?.candidateSha ?? binding.candidateSha;
       const allowedRemoteCandidates = new Set<string>();
@@ -823,10 +938,18 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       const mrIid = binding.mrIid ?? routing.mr_iid;
       const checkHead = async () => {
         if (!mrIid) return;
-        const mr = await this.getMergeRequestStatus(mrIid);
+        const expectedSource = binding.workBranch ?? routing.work_branch;
+        const enforceTarget = Boolean(!request && (binding.targetBranch || reverify));
+        const expectedTarget = binding.targetBranch ?? routing.target_branch;
+        const mr = await this.getMergeRequestStatus(mrIid, undefined, expectedSource || undefined);
         if (mr.state !== 'opened' || (expected && !allowedRemoteCandidates.has(mr.headSha))) {
           throw new Error(`GitLab MR or candidate is stale (!${mrIid}, ${mr.state}, HEAD ${mr.headSha}, expected ${exact(sha, expected) ? expected : 'unknown'}). ` +
             'Check the original open MR. A different candidate requires a new QA request.');
+        }
+        if (enforceTarget && previous?.stage !== 'PausedDesign' &&
+            !await this.isAllowedMrTarget(binding.planKey, mr.targetBranch, expectedTarget, binding.finalTargetBranch ?? routing.final_target_branch)) {
+          throw new Error(`GitLab MR target changed (!${mrIid}, target ${mr.targetBranch}, expected ${expectedTarget}). ` +
+            'Check the original open MR target branch.');
         }
       };
       await checkHead();
@@ -881,18 +1004,90 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     });
     await this.store.writeState(this.key('approval', item.id), { task: item.task, approval: item.approval });
   }
-  private async index(): Promise<Map<string, Entry>> {
-    const index = new Map<string, Entry>();
+  private async scanIndex(): Promise<{
+    entries: Map<string, Entry>;
+    brokenByKey: Map<string, string>;
+    brokenUnkeyed: string[];
+  }> {
+    const entries = new Map<string, Entry>();
+    const brokenByKey = new Map<string, string>();
+    const brokenUnkeyed: string[] = [];
     for (const issue of await this.pages<Issue>('issues?scope=all&state=all', undefined, 20)) {
-      const item = handoff(issue);
+      let item: Entry | undefined;
+      try {
+        item = handoff(issue);
+      } catch {
+        const iid = gitlabId(issue.iid);
+        let rawKey: string | undefined;
+        try {
+          const hdr = parseIssueHandoffHeader(issue.description ?? '');
+          if (hdr && typeof hdr.plan_key === 'string' && hdr.plan_key.trim()) rawKey = hdr.plan_key.trim();
+        } catch { /* Header itself is unreadable. */ }
+        if (rawKey) {
+          entries.delete(rawKey);
+          if (!brokenByKey.has(rawKey)) brokenByKey.set(rawKey, iid);
+        } else {
+          brokenUnkeyed.push(iid);
+        }
+        continue;
+      }
       if (!item) continue;
-      if (index.has(item.task.plan_key)) throw new Error('Duplicate GitLab issue plan_key');
-      index.set(item.task.plan_key, item);
+      const key = item.task.plan_key;
+      if (brokenByKey.has(key)) { entries.delete(key); continue; }
+      if (entries.has(key)) throw new Error('Duplicate GitLab issue plan_key');
+      entries.set(key, item);
     }
-    return index;
+    return { entries, brokenByKey, brokenUnkeyed };
+  }
+  private async hasLocalApproval(entry: Entry): Promise<boolean> {
+    const approved = await this.store.readState(this.key('approval', entry.id));
+    return isDeepStrictEqual(approved, { task: entry.task, approval: entry.approval });
+  }
+  private collectChain(planKey: string, scan: { entries: Map<string, Entry>; brokenByKey: Map<string, string> }): Entry[] {
+    if (scan.brokenByKey.has(planKey)) throw new Error(`Invalid GitLab issue handoff (#${scan.brokenByKey.get(planKey)})`);
+    const root = scan.entries.get(planKey);
+    if (!root) return [];
+    const chain: Entry[] = [];
+    const seen = new Set<string>();
+    const visit = (key: string) => {
+      if (seen.has(key)) return;
+      seen.add(key);
+      if (scan.brokenByKey.has(key)) throw new Error(`Invalid GitLab issue handoff (#${scan.brokenByKey.get(key)})`);
+      const entry = scan.entries.get(key);
+      if (!entry) return;
+      chain.push(entry);
+      for (const dep of entry.task.depends_on) visit(dep);
+    };
+    visit(planKey);
+    return chain;
+  }
+  private async verifyIsolatedEntry(
+    planKey: string,
+    scan: Awaited<ReturnType<GitLabTaskBackend['scanIndex']>>,
+  ): Promise<Entry | undefined> {
+    const chain = this.collectChain(planKey, scan);
+    const root = scan.entries.get(planKey);
+    if (!root) {
+      if (scan.brokenUnkeyed.length) throw new Error(`Invalid GitLab issue handoff (#${scan.brokenUnkeyed[0]})`);
+      return undefined;
+    }
+    if (scan.brokenUnkeyed.length) {
+      for (const entry of chain) {
+        if (!await this.hasLocalApproval(entry)) {
+          throw new Error(`Invalid GitLab issue handoff (#${scan.brokenUnkeyed[0]})`);
+        }
+      }
+      for (const entry of chain) {
+        if (entry.task.depends_on.some(dep => !scan.entries.has(dep))) {
+          throw new Error(`Invalid GitLab issue handoff (#${scan.brokenUnkeyed[0]})`);
+        }
+      }
+    }
+    return root;
   }
   async getEntry(planKey: string): Promise<Entry | undefined> {
-    const item = (await this.index()).get(planKey);
+    const scan = await this.scanIndex();
+    const item = await this.verifyIsolatedEntry(planKey, scan);
     if (!item) return;
     await this.assertPublished(item, item.issue);
     return item;
@@ -925,7 +1120,9 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   }
 
   async assertReady(planKey: string) {
-    const items = [...(await this.index()).values()], byKey = new Map(items.map(entry => [entry.task.plan_key, entry]));
+    const scan = await this.scanIndex();
+    await this.verifyIsolatedEntry(planKey, scan);
+    const items = [...scan.entries.values()], byKey = scan.entries;
     const tasks = items.map(local);
     const allowed = (stage: string) => active.has(stage) || (Boolean(this.config.post_merge_stage) && stage === this.config.post_merge_stage);
     const stacked = this.stackEnabled();
@@ -952,7 +1149,8 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     baseBranch: string; targetBranch: string; baseSha: string; parentPlanKey: string; parentMrIid?: number;
   } | undefined> {
     if (!this.stackEnabled()) return undefined;
-    const byKey = await this.index(), entry = byKey.get(planKey);
+    const scan = await this.scanIndex(), byKey = scan.entries;
+    const entry = await this.verifyIsolatedEntry(planKey, scan);
     if (!entry) return undefined;
     const unmerged = entry.task.depends_on.map(dep => byKey.get(dep)).filter((d): d is Entry => Boolean(d && !this.isDepMerged(d.stage)));
     if (!unmerged.length) return undefined;
@@ -970,7 +1168,8 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   }
   async assertDependenciesMerged(planKey: string): Promise<string[]> {
     const branches: string[] = [];
-    const byKey = await this.index(), entry = byKey.get(planKey);
+    const scan = await this.scanIndex(), byKey = scan.entries;
+    const entry = await this.verifyIsolatedEntry(planKey, scan);
     if (!entry) throw new Error(`Unknown task: ${planKey}`);
     for (const dep of entry.task.depends_on) {
       const depEntry = byKey.get(dep);
@@ -1167,15 +1366,25 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     id: string; stage: LocalTask['stage']; priority: string; task: TaskSpec; approval: DesignApproval;
     routing: GitLabRouting; webUrl?: string;
   } | undefined> {
-    const all = [...(await this.index()).values()], byKey = new Map(all.map(entry => [entry.task.plan_key, entry]));
+    const scan = await this.scanIndex();
+    const all = [...scan.entries.values()], byKey = scan.entries;
     const stageRank: Record<string, number> = { 'stage:rework': 0, 'stage:ready-test': 1, 'stage:ready-dev': 2 };
     const prioRank: Record<string, number> = { p0: 0, p1: 1, p2: 2, p3: 3 };
     const role = options?.role ?? 'all', hostTag = options?.host ?? defaultHostLabel(this.config.host_label);
     const getPriority = (entry: Entry) => entry.issue.labels.find(l => /^prio:p[0-3]$/.test(l))?.slice(5) ?? entry.task.priority ?? 'p2';
+    const hasBrokenDependency = (entry: Entry) => {
+      try {
+        this.collectChain(entry.task.plan_key, scan);
+        return false;
+      } catch {
+        return true;
+      }
+    };
     const candidates = all.filter(entry => {
       if (entry.issue.state === 'closed' || entry.issue.labels.some(l => l.startsWith('claimed:')) || !(entry.stage in stageRank)) return false;
       if ((role === 'qa' && entry.stage !== 'stage:ready-test') || (role === 'dev' && entry.stage !== 'stage:rework' && entry.stage !== 'stage:ready-dev')) return false;
       if (this.config.require_different_host && entry.stage === 'stage:ready-test' && entry.routing.last_dev_host === hostTag) return false;
+      if (hasBrokenDependency(entry)) return false;
       const deps = entry.task.depends_on.map(dep => byKey.get(dep));
       if (!this.stackEnabled()) return deps.every(d => d?.stage === 'stage:done');
       let unmergedParents = 0;
@@ -1189,16 +1398,27 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     }).sort((a, b) => (options?.preferHotfix ? Number(!!b.task.hotfix) - Number(!!a.task.hotfix) : 0)
       || (stageRank[a.stage]! - stageRank[b.stage]!) || ((prioRank[getPriority(a)] ?? 2) - (prioRank[getPriority(b)] ?? 2)) || (Number(a.id) - Number(b.id)));
     for (const winner of candidates) {
+      if (scan.brokenUnkeyed.length) {
+        const chain = this.collectChain(winner.task.plan_key, scan);
+        let verifiedAll = true;
+        for (const node of chain) {
+          if (!await this.hasLocalApproval(node)) { verifiedAll = false; break; }
+        }
+        if (!verifiedAll) continue;
+      }
       if (winner.task.hotfix && !isDeepStrictEqual(await this.store.readState(this.key('approval', winner.id)),
         { approval: winner.approval, task: winner.task })) continue;
       if (this.policy?.priority_queue || winner.stage === 'stage:rework') {
         const owner = await this.deliveryOwner(winner.id);
         if (winner.stage === 'stage:rework' && await this.reservedForRework(owner)) continue;
-        // Cancelling a paused run leaves the old Issue and owner intact. The
-        // dispatcher must not treat that handoff as a fresh task on every poll.
+        // Cancelling a paused run or explicitly placing a review on hold leaves the
+        // old Issue and owner intact while allowing independent tasks to advance.
         if (owner) {
-          const previous = await this.store.readState<{ runId: string; stage: string }>(owner.runId);
-          if (previous?.stage === 'Cancelled' && previous.runId === owner.runId) continue;
+          const previous = await this.store.readState<{
+            runId: string; stage: string; reviewPending?: { last?: { decision?: string } };
+          }>(owner.runId);
+          if (previous?.runId === owner.runId &&
+              (previous.stage === 'Cancelled' || previous.reviewPending?.last?.decision === 'hold')) continue;
         }
       }
       const parent = winner.task.depends_on.map(dep => byKey.get(dep)).find(dep => this.isStackParent(dep));
@@ -1218,7 +1438,15 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         })) throw new Error('Sensitive issue handoff');
     await designGate(this.repo, 'HEAD', approval);
     validatePlan(approval, tasks);
-    const index = await this.index();
+    const scan = await this.scanIndex();
+    if (scan.brokenUnkeyed.length) throw new Error(`Invalid GitLab issue handoff (#${scan.brokenUnkeyed[0]})`);
+    for (const task of tasks) {
+      if (scan.brokenByKey.has(task.plan_key)) throw new Error(`Invalid GitLab issue handoff (#${scan.brokenByKey.get(task.plan_key)})`);
+      for (const dep of task.depends_on) {
+        if (scan.brokenByKey.has(dep)) throw new Error(`Invalid GitLab issue handoff (#${scan.brokenByKey.get(dep)})`);
+      }
+    }
+    const index = scan.entries;
     const graph = new Map<string, LocalTask>(index);
     const inputs = tasks.map(input => {
       const task = { ...input, spec_revision: approval.specRevision };
@@ -1427,28 +1655,43 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       if (this.redact(header) !== header || header.includes(start) || header.includes(end)) throw new Error('Sensitive issue handoff');
       description = `${start}\n${header}${end}${original.slice(original.indexOf(end) + end.length)}`;
     } else {
-      const fmMatch = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(original);
+      const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(original);
       const fm = buildFrontmatterObject(item.task, item.approval, merged, this.config);
       if (item.adopted) fm.adopted = true;
+      let tail = original.slice(fmMatch ? fmMatch[0].length : 0);
+      if (item.format === 'web') {
+        const origFm = fmMatch?.[1] ? yaml.parse(fmMatch[1], { schema: 'core', maxAliasCount: 0 }) as Record<string, unknown> : undefined;
+        if (typeof origFm?.title === 'string' && item.task.title !== undefined) fm.title = item.task.title;
+        if (typeof origFm?.description === 'string' && item.task.description !== undefined) fm.description = item.task.description;
+        if (typeof origFm?.environment_note === 'string' && item.task.environment_note !== undefined) {
+          fm.environment_note = item.task.environment_note;
+        }
+        if (Array.isArray(origFm?.acceptance) || (item.task.acceptance?.length && !parseWebAcceptance(tail).length)) {
+          fm.acceptance = item.task.acceptance;
+        }
+      }
       const header = yaml.stringify(fm);
       if (this.redact(header) !== header || header.includes(start) || header.includes(end)) throw new Error('Sensitive issue handoff');
-      let tail = original.slice(fmMatch ? fmMatch[0].length : 0);
       if (passedAcceptanceIds !== undefined) {
         const history = tail.indexOf(historyHeading);
         const boundary = Math.min(history < 0 ? tail.length : history, item.adopted ? tail.indexOf(originalMarker) : tail.length);
-        tail = updateAcceptanceCheckboxes(tail.slice(0, boundary), passedAcceptanceIds) + tail.slice(boundary);
+        tail = updateManagedAcceptance(tail.slice(0, boundary), passedAcceptanceIds, item) + tail.slice(boundary);
       }
       description = `---\n${header}---\n${tail}`;
+    }
+    const check = handoff({ ...item.issue, description });
+    if (!check || !isDeepStrictEqual(check.task, item.task) || !isDeepStrictEqual(check.approval, item.approval)) {
+      throw new Error('Invalid GitLab issue handoff after routing update');
     }
     return description;
   }
   async updateHandoffRouting(
     iid: string | number, patch: Partial<GitLabRouting>,
     signalOrOptions?: AbortSignal | { expectedPublication?: Entry; passedAcceptanceIds?: readonly string[]; mergeSummary?: string; signal?: AbortSignal },
-  ): Promise<void> {
+  ): Promise<Entry | undefined> {
     const resolved = signalOrOptions instanceof AbortSignal ? { signal: signalOrOptions } : (signalOrOptions ?? {});
     const issueKey = gitlabId(iid), path = issuePath(issueKey);
-    await withLease(this.repo, this.key('issue', issueKey), async () => {
+    return withLease(this.repo, this.key('issue', issueKey), async () => {
       const current = await this.request<Issue>(path, { signal: resolved.signal });
       const item = handoff(current);
       if (!item) throw new Error('GitLab issue handoff required');
@@ -1463,8 +1706,12 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         return resolved.mergeSummary ? managedSection(next, 'merge', resolved.mergeSummary) : next;
       };
       const description = render(current.description!);
-      if (description !== current.description) await this.request(path, { method: 'PUT', signal: resolved.signal, body: { description },
-        [editDescription]: { snapshot: current, render } });
+      if (description !== current.description) {
+        const saved = await this.request<Issue>(path, { method: 'PUT', signal: resolved.signal, body: { description },
+          [editDescription]: { snapshot: current, render } });
+        return handoff(saved);
+      }
+      return item;
     });
   }
   canonicalWorkBranch(issueIid: string | number, task: Pick<TaskSpec, 'plan_key' | 'depth' | 'hotfix'>): string {

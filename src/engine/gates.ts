@@ -15,7 +15,7 @@ const shaPattern = /^[0-9a-f]{40}$/;
 const badTestName = /(issue|bug|fix|bugfix|pr|ticket)-?\d+|\d{8}/i;
 const requireSha = (value: string, label: string) => { if (typeof value !== 'string' || value.length !== 40 || !shaPattern.test(value)) throw new Error(`Invalid ${label} SHA`); };
 
-function relativePath(path: string, allowTrailingSlash = false): string {
+export function relativePath(path: string, allowTrailingSlash = false): string {
   if (typeof path !== 'string' || /[\\:\u0000-\u001f\u007f]/u.test(path)) throw new Error('Expected a safe repository-relative path');
   const trimmed = allowTrailingSlash ? path.replace(/\/$/, '') : path;
   if (trimmed.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {
@@ -83,7 +83,7 @@ function isTestRepair(path: string): boolean {
   return isTest(path);
 }
 
-const under = (path: string, root: string) => path === root || path.startsWith(root + '/');
+export const under = (path: string, root: string) => path === root || path.startsWith(root + '/');
 const forbidden = (path: string, roots: readonly string[]) =>
   roots.some(root => under(path, root) || under(root, path));
 

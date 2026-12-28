@@ -13,7 +13,7 @@ import { clearTaskOverrides } from '../config/overrides.js';
 import { probeQa } from './probe-qa.js';
 import { runDesign } from '../engine/runner-design.js';
 import { pendingPublication, publicationFile, publicationKey } from '../engine/publication.js';
-import type { PublicationRetry } from './qa-publication.js';
+import { verifyQaPublicationTicket, type PublicationRetry } from './qa-publication.js';
 import { createIntent, firstHotfixMr, bindHotfix, checkHotfixMr, checkHotfixPublication, checkProduction, checkProductionTargets } from './production.js';
 import { validateContract } from '../contracts/validator.js';
 import { quickDecision } from '../engine/quick-fix.js';
@@ -481,7 +481,7 @@ export async function publishDelivery(
       current.specRevision !== state.specRevision || !isDeepStrictEqual(current.reviewPending, state.reviewPending)) return;
   const validPass = state.stage === 'AwaitingMerge' && state.qa === 'passed' && state.passedQaSha === state.candidateSha;
   const pending = validPass || state.reviewPending || state.qa === 'stale' ? await pendingPublication(store, state.runId) : undefined;
-  const backend = new GitLabTaskBackend(repo, config.gitlab, config.allowed_trigger_users);
+  const backend = new GitLabTaskBackend(repo, config.gitlab, config.allowed_trigger_users, config.delivery_policy);
   const entry = state.specRevision ? await backend.getEntry(planKey) : undefined;
   if (recovery && !isDeepStrictEqual(recovery.entry, entry)) throw new Error('[AW_PUBLICATION] GitLab 交接已变化。');
   const item = state.specRevision ? entry : await backend.get(planKey);
@@ -499,6 +499,14 @@ export async function publishDelivery(
   ]);
   const recipe = savedRec?.recipe, route = entry?.routing;
   if (recipe && (recipe.planKey !== planKey || (recipe.gitlabIssue && recipe.gitlabIssue !== item.id))) return;
+  let verifiedEntry: Awaited<ReturnType<GitLabTaskBackend['getEntry']>> | undefined;
+  if (!recovery && pending !== undefined && (validPass || state.reviewPending)) {
+    verifiedEntry = await verifyQaPublicationTicket({
+      repo, config, api: backend, host: hostTag, entry, issue: item.id, state, recipe,
+      review: Boolean(state.reviewPending), allowPublished: false, strictBranchCheck: false,
+    });
+  }
+  const expectedEntry = recovery?.entry ?? verifiedEntry;
   const source = state.paused_from_stage ?? state.pausedFrom ?? state.stage;
   const reviewing = source === 'Testing' || ['FixingProduct', 'FixingTest', 'AwaitingMerge', 'PausedDesign'].includes(state.stage);
   if ((reviewing || source === 'ReadyForTest') && route && ((route.mr_iid && recipe?.mrIid !== route.mr_iid) ||
@@ -598,16 +606,20 @@ export async function publishDelivery(
     const requestId = recipe?.reverify && state.retryFromRequestId ? state.requestId : route?.request_id;
     // Only afterSelfCheck can publish a newly pushed hotfix to an existing MR.
     const keepCandidate = item.task.hotfix && recipe?.mrIid && state.stage === 'Paused';
-    if (!recovery || (item.stage !== stage && !route?.passed_qa_sha)) await backend.updateHandoffRouting(item.id, { ...(!keepCandidate && { candidate_sha: state.candidateSha }), retry_count: fixes,
-      ...(requestId !== route?.request_id ? { request_id: requestId } : {}),
-      passed_qa_sha: passed ? state.candidateSha : undefined,
-      ...(savedRec?.recipe.mrIid ? { mr_iid: savedRec.recipe.mrIid } : {}),
-      ...(savedRec?.recipe.baseSha ? { base_sha: savedRec.recipe.baseSha } : {}),
-      last_test_host: report ? hostTag : undefined,
-      last_test_model: report?.actual_runtime && report?.actual_model ? `${line(report.actual_runtime)}:${line(report.actual_model)}` : undefined,
-    }, { passedAcceptanceIds, expectedPublication: recovery?.entry });
+    let expectedForStage = expectedEntry;
+    if (!recovery || (item.stage !== stage && !route?.passed_qa_sha)) {
+      const updated = await backend.updateHandoffRouting(item.id, { ...(!keepCandidate && { candidate_sha: state.candidateSha }), retry_count: fixes,
+        ...(requestId !== route?.request_id ? { request_id: requestId } : {}),
+        passed_qa_sha: passed ? state.candidateSha : undefined,
+        ...(savedRec?.recipe.mrIid ? { mr_iid: savedRec.recipe.mrIid } : {}),
+        ...(savedRec?.recipe.baseSha ? { base_sha: savedRec.recipe.baseSha } : {}),
+        last_test_host: report ? hostTag : undefined,
+        last_test_model: report?.actual_runtime && report?.actual_model ? `${line(report.actual_runtime)}:${line(report.actual_model)}` : undefined,
+      }, { passedAcceptanceIds, expectedPublication: expectedEntry });
+      if (expectedEntry && updated) expectedForStage = updated;
+    }
     if (!recovery || item.stage !== stage) await backend.setStage(item.id, stage, {
-      claimHost: null, expectedPublication: recovery?.entry,
+      claimHost: null, expectedPublication: expectedForStage,
     });
     if (body) await backend.postReply(item.id, kind, body, undefined, recovery?.actor);
     if (pending !== undefined && (passed || state.reviewPending || kind === 'stale')) await store.writeArtifact(state.runId, publicationFile, 'null');
@@ -1075,11 +1087,17 @@ export async function deliveryRecipe(
           : ' 继承状态见 directives.design_resume.status。请参照最新批准的 approval.designRef 与 directives.design_resume.conflict_summary，从新基线草稿实现修订设计。' : '') +
         ' Return a JSON object with completed:true and optional handoff, an object with short natural Chinese fields: summary (include root cause for a fix), behavior, limitations and retest (steps and expected outcome). Distinguish simulated checks, real integrations and deployed tests. A legacy handoff string is also accepted. Exclude transcripts, credentials, local paths and GitLab commands. Do not commit or publish.' +
         (stage === 'fix' ? ' If the root cause is outside the allowed paths or the design or environment prevents repair, you may return { completed: false, blocked_reason, blocked_files?: string[], evidence_ref?: string }.' : ''),
-      ...(ctx.approvedReview ? { qa_review: { scope: ctx.approvedReview.scope, reason: ctx.approvedReview.reason,
-        evidence: ctx.approvedReview.evidence } } : {}),
+      ...(ctx.approvedReview ? { qa_review: {
+        scope: ctx.approvedReview.scope, reason: ctx.approvedReview.reason, evidence: ctx.approvedReview.evidence,
+        ...(ctx.approvedReview.accepted?.length ? { accepted: ctx.approvedReview.accepted } : {}),
+        ...(ctx.approvedReview.excluded?.length ? { excluded: ctx.approvedReview.excluded } : {}),
+        ...(ctx.approvedReview.write_paths?.length ? { write_paths: ctx.approvedReview.write_paths } : {}),
+        ...(ctx.approvedReview.exclude_paths?.length ? { exclude_paths: ctx.approvedReview.exclude_paths } : {}),
+      } } : {}),
       failure_kind: failureKind,
       ...(failureKind === 'test_defect' ? { constraint: 'Only authorized test files and fixtures. Never edit production code.' } : {}),
-      allowed_paths: paths, forbidden_paths: ctx.task.forbidden_paths ?? [],
+      allowed_paths: paths,
+      forbidden_paths: [...(ctx.task.forbidden_paths ?? []), ...(ctx.approvedReview?.exclude_paths ?? [])],
       human_interventions: ctx.humanInterventions, worktree_wip_summary: restoredSummary ?? ctx.worktreeWipSummary,
       ...(designResume ? { design_resume: {
         prior_candidate_sha: designResume.priorCandidateSha, prior_base_sha: designResume.priorBaseSha,
@@ -1135,7 +1153,17 @@ export async function deliveryRecipe(
     },
     develop: ctx => edit(ctx, 'develop', recipe.developProfile, ctx.task.write_paths),
     fix: config.auto_fix !== false && recipe.fixProfile ? (ctx, _kind, paths) => edit(ctx, 'fix', recipe.fixProfile!, paths) : undefined,
-    async onRework(ctx, state) { await publishDelivery(repo, config, recipe.planKey, state, ctx.lease); },
+    async onRework(ctx, state) {
+      if (backend instanceof GitLabTaskBackend && starting && state.history.at(-2) === 'ReadyForTest') {
+        const liveEntry = await backend.getEntry(recipe.planKey);
+        const liveClaims = liveEntry?.issue.labels.filter(l => l.startsWith('claimed:')) ?? [];
+        if (!liveEntry || liveEntry.issue.state !== 'opened' || liveEntry.stage === 'stage:blocked' ||
+            liveClaims.some(l => l !== 'claimed:' + hostTag)) {
+          throw new Error('[AW_PUBLICATION] 原工单已被人工阻塞或变更认领，已停止自动快修。');
+        }
+      }
+      await publishDelivery(repo, config, recipe.planKey, state, ctx.lease);
+    },
     async afterSelfCheck(ctx) {
       const shortSha = ctx.candidateSha.slice(0, 8);
       if (backend instanceof GitLabTaskBackend && recipe.reverify) {
@@ -1148,7 +1176,17 @@ export async function deliveryRecipe(
         : null;
       if (backend instanceof GitLabTaskBackend && !recipe.verificationOnly && (hotfix || saved?.candidateSha === ctx.candidateSha || !activeMrIid)) {
         const branchName = activeWorkBranch ?? backend.canonicalWorkBranch(approved.id, ctx.task);
-        const targetBranch = stack?.targetBranch ?? recipe.targetBranch ?? config.gitlab?.target_branch ?? issueEntry?.routing.target_branch ?? (await currentBranch(repo)) ?? 'main';
+        let targetBranch = stack?.targetBranch ?? recipe.targetBranch ?? config.gitlab?.target_branch ?? issueEntry?.routing.target_branch ?? (await currentBranch(repo)) ?? 'main';
+        if (!stack && activeMrIid && !hotfix) {
+          const finalTarget = resolvedRecipe.finalTargetBranch ?? config.gitlab?.target_branch;
+          if (finalTarget && targetBranch !== finalTarget) {
+            const liveMr = await backend.getMergeRequestStatus(activeMrIid, ctx.signal, branchName);
+            if (liveMr.targetBranch === finalTarget &&
+                await backend.isAllowedMrTarget(recipe.planKey, liveMr.targetBranch, targetBranch, finalTarget)) {
+              targetBranch = finalTarget;
+            }
+          }
+        }
         const baseBranch = stack?.baseBranch ?? recipe.baseBranch ?? config.gitlab?.base_branch ?? targetBranch;
         backend.assertMergeRoute(branchName, targetBranch, Boolean(hotfix));
         if (recipe.reworkOrigin) {
@@ -1231,6 +1269,7 @@ export async function deliveryRecipe(
         await backend.updateHandoffRouting(approved.id, {
           ...(resolvedRecipe.finalTargetBranch ? { final_target_branch: resolvedRecipe.finalTargetBranch } : {}),
           base_branch: baseBranch, base_sha: baseSha, target_branch: targetBranch, work_branch: branchName, passed_qa_sha: undefined,
+          request_id: recipe.reworkOrigin ? ctx.runId : undefined,
           candidate_sha: ctx.candidateSha, mr_iid: activeMrIid, last_dev_host: hostTag, last_dev_model: devModelStr,
         }, ctx.signal);
         if (first) await ctx.lease.fenced(() => store.writeArtifact(ctx.runId, createIntent, 'null'));
@@ -1667,6 +1706,8 @@ export async function runWorkflowCommand(mode: string, args: string[]): Promise<
 export async function beginDelivery(repo: string, config: AgentConfig, configHash: string, recipe: DeliveryRecipe,
   execution: { runId?: string; requestId?: string; signal?: AbortSignal; recoverUnstarted?: boolean;
     reworkStart?: DeliveryInput['reworkStart'];
+    lineageFixes?: DeliveryInput['lineageFixes'];
+    canReviewReverifyDefect?: boolean;
     reworkClaim?: { parent: string; task: TaskSpec; approval: DesignApproval; validate: () => Promise<void> };
     overrideSnapshot?: Record<string, unknown>; probe?: boolean | (() => Promise<void>); timeouts?: ReturnType<typeof resolveEffectiveTimeouts>;
     reverifyFrom?: { runId: string; requestId: string; specRevision: string; task: TaskSpec; approval: DesignApproval;

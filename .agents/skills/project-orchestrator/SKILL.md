@@ -93,7 +93,7 @@ description: 显式调用以作为统一总控入口，用自然语言串联需�
 
 ## 验收恢复与关联修复
 
-QA 提出缺陷时由总控逐项对照原需求、验收条件、候选代码和回执，主动复现并判断影响、必要性与权限。QA 建议只作线索。对可返修的新单，见 `AW_QA_REVIEW` 主动执行 `agent-workflow review-qa --run ID`，不得照抄模型结论或把普通复核转交主人。用 `review-qa --run ID --request FILE` 记录最新 `review_id`、`decision`、`evidence`（事实和验收项）、`reason`（必要性）、`scope`（采纳项及排除项）。均为非空字符串。在原授权内确需修选 `fix`，再 `resume --run ID`。疑似误报选 `recheck`，依原授权和预算用 `reverify --run ID` 取新证据。缺证、越界或需业务决定选 `hold`，说明依据，按需请主人拍板。拒绝建议不能改判通过。只读单或无额度时只核实、说明结论并沿用已有权限。确定性必检失败仍可按原配置快修。
+QA 提出缺陷时由总控逐项对照原需求、验收条件、候选代码和回执，主动复现并判断影响、必要性与权限。QA 建议只作线索。对可返修的新单，见 `AW_QA_REVIEW` 主动执行 `agent-workflow review-qa --run ID`，不得照抄模型结论或把普通复核转交主人。用 `review-qa --run ID --request FILE` 记录最新 `review_id`、`decision`、`evidence`（事实和验收项）、`reason`（必要性）、`scope`（采纳项及排除项）；`fix` 可选附 `write_paths` 或 `exclude_paths` 在原授权内强制收窄修改文件。确需修选 `fix` 再 `resume --run ID`。疑似误报选 `recheck`，用 `reverify --run ID` 取新证据；若复验仍报缺陷且原单有修复预算，跟进新运行 ID 重新 `review-qa`。缺证、越界或需业务决定选 `hold` 说明依据。拒绝建议不能改判通过。只读单或无额度时只核实说明结论。确定性必检失败仍按原配置快修。
 遇交接中断先用 `status --run ID --summary` 核对原运行。新版本有待补交接时按原配置 `resume --run ID`，只补原报告，待复核仍会返回暂停。禁止重领退回单、重置预算、盲目重推或覆盖人工阻塞。热修回流显示提交已包含时仍须逐分支验证实际效果。
 按原业务需求汇总返修。报告多余字段被拒时保留证据，原单仍有归属且配置和候选未变时，经授权用 `resume --run ID` 重新取得 QA。不要为格式问题建业务单或手改报告。换 QA 的 `reverify` 只验收，交接后以新运行为准。优先在原授权交付内返修，确需关联修复先核对能否合回。
 

@@ -12,7 +12,7 @@ import { assertDescendant, assertSafeBranchName, git, gitNetwork, isProtectedBra
 import { gitlabId, GitLabClient, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { validatePlan, type TaskSpec } from '../integrations/task-backend.js';
 import { journalName, readJournal, type Journal, type Pair } from './repair-journal.js';
-import { authorizeReverify, readReverifyRun, requireRepairHandoff, reserveReverify, retainedBuildChecks, reverifyAuthority, sealedRunConfig } from './reverify.js';
+import { authorizeReverify, readReverifyRun, requireRepairHandoff, reserveReverify, retainedBuildChecks, retainedMandatoryChecks, reverifyAuthority, sealedRunConfig } from './reverify.js';
 import { assertIndependentQaHost, beginDelivery, deriveDeliveryRecipe, formatTopologySummary, validateReverifyQa } from './workflows.js';
 
 type Options = Pick<ConfigOptions, 'projectRoot' | 'globalPath'>;
@@ -84,7 +84,7 @@ async function binding(repo: string, backend: GitLabTaskBackend, run: Original, 
     item,
     ref: { run: state.runId, issue, mr, plan: r.planKey, source, target, base,
       candidate: state.candidateSha, request: state.requestId, spec: state.specRevision },
-    manifest: manifest as typeof manifest & Pick<DeliveryInput,'selfCheckCommand'|'fixedCheckCommands'|'supplementCommands'|'buildChecks'|'allowedFiles'>,
+    manifest: manifest as typeof manifest & Pick<DeliveryInput,'selfCheckCommand'|'fixedCheckCommands'|'supplementCommands'|'buildChecks'|'quickFixPolicy'|'allowedFiles'>,
   };
 }
 
@@ -163,7 +163,7 @@ async function inspect(opts: Options, parentId: string, childId: string) {
   const child = await readReverifyRun(repo, childId), parent = await readReverifyRun(repo, parentId);
   await assertNoPremerge(child.store, childId);
   const journal = await readJournal(child);
-  const snapshot = journal?.landed ? await sealedRunConfig(opts, child) : await loadConfig({ ...opts, runId: childId });
+  const snapshot = journal ? await sealedRunConfig(opts, child) : await loadConfig({ ...opts, runId: childId });
   requireMatch(snapshot.config_hash === child.saved.configHash,
     '修复单配置已变更。请对修复单当前候选 reverify，使用新通过的运行。');
   const auth = await authorizeReverify(repo, child, authority, snapshot.config);
@@ -192,7 +192,8 @@ async function inspect(opts: Options, parentId: string, childId: string) {
   requireMatch(!journal || isDeepStrictEqual(journal.pair, pair), '交接与既有合回记录不符。');
   const landing = await remote(backend, pair, !!journal);
   requireMatch(!journal?.landed || landing?.sha === journal.landed, '实际落地 SHA 已变化。');
-  return { parent, child, backend, authority, actor: auth.actor, pair, journal, landing, manifest: p.manifest, childChecks: c.manifest.fixedCheckCommands ?? [], item: p.item };
+  return { parent, child, backend, authority, actor: auth.actor, pair, journal, landing, manifest: p.manifest,
+    childChecks: await retainedMandatoryChecks(repo, child, c.manifest), item: p.item };
 }
 
 type Inspection = Awaited<ReturnType<typeof inspect>>;
@@ -210,9 +211,14 @@ async function restartParent(opts: Options, info: Inspection, check: () => Promi
     ...(prior.repairHosts ?? []), ...(child.saved.recipe.repairHosts ?? [])])];
   for (const host of hosts) assertIndependentQaHost(effective.config, host);
   const { config_hash, config } = effective;
-  // Re-run the approved child checks on the actual landing, never copy its receipts.
-  const fixed = [...new Set([...(manifest.fixedCheckCommands ?? []), ...(selected.fixedCheckCommands ?? []), ...info.childChecks,
-    ...await retainedBuildChecks(repo, parent, manifest)])];
+  // Re-run the approved child checks and any dynamically triggered parent/child checks on the actual landing, never copy receipts.
+  const landedParent = { ...parent, state: { ...parent.state, candidateSha: landing.sha } };
+  const fixed = [...new Set([
+    ...await retainedMandatoryChecks(repo, parent, manifest),
+    ...await retainedMandatoryChecks(repo, landedParent, manifest),
+    ...(selected.fixedCheckCommands ?? []),
+    ...info.childChecks,
+  ])];
   const recipe = { ...prior, ...selected, reworkOrigin: undefined, candidateSha: landing.sha, developer: parent.state.developer,
     fixedCheckCommands: fixed, supplementCommands: selected.supplementCommands.filter(id => !fixed.includes(id)),
     repairHosts: hosts, fixProfile: undefined, reverify: true, verificationOnly: true };
@@ -458,10 +464,14 @@ export async function reworkParent(opts: Options, parentId: string, childId: str
     // are unchanged the engine already runs them, so keep existing tickets valid.
     const qaTarget = config.execution_targets[config.profiles[selected.testProfile]!.execution_target]!;
     const sameRules = isDeepStrictEqual(qaTarget.build_checks, manifest.buildChecks);
+    const sameQuickPolicy = isDeepStrictEqual(config.delivery_policy?.quick_fix, manifest.quickFixPolicy);
     if (!childId) requireMatch(sameRules, '原单按路径触发的构建检查已变化。');
-    const builds = sameRules ? [] : await retainedBuildChecks(repo, parent, manifest);
+    const landedParent = { ...parent, state: { ...parent.state, candidateSha: landing.sha } };
+    const retained = (childId || !sameRules || !sameQuickPolicy)
+      ? [...await retainedMandatoryChecks(repo, parent, manifest), ...await retainedMandatoryChecks(repo, landedParent, manifest)]
+      : await (sameRules ? Promise.resolve([] as string[]) : retainedBuildChecks(repo, parent, manifest));
     const fixed = [...new Set([...(manifest.fixedCheckCommands ?? []), ...(selected.fixedCheckCommands ?? []),
-      ...info.childChecks, ...builds])];
+      ...info.childChecks, ...retained])];
     const recipe = { ...selected, gitlabIssue: p.issue, mrIid: p.mr, baseSha: p.base, baseBranch: p.target,
       targetBranch: p.target, finalTargetBranch: p.target, workBranch: p.source, repairHosts: hosts, reworkOrigin: parentId,
       ...('premergeReason' in info && { premergeReason: info.premergeReason }),

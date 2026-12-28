@@ -448,6 +448,8 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       const next = await runDelivery({ ...input, runId, resumeStage: resumeStage as DeliveryInput['resumeStage'],
         configHash: config_hash, recipe, redlineReviewed: values['redline-reviewed'] === true,
         reviewQaFindings: locked.reviewQaFindings,
+        canReviewReverifyDefect: locked.canReviewReverifyDefect,
+        lineageFixes: locked.lineageFixes,
         fastFixOnCheckFailure: locked.fastFixOnCheckFailure ?? false,
         reverifyFromRunId: state.reverifyFromRunId, reverifyDepth: state.reverifyDepth,
         reverifyAttempts: state.reverifyAttempts }, actions);

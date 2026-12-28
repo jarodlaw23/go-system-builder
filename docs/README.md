@@ -17,6 +17,7 @@
 
 | 版本或代码范围 | 重点 | 架构变化 | 决策与验证 |
 | --- | --- | --- | --- |
+| `fw-v0.6.4` | 统一首次回写与复验的人工阻塞/目标分支保护、动态必检并集继承、异议复验再败原单返修、可选路径收窄硬门禁与工单故障隔离 | [门禁收敛与复验闭环](architecture/framework-blueprint.md) | [实施与验收](plans/fw-v0.6.4.md) |
 | `fw-v0.6.3` | [总控复核独立 QA 意见](guides/advanced-reference.md#总控复核独立-qa-意见)、保护原分支和验收、关联修复与中断恢复 | [复核和恢复路径](architecture/framework-blueprint.md) | [实施与验收](plans/fw-v0.6.3.md) |
 | `fw-v0.6.2` | [关联修复单收尾](guides/advanced-reference.md#关联修复单收尾)、低风险快修、生产热修与任务优先级 | 按项目启用，保持原有交付引擎和独立 QA，见[架构蓝图](architecture/framework-blueprint.md) | [操作指南](guides/fast-fixes-and-hotfixes.md) · [实施与验收](plans/fw-v0.6.md) |
 | `fw-v0.5.5`（`FW-0505`，`5886ec8`） | 三档（L1/L2/L3）交互原型组织范式（承接 `FW-0432`：产品全景、网页内场景目录、跨角色共享薄台账演练动线、非侵入演示工具与“仅审阅壳”生产隔离）及分句守卫 UI 路由 | 保持 `36` 项受管资产、前 `1,000 B` UI 摘要与 `6,000 B` 阶段预算零膨胀及 3 项纯 JS 运行依赖；`router.ts` 新增分句守卫 `mentionsPrototypeFlow` 排除架构图/测试目录/后端埋点误触；以 `fw-v0.5.4` 端到端实测 37.6 KB Diff 只读基线包通过（45 份套件 398/0/1） | [设计与验收](plans/fw-v0.5.5.md) · 本地正式标签（未推送） |

@@ -48,6 +48,7 @@ export interface TransitionOptions {
   designApproved?: boolean;
   redlineReviewed?: boolean;
   stageStartedAt?: string;
+  priorFixes?: Pick<WorkflowState, 'productFixes' | 'testFixes' | 'selfFixes'>;
 }
 
 export function isPauseSource(stage: string | undefined): stage is PauseSource {
@@ -143,7 +144,11 @@ export function transition<T extends WorkflowState>(state: T, to: WorkflowStage,
     : from === 'SelfChecking' && to === 'Developing' ? 'selfFixes' : undefined;
   if (repair) {
     const maximum = repair === 'selfFixes' ? 1 : 2;
-    if (state[repair] >= maximum || state.productFixes + state.testFixes + state.selfFixes >= 3) {
+    const prior = options.priorFixes;
+    const used = state[repair] + (prior?.[repair] ?? 0);
+    const total = state.productFixes + state.testFixes + state.selfFixes +
+      (prior ? prior.productFixes + prior.testFixes + prior.selfFixes : 0);
+    if (used >= maximum || total >= 3) {
       next.stage = 'Paused';
       next.paused_from_stage = from as PauseSource;
       next.pause_reason = 'budget';

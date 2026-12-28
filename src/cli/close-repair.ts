@@ -8,7 +8,7 @@ import { assertDescendant, isProtectedBranch, isSha } from '../integrations/git.
 import { GitLabTaskBackend, gitlabId } from '../integrations/gitlab.js';
 import { proveLanding, readPremerge, withRepairLeases } from './linked-repair.js';
 import { readJournal, type Journal, type Pair } from './repair-journal.js';
-import { authorizeReverify, readReverifyRun, requireRepairHandoff, reverifyAuthority, sealedRunConfig } from './reverify.js';
+import { authorizeReverify, readPromotedReverify, readReverifyRun, requireRepairHandoff, reverifyAuthority, sealedRunConfig } from './reverify.js';
 
 type Run = Awaited<ReturnType<typeof readReverifyRun>>;
 type Entry = Awaited<ReturnType<GitLabTaskBackend['readRepairIssue']>>;
@@ -57,7 +57,7 @@ async function checkQaRetries({ state, store }: Run, first: string, landed: stri
   verify(previous === state.retryFromRequestId, '复验请求与最近重试记录不符。');
 }
 
-async function checkTicket(run: Run, ticket: Ticket, parent: Binding, landed: string, child?: string) {
+async function checkTicket(repo: string, run: Run, ticket: Ticket, parent: Binding, landed: string, child?: string) {
   const { state, saved, store } = run;
   verify(ticket.run === state.runId && ticket.config === saved.configHash &&
     (!ticket.rework || ticket.request === ticket.run), '后续运行请求或配置不符。');
@@ -67,10 +67,17 @@ async function checkTicket(run: Run, ticket: Ticket, parent: Binding, landed: st
       source.landed === landed && source.authorization && source.authorization === ticket.rework.authorization,
       '缺少对应的原单返修授权或返修起点。');
   } else {
-    await checkQaRetries(run, ticket.request, landed);
+    const promoted = saved.recipe.reverify ? undefined : await readPromotedReverify(repo, store, state);
+    if (promoted) {
+      await checkQaRetries({ ...run, state: { ...state, requestId: promoted.priorRequestId, retryFromRequestId: promoted.priorRetryFromRequestId } },
+        ticket.request, landed);
+    } else {
+      await checkQaRetries(run, ticket.request, landed);
+    }
     const source = JSON.parse(await store.readArtifact(state.runId, 'repair-source.json') ?? 'null');
     verify(child && source?.child === child && source.previous === parent.candidate && source.landed === landed &&
-      state.reverifyFromRunId === parent.run && saved.recipe.reverify && state.candidateSha === landed,
+      state.reverifyFromRunId === parent.run &&
+      ((saved.recipe.reverify && state.candidateSha === landed) || promoted?.priorCandidateSha === landed),
       '合回后的复验交接不符。');
   }
 }
@@ -93,7 +100,7 @@ async function verifyContinuation(repo: string, current: Run, journal: Journal, 
     ids.add(state.runId);
     sameTask(run, parent);
     if (state.runId === next.run) {
-      await checkTicket(run, next, parent, landed, child.run);
+      await checkTicket(repo, run, next, parent, landed, child.run);
       break;
     }
     const priorId = state.reverifyFromRunId ?? saved.recipe.reworkOrigin;
@@ -107,14 +114,16 @@ async function verifyContinuation(repo: string, current: Run, journal: Journal, 
       const sibling = await inspectSibling(source.child);
       verify(sibling.landed && sibling.next && isDeepStrictEqual(sibling.pair.parent, reference(prior)) &&
         Boolean(sibling.next.rework) === !state.reverifyFromRunId, '同层修复与上次父单候选不符。');
-      await checkTicket(run, sibling.next, sibling.pair.parent, sibling.landed, source.child);
+      await checkTicket(repo, run, sibling.next, sibling.pair.parent, sibling.landed, source.child);
       await assertDescendant(repo, sibling.landed, state.candidateSha);
     } else if (state.reverifyFromRunId) {
-      verify(raw === undefined && saved.recipe.reverify && prior.state.candidateSha === state.candidateSha, '复验期间提交发生变化。');
+      const promoted = saved.recipe.reverify ? undefined : await readPromotedReverify(repo, run.store, state);
+      verify(raw === undefined && ((saved.recipe.reverify && prior.state.candidateSha === state.candidateSha) ||
+        promoted?.priorCandidateSha === prior.state.candidateSha), '复验期间提交发生变化。');
     } else {
       const record = await readPremerge(prior);
       verify(record?.next, '缺少合并前返修记录。');
-      await checkTicket(run, record.next, reference(prior), record.landed);
+      await checkTicket(repo, run, record.next, reference(prior), record.landed);
       await assertDescendant(repo, record.landed, state.candidateSha);
     }
     run = prior;

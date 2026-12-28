@@ -10,7 +10,7 @@ import { LocalTaskBackend, type DesignApproval, type TaskSpec, type TaskBackend 
 import { recoverOwnedWorktree, withWorktree } from '../integrations/worktree.js';
 import {
   acceptanceGate, assertDesignUnchanged, checkStaticDelta, designGate, evidenceReceiptGate,
-  handoffGate, isTest, mergeHeadGate, selfCheckGate, testRepairPaths,
+  handoffGate, isTest, mergeHeadGate, relativePath, selfCheckGate, testRepairPaths, under,
 } from './gates.js';
 import { publicationFile, publicationKey } from './publication.js';
 import { quickDecision } from './quick-fix.js';
@@ -31,6 +31,7 @@ type DesignResumeRecord = {
 export type QaReview = {
   decision: 'fix' | 'hold' | 'recheck'; scope: string; evidence: string; reason: string;
   review_id: string; actor: string; source: 'gitlab' | 'local'; time: string;
+  accepted?: string[]; excluded?: string[]; write_paths?: string[]; exclude_paths?: string[];
 };
 export type DeliveryContext = {
   approvedReview?: QaReview;
@@ -97,6 +98,8 @@ export interface DeliveryInput extends ReverifyLineage {
   overrideSnapshot?: Record<string, unknown>; reverify?: boolean; repairHosts?: readonly string[];
   fastFixOnCheckFailure?: boolean;
   reviewQaFindings?: true;
+  canReviewReverifyDefect?: boolean;
+  lineageFixes?: { productFixes: number; testFixes: number; selfFixes: number };
   redlineReviewed?: boolean;
 }
 export interface DeliveryState extends ReverifyLineage {
@@ -110,6 +113,7 @@ export interface DeliveryState extends ReverifyLineage {
   editKind?: FixKind | 'self_check'; retryFromRequestId?: string;
   reviewPending?: { report: string; last?: QaReview };
   reviewedFix?: { report: string; approval: QaReview };
+  activeReviewScope?: { write_paths?: string[]; exclude_paths?: string[] };
   reworkPublishedRequestId?: string; reworkLanding?: string;
   pause_reason?: 'budget' | 'manual'; worktreePreserved?: boolean; consumedInterventionIds?: string[];
   sessionId?: string; sessions?: { runtime: string; sessionId: string }[];
@@ -181,7 +185,7 @@ export function matchedBuildChecks(buildChecks: DeliveryInput['buildChecks'], ch
 
 // A repair's gateBase covers only the last edit. Recompute against the locked task
 // baseline on every attempt, including a replay of a previously sealed QA report.
-async function candidateChecks(input: Pick<DeliveryInput, 'repo' | 'task' | 'quickFixPolicy' | 'buildChecks' | 'fixedCheckCommands' | 'supplementCommands'>,
+export async function candidateChecks(input: Pick<DeliveryInput, 'repo' | 'task' | 'quickFixPolicy' | 'buildChecks' | 'fixedCheckCommands' | 'supplementCommands'>,
   base: string, state: Pick<DeliveryState, 'candidateSha' | 'productFixes' | 'testFixes' | 'selfFixes'>) {
   const candidate = state.candidateSha, policy = input.quickFixPolicy;
   const changes = input.buildChecks || policy ? await gitDiffEntries(input.repo, base, candidate) : [];
@@ -308,7 +312,7 @@ function readDesignResume(body: string | undefined): DesignResumeRecord | undefi
 }
 
 const timeoutKeys = ['stageTimeoutMs', 'checkTimeoutMs', 'stageStallTimeoutMs'] as const;
-const optionalManifestKeys = [...timeoutKeys, 'devExpectedBuildId', 'fastFixOnCheckFailure'] as const;
+const optionalManifestKeys = [...timeoutKeys, 'devExpectedBuildId', 'fastFixOnCheckFailure', 'canReviewReverifyDefect', 'lineageFixes'] as const;
 
 export function assertManifestTimeoutsMatch(oldRaw: string | undefined, timeouts: Pick<DeliveryInput, typeof timeoutKeys[number]>): void {
   const old = parseArtifact<DeliveryInput>(oldRaw);
@@ -642,7 +646,9 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     const from = state.stage;
     const edit = stage === 'FixingProduct' ? 'product_defect' : stage === 'FixingTest' ? 'test_defect'
       : from === 'SelfChecking' && stage === 'Developing' ? 'self_check' : undefined;
-    if (from !== stage || options?.action) state = transition(state, stage, { ...options, stageStartedAt: new Date().toISOString() });
+    if (from !== stage || options?.action) {
+      state = transition(state, stage, { ...options, priorFixes: input.lineageFixes, stageStartedAt: new Date().toISOString() });
+    }
     if (edit && state.stage === stage) {
       editKind = edit;
       gateBase = state.candidateSha;
@@ -675,6 +681,8 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     stageTimeoutMs: input.stageTimeoutMs, checkTimeoutMs: input.checkTimeoutMs, stageStallTimeoutMs: input.stageStallTimeoutMs,
     selfCheckCommand: input.selfCheckCommand, fastFixOnCheckFailure: input.fastFixOnCheckFailure,
     reviewQaFindings: input.reviewQaFindings,
+    canReviewReverifyDefect: input.canReviewReverifyDefect,
+    lineageFixes: input.lineageFixes,
     supplementCommands: input.supplementCommands, fixedCheckCommands: input.fixedCheckCommands,
     buildChecks: input.buildChecks, quickFixPolicy: input.quickFixPolicy, allowedFiles: input.allowedFiles, configHash: input.configHash, reverify: input.reverify,
     ...lineage });
@@ -742,6 +750,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       gateBase = base;
       kind = 'development';
       editKind = undefined;
+      delete state.activeReviewScope;
       await artifact('design-resume.json', JSON.stringify(designResume));
       await persistManifest();
     }
@@ -828,12 +837,27 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       if (!actions.fix) throw new Error('No authorized fix action');
       gateBase = state.candidateSha;
       kind = failure === 'self_check' ? 'development' : failure;
-      const paths = failure === 'test_defect' ? await testRepairPaths(repo, gateBase, {
-        kind, write_paths: task.write_paths, forbidden_paths: task.forbidden_paths, allowed_files: input.allowedFiles,
-      }, { baseSha: base }) : (input.allowedFiles ?? task.write_paths);
+      const approvalReview = state.reviewedFix?.approval;
+      const reviewScope = approvalReview && (approvalReview.write_paths?.length || approvalReview.exclude_paths?.length)
+        ? { ...(approvalReview.write_paths?.length ? { write_paths: [...approvalReview.write_paths] } : {}),
+            ...(approvalReview.exclude_paths?.length ? { exclude_paths: [...approvalReview.exclude_paths] } : {}) }
+        : failure === 'self_check' ? state.activeReviewScope : undefined;
+      if (reviewScope) state.activeReviewScope = reviewScope;
+      else delete state.activeReviewScope;
+      const matchesRule = (path: string, rule: string) => {
+        const cleanPath = relativePath(path, true), cleanRule = relativePath(rule, true);
+        return under(cleanPath, cleanRule) || under(cleanRule, cleanPath);
+      };
+      const effectiveWritePaths = reviewScope?.write_paths ?? task.write_paths;
+      const effectiveForbidden = [...(task.forbidden_paths ?? []), ...(reviewScope?.exclude_paths ?? [])];
+      const basePaths = failure === 'test_defect' ? await testRepairPaths(repo, gateBase, {
+        kind, write_paths: effectiveWritePaths, forbidden_paths: effectiveForbidden, allowed_files: input.allowedFiles,
+      }, { baseSha: base }) : (reviewScope?.write_paths ?? input.allowedFiles ?? task.write_paths);
+      const paths = reviewScope?.exclude_paths?.length
+        ? basePaths.filter(path => !reviewScope.exclude_paths!.some(ex => under(relativePath(path, true), relativePath(ex, true)))) : basePaths;
       if (!paths.length) throw new Error(`No authorized paths for ${failure} repair`);
       developer = await actions.fix({
-        ...await editContext(), failureKind: failure, approvedReview: state.reviewedFix?.approval,
+        ...await editContext(), failureKind: failure, approvedReview: approvalReview,
         qaRepairAttempt: failure === 'self_check' ? 0 : state.productFixes + state.testFixes,
       }, failure, paths);
       pendingSha = await headSha(cwd);
@@ -899,8 +923,13 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
             assertDescendant(repo, gateBase, state.candidateSha), assertDesignUnchanged(repo, base, state.candidateSha, approval.designRef)]);
           const justification = task.test_diff_justification ?
             { ...task.test_diff_justification, approved: approval } : undefined;
-          const scope = { kind, write_paths: task.write_paths, forbidden_paths: task.forbidden_paths,
-            allowed_files: input.allowedFiles };
+          const reviewScope = state.activeReviewScope;
+          const scope = {
+            kind,
+            write_paths: reviewScope?.write_paths ?? task.write_paths,
+            forbidden_paths: [...(task.forbidden_paths ?? []), ...(reviewScope?.exclude_paths ?? [])],
+            allowed_files: input.allowedFiles,
+          };
           let delta = await checkStaticDelta(repo, gateBase, state.candidateSha, scope, justification);
           // A cumulative diff alone can hide removal of tests introduced by the child.
           if (!delta.exitCode && state.reworkLanding && gateBase === base) {
@@ -950,11 +979,18 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
               const evidence_ref = `self-${clientId}.json`;
               await artifact(evidence_ref, JSON.stringify(redactEvidence({ ...check, stdout: receiptOutput(check), evidence_ref, producer: 'dev_self_check',
                 command_id: input.selfCheckCommand, request_id: state.requestId, exit_code: check.exitCode }), null, 2));
-              if (state.selfFixes < 1 && state.productFixes + state.testFixes < 3 && actions.fix) {
+              const prior = input.lineageFixes ?? { productFixes: 0, testFixes: 0, selfFixes: 0 };
+              const usedSelf = prior.selfFixes + state.selfFixes;
+              const usedTotal = prior.productFixes + prior.testFixes + prior.selfFixes +
+                state.productFixes + state.testFixes + state.selfFixes;
+              if (usedSelf < 1 && usedTotal < 3 && actions.fix) {
                 await mark('Developing');
-                await fix('self_check');
-                continue;
+                if (state.stage === 'Developing') {
+                  await fix('self_check');
+                  continue;
+                }
               }
+              if (state.stage === 'Paused') break;
               throw new Error(`Self-check ${input.selfCheckCommand} failed (exit 1): ${check.stderr || check.stdout || evidence_ref}`);
             }
             selfCheckGate(check, { candidateSha: state.candidateSha, clientRequestId: clientId });
@@ -971,11 +1007,18 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         try {
           await actions.afterSelfCheck?.({ ...context(cwd), developer, round: state.productFixes + state.testFixes + 1 });
         } catch (error) { await pause(error); break; }
+        delete state.activeReviewScope;
         await mark('ReadyForTest');
       }
       const checks = await candidateChecks(input, base, state);
-      if (checks.selection) await artifact('check-selection.json', JSON.stringify({
-        candidate: state.candidateSha, ...checks.selection, checks: checks.fixedCheckCommands,
+      const priorSelection = parseArtifact<{ candidate?: string; checks?: string[] }>(
+        await store.readArtifact(runId, 'check-selection.json').catch(() => undefined),
+      );
+      const recordedChecks = priorSelection.candidate === state.candidateSha && Array.isArray(priorSelection.checks)
+        ? [...new Set([...priorSelection.checks.filter((c): c is string => typeof c === 'string'), ...checks.fixedCheckCommands])]
+        : checks.fixedCheckCommands;
+      await artifact('check-selection.json', JSON.stringify({
+        candidate: state.candidateSha, ...(checks.selection ?? {}), checks: recordedChecks,
       }));
       if (state.stage === 'ReadyForTest' && !checks.fixedCheckCommands.length) await mark('Testing');
       const handoffBody = await store.readArtifact(runId, 'handoff.json');
@@ -1161,7 +1204,14 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       const failure = state.qa;
       if (failure !== 'product_defect' && failure !== 'test_defect') { await pause('No fix route'); break; }
       const count = failure === 'product_defect' ? 'productFixes' : 'testFixes';
-      if (!actions.fix || state[count] >= 2 || state.productFixes + state.testFixes + state.selfFixes >= 3) {
+      const prior = input.lineageFixes ?? { productFixes: 0, testFixes: 0, selfFixes: 0 };
+      const usedKind = prior[count] + state[count];
+      const usedTotal = prior.productFixes + prior.testFixes + prior.selfFixes +
+        state.productFixes + state.testFixes + state.selfFixes;
+      if (usedKind >= 2 || usedTotal >= 3) {
+        await pause('Repair budget exhausted'); break;
+      }
+      if (!actions.fix && !(input.reviewQaFindings && input.canReviewReverifyDefect)) {
         await pause('Repair budget exhausted or no authorized fix'); break;
       }
       if (input.reviewQaFindings) {

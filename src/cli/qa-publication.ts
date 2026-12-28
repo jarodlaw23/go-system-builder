@@ -14,6 +14,70 @@ function requirePublication(ok: unknown): asserts ok {
   if (!ok) throw new Error('[AW_PUBLICATION] 原运行、授权、QA 证据或 GitLab 交接已变化，已停止补发。请核对原单。');
 }
 
+export async function verifyQaPublicationTicket(options: {
+  repo: string;
+  config: Awaited<ReturnType<typeof loadConfig>>['config'] | (Pick<Awaited<ReturnType<typeof loadConfig>>['config'], 'gitlab'> & Partial<Awaited<ReturnType<typeof loadConfig>>['config']>);
+  api: GitLabTaskBackend;
+  host: string;
+  entry: Awaited<ReturnType<GitLabTaskBackend['getEntry']>>;
+  issue: string;
+  state: Awaited<ReturnType<typeof readReverifyRun>>['state'];
+  recipe?: Partial<Awaited<ReturnType<typeof readReverifyRun>>['saved']['recipe']>;
+  review: boolean;
+  allowPublished: boolean;
+  strictBranchCheck: boolean;
+}) {
+  const { repo, config, api, host, entry, issue, state, recipe, review, allowPublished, strictBranchCheck } = options;
+  const { mrIid, workBranch, targetBranch, baseSha } = recipe ?? {};
+  requirePublication(entry?.id === issue && entry.issue.state === 'opened' &&
+    entry.approval.specRevision === state.specRevision &&
+    (await api.deliveryOwner(issue))?.runId === state.runId);
+  const route = entry.routing;
+  const claims = entry.issue.labels.filter(label => label.startsWith('claimed:'));
+  const published = review ? entry.stage === 'stage:rework'
+    : entry.stage === 'stage:ready-merge' && route.passed_qa_sha === state.candidateSha;
+  const activeInTest = entry.stage === 'stage:in-test' && claims.length === 1 && claims[0] === 'claimed:' + host;
+  const unboundInitial = activeInTest && !route.passed_qa_sha &&
+    ((!mrIid && !entry.task.hotfix && entry.task.task_mode === 'test_only' &&
+      !route.candidate_sha && !route.base_sha && !route.work_branch) ||
+      (!strictBranchCheck && (!route.candidate_sha || route.candidate_sha === state.candidateSha) &&
+        (!baseSha || !route.base_sha || route.base_sha === baseSha)));
+  requirePublication(entry.issue.labels.filter(label => label.startsWith('stage:')).length === 1 &&
+    (activeInTest || (allowPublished && published && !claims.length)) &&
+    (!route.passed_qa_sha || (!review && route.passed_qa_sha === state.candidateSha)) &&
+    (unboundInitial || (route.candidate_sha === state.candidateSha && (!baseSha || !route.base_sha || route.base_sha === baseSha))) &&
+    (!route.request_id || [state.runId, state.requestId, state.retryFromRequestId].includes(route.request_id)) &&
+    ((route.mr_iid ?? null) === (mrIid ?? null) || (!strictBranchCheck && activeInTest && !route.mr_iid)));
+  if (mrIid) {
+    const finalTarget = recipe?.finalTargetBranch ?? route.final_target_branch;
+    const expectedTarget = targetBranch ?? route.target_branch;
+    requirePublication((!strictBranchCheck || Boolean(workBranch && targetBranch)) &&
+      (!workBranch || !route.work_branch || route.work_branch === workBranch));
+    if (targetBranch && route.target_branch && route.target_branch !== targetBranch) {
+      requirePublication(await api.isAllowedMrTarget(entry.task.plan_key, route.target_branch, targetBranch, finalTarget));
+    }
+    if (entry.task.hotfix) {
+      requirePublication(workBranch && (!targetBranch || !route.target_branch || route.target_branch === targetBranch));
+      if (config.profiles && config.execution_targets) {
+        await checkProduction(repo, config as Awaited<ReturnType<typeof loadConfig>>['config'], api, entry.task.hotfix, entry.approval);
+      }
+      await checkHotfixMr(repo, api, mrIid, workBranch, entry.task.hotfix, state.candidateSha);
+    } else if (strictBranchCheck) {
+      requirePublication(workBranch && targetBranch);
+      const liveMr = await api.getMergeRequestStatus(mrIid, undefined, workBranch);
+      requirePublication(await api.isAllowedMrTarget(entry.task.plan_key, liveMr.targetBranch, expectedTarget, finalTarget));
+      const { mr } = await api.checkPublicationBranch(mrIid, workBranch, liveMr.targetBranch ?? targetBranch, state.candidateSha);
+      requirePublication((await api.request<{id: number}>('')).id === mr.source_project_id);
+    } else {
+      const mr = await api.getMergeRequestStatus(mrIid, undefined, workBranch);
+      const externalTestRequest = Boolean(recipe?.verificationOnly && !recipe?.reverify);
+      requirePublication(mr.state === 'opened' && mr.headSha === state.candidateSha &&
+        (externalTestRequest || await api.isAllowedMrTarget(entry.task.plan_key, mr.targetBranch, expectedTarget, finalTarget)));
+    }
+  } else requirePublication(!entry.task.hotfix && entry.task.task_mode === 'test_only');
+  return entry;
+}
+
 // Never run development or QA here. The run and the issue must still describe
 // the very same sealed candidate, including when only a POST response was lost.
 export async function recoverQaPublication(opts: Pick<ConfigOptions, 'projectRoot' | 'globalPath' | 'overridePath'>,
@@ -52,33 +116,16 @@ export async function recoverQaPublication(opts: Pick<ConfigOptions, 'projectRoo
       const { reviewEvidence } = await import('./review-qa.js');
       const { result } = await reviewEvidence(run, review.report);
       requirePublication(result.build_id === manifest.expectedBuildId && result.failure_kind === state.qa &&
-        manifest.task.task_mode !== 'test_only' && recipe.mrIid && !recipe.verificationOnly && !recipe.reverify);
+        manifest.task.task_mode !== 'test_only' && recipe.mrIid &&
+        ((!recipe.verificationOnly && !recipe.reverify) || Boolean(recipe.reverify && manifest.canReviewReverifyDefect)));
     } else await checkRepairEvidence(repo, store, state, manifest, target.kind === 'gitlab-ci' ? target.expected_ref_sha : undefined);
     const entry = await api.getEntry(planKey);
-    const { mrIid, workBranch, targetBranch, baseSha } = recipe;
-    requirePublication(entry?.id === issue && entry.issue.state === 'opened' &&
-      isDeepStrictEqual(entry.task, manifest.task) && isDeepStrictEqual(entry.approval, manifest.approval) &&
-      entry.approval.specRevision === state.specRevision);
-    const route = entry.routing;
-    const claims = entry.issue.labels.filter(label => label.startsWith('claimed:'));
-    const published = review ? entry.stage === 'stage:rework'
-      : entry.stage === 'stage:ready-merge' && route.passed_qa_sha === state.candidateSha;
-    requirePublication(entry.issue.labels.filter(label => label.startsWith('stage:')).length === 1 &&
-      ((entry.stage === 'stage:in-test' && claims.length === 1 && claims[0] === 'claimed:' + host) ||
-        (published && !claims.length)) &&
-      (!route.passed_qa_sha || (!review && route.passed_qa_sha === state.candidateSha)) && route.candidate_sha === state.candidateSha &&
-      (!route.request_id || [runId, state.requestId, state.retryFromRequestId].includes(route.request_id)) &&
-      (route.mr_iid ?? null) === (mrIid ?? null) && (!baseSha || route.base_sha === baseSha));
-    if (mrIid) {
-      requirePublication(workBranch && targetBranch && route.work_branch === workBranch && route.target_branch === targetBranch);
-      if (entry.task.hotfix) {
-        await checkProduction(repo, config, api, entry.task.hotfix, entry.approval);
-        await checkHotfixMr(repo, api, mrIid, workBranch, entry.task.hotfix, state.candidateSha);
-      } else {
-        const { mr } = await api.checkPublicationBranch(mrIid, workBranch, targetBranch, state.candidateSha);
-        requirePublication((await api.request<{id: number}>('')).id === mr.source_project_id);
-      }
-    } else requirePublication(!entry.task.hotfix && entry.task.task_mode === 'test_only');
+    requirePublication(entry && isDeepStrictEqual(entry.task, manifest.task) && isDeepStrictEqual(entry.approval, manifest.approval) &&
+      (!recipe.baseSha || !entry.routing.base_sha || entry.routing.base_sha === recipe.baseSha));
+    await verifyQaPublicationTicket({
+      repo, config, api, host, entry, issue, state, recipe, review: Boolean(review),
+      allowPublished: true, strictBranchCheck: true,
+    });
     const { publishDelivery } = await import('./workflows.js');
     await delivery.assertCurrent();
     await publishDelivery(repo, config, planKey, state, lease, { actor: auth.actor, entry });
