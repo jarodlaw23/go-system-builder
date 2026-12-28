@@ -19,6 +19,7 @@ import { isAncestor, isSha, pinCandidate, resolveCommit } from '../integrations/
 import { GitLabHttpError, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertWorktreeCapability, recoverOwnedWorktree } from '../integrations/worktree.js';
 import { clearOrcaDraft, finalizeOrcaRun } from '../integrations/orca.js';
+import { requireMergeTargetProof } from './merge-target.js';
 import { reverify } from './reverify.js';
 import { reviewQa, checkReviewedFix } from './review-qa.js';
 import { linkedRepair, reworkParent } from './linked-repair.js';
@@ -328,7 +329,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       let live = mr?.headSha ?? await (await deliveryRecipe(repo, config, saved.recipe)).actions.mergeHead(state.candidateSha, runId);
       let stage: 'Done' | 'StaticGating' = mergeHeadGate(live, state.passedQaSha).status === 'passed' ? 'Done' : 'StaticGating';
       if (stage === 'Done') await requireSealedPass();
-      if (stage === 'Done' && gitlab && mr && mrIid) {
+      if (stage === 'Done' && gitlab && entry && mr && mrIid) {
         if (mr.state !== 'merged') await requirePublished(store, state);
         const parents = await gitlab.assertDependenciesMerged(planKey);
         await gitlab.assertReady(planKey);
@@ -339,10 +340,11 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         }
         if (mr.state !== 'merged') {
           if (mr.state !== 'opened') throw new Error('The GitLab MR is neither open nor merged');
-          await gitlab.assertMergeReady(entry!, runId, mrIid, state.passedQaSha, mr.targetBranch!);
+          await gitlab.assertMergeReady(entry, runId, mrIid, state.passedQaSha, mr.targetBranch!);
+          await requireMergeTargetProof(repo, store, state, saved, owner);
           if (wrongTarget) {
             await lease.fenced(() => gitlab.retargetMergeRequest(mrIid, finalTarget!));
-            await gitlab.assertMergeReady(entry!, runId, mrIid, state.passedQaSha, finalTarget!);
+            await gitlab.assertMergeReady(entry, runId, mrIid, state.passedQaSha, finalTarget!);
           }
           if (!values.execute) {
             console.log(JSON.stringify({ ...state, merge_check: 'ready_to_merge', mr_state: mr.state,

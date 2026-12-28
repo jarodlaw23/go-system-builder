@@ -137,13 +137,16 @@ export async function recoverOwnedWorktree(repo: string, taskId: string, expecte
   });
 }
 
+export const WORKTREE_GIT_TIMEOUT_MS = 180_000;
+
 export async function withWorktree<T>(
   repo: string, taskId: string, sha: string, callback: (path: string) => Promise<T>,
-  options: { reuseExisting?: boolean; preserveOnExit?: () => boolean } = {},
+  options: { reuseExisting?: boolean; preserveOnExit?: () => boolean; runGit?: typeof git } = {},
 ): Promise<T> {
   if (!validTaskId(taskId) || !isSha(sha)) throw new Error('Invalid isolated worktree task ID or candidate SHA');
   const root = await mainRoot(repo);
   const candidate = sha;
+  const runGit = options.runGit ?? git;
   const runtime = join(root, '.agent-runtime');
   const base = join(runtime, 'worktrees');
   await directory(runtime, true);
@@ -155,7 +158,8 @@ export async function withWorktree<T>(
   } else {
     await mkdir(path, { mode: 0o700 }); // Exclusive reservation. Never remove a contender's checkout.
     try {
-      await withRegistry(root, () => git(root, ['worktree', 'add', '--detach', '--', path, candidate + '^{commit}']));
+      await withRegistry(root, () =>
+        runGit(root, ['worktree', 'add', '--detach', '--', path, candidate + '^{commit}'], { timeoutMs: WORKTREE_GIT_TIMEOUT_MS }));
     } catch (error) {
       // A failed add usually unregisters itself. Only release our empty reservation.
       try { await rmdir(path); } catch (cleanup) {
@@ -170,7 +174,8 @@ export async function withWorktree<T>(
   } finally {
     if (!options.preserveOnExit?.()) {
       await directory(path, false);
-      await withRegistry(root, () => git(root, ['worktree', 'remove', '--force', '--', path]));
+      await withRegistry(root, () =>
+        runGit(root, ['worktree', 'remove', '--force', '--', path], { timeoutMs: WORKTREE_GIT_TIMEOUT_MS }));
     }
   }
 }

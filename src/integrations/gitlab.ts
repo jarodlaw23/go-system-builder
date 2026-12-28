@@ -1137,7 +1137,9 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         }
         // A fresh reverify tests the retargeted MR. Never treat a later
         // reversal to its old parent as a second authorized retarget.
-        if (reverify && externalTarget) externalTarget = mr.targetBranch;
+        if (reverify || (!request && !resume && options?.guardPublication && item.stage === 'stage:ready-test')) {
+          externalTarget = mr.targetBranch;
+        }
       };
       await checkHead();
       if (options?.preflight) {

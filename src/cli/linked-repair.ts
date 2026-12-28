@@ -12,6 +12,7 @@ import { transition } from '../engine/state-machine.js';
 import { assertDescendant, assertSafeBranchName, git, gitNetwork, isProtectedBranch, isSha, resolveCommit } from '../integrations/git.js';
 import { gitlabId, GitLabClient, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { validatePlan, type TaskSpec } from '../integrations/task-backend.js';
+import { requireMergeTargetProof } from './merge-target.js';
 import { journalName, readJournal, type Journal, type Pair } from './repair-journal.js';
 import { authorizeReverify, readReverifyRun, requireRepairHandoff, reserveReverify, retainedBuildChecks, retainedMandatoryChecks, reverifyAuthority, sealedRunConfig } from './reverify.js';
 import { assertIndependentQaHost, beginDelivery, deriveDeliveryRecipe, formatTopologySummary, validateReverifyQa } from './workflows.js';
@@ -54,6 +55,7 @@ async function binding(repo: string, backend: GitLabTaskBackend, run: Original, 
   const publication = pending?.next?.rework?.publication;
   const item = await backend.readRepairIssue(issue, publication ? { publication, previous: manifest.task } : undefined);
   const route = item.routing;
+  const deliveryOwner = child ? await backend.deliveryOwner(issue) : undefined;
   const amended = publication && route.request_id === pending?.next?.run && route.candidate_sha === pending?.landed;
   requireMatch(isDeepStrictEqual(item.approval, manifest.approval) &&
     item.task.plan_key === r.planKey && item.task.task_mode !== 'test_only' &&
@@ -72,10 +74,10 @@ async function binding(repo: string, backend: GitLabTaskBackend, run: Original, 
         : item.stage === 'stage:ready-merge' && route.passed_qa_sha === state.candidateSha),
       '仅可返修当前独立 QA 已通过、等待合并的根开发单。');
   } else if (child) {
-    const owner = await backend.deliveryOwner(issue);
-    requireMatch(owner?.runId === state.runId && (owner.externalTarget === undefined || owner.externalTarget === target),
+    requireMatch(deliveryOwner?.runId === state.runId &&
+      (deliveryOwner.externalTarget === undefined || deliveryOwner.externalTarget === target),
       '关联修复的 QA 归属或实测目标与直接父分支不符。');
-    if (item.stage === 'stage:ready-merge') await backend.checkMergePublication(item, owner);
+    if (item.stage === 'stage:ready-merge') await backend.checkMergePublication(item, deliveryOwner);
     requireMatch(item.task.depth === 'bug_fix' && !item.task.depends_on.length &&
       (item.stage === 'stage:ready-merge' || (landed && item.stage === 'stage:repair-landed')) &&
       (state.stage === 'AwaitingMerge' || (landed && state.stage === 'Done')) &&
@@ -87,7 +89,7 @@ async function binding(repo: string, backend: GitLabTaskBackend, run: Original, 
       '原单必须在可交接的验收节点暂停。');
   }
   return {
-    item,
+    item, deliveryOwner,
     ref: { run: state.runId, issue, mr, plan: r.planKey, source, target, base,
       candidate: state.candidateSha, request: state.requestId, spec: state.specRevision },
     manifest: manifest as typeof manifest & Pick<DeliveryInput,'selfCheckCommand'|'fixedCheckCommands'|'supplementCommands'|'buildChecks'|'quickFixPolicy'|'allowedFiles'>,
@@ -198,6 +200,9 @@ async function inspect(opts: Options, parentId: string, childId: string) {
   requireMatch(!journal || isDeepStrictEqual(journal.pair, pair), '交接与既有合回记录不符。');
   const landing = await remote(backend, pair, !!journal);
   requireMatch(!journal?.landed || landing?.sha === journal.landed, '实际落地 SHA 已变化。');
+  if (!landing) {
+    await requireMergeTargetProof(repo, child.store, child.state, child.saved, c.deliveryOwner);
+  }
   return { parent, child, backend, authority, actor: auth.actor, pair, journal, landing, manifest: p.manifest,
     childChecks: await retainedMandatoryChecks(repo, child, c.manifest), item: p.item };
 }

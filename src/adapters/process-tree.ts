@@ -11,6 +11,7 @@ export interface ProcessResult {
   exitCode: number | null; signal: NodeJS.Signals | null; timedOut: boolean; aborted: boolean;
   stdout: string; stderr: string; truncated: boolean; stdoutTruncated: boolean;
   tapSummary?: string; tapFailures?: string[];
+  tapCounts?: { pass: number; fail: number; skipped: number; tests?: number; cancelled?: number };
 }
 
 export const LOG_LIMIT_BYTES = 4096;
@@ -310,7 +311,7 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
     const observeTap = (line: string) => {
       if (/^TAP version \d+$/u.test(line)) tap = true;
       if (!tap) return;
-      const count = /^# (pass|fail|skipped) (\d{1,12})$/u.exec(line);
+      const count = /^# (tests|pass|fail|skipped|cancelled) (\d{1,12})$/u.exec(line);
       if (count) tapCounts.set(count[1]!, count[2]!);
       const failure = line.trimStart();
       const size = Buffer.byteLength(failure) + 1;
@@ -347,12 +348,17 @@ export function runProcess(options: ProcessOptions): Promise<ProcessResult> {
         const safeStderr = stderr.safeText(secretValues);
         // Keep diagnostics from complete, redacted TAP lines when the raw stream exceeds its budget.
         const pass = tapCounts.get('pass'), fail = tapCounts.get('fail'), skip = Number(tapCounts.get('skipped') ?? '0');
-        const tapSummary = stdout.truncated && pass !== undefined && fail !== undefined
-          ? `${pass} pass / ${fail} fail${skip > 0 ? ` / ${skip} skip` : ''}` : undefined;
+        const tests = tapCounts.get('tests'), cancelled = tapCounts.get('cancelled');
+        const tap = stdout.truncated && pass !== undefined && fail !== undefined ? {
+          tapSummary: `${pass} pass / ${fail} fail${skip > 0 ? ` / ${skip} skip` : ''}`,
+          tapCounts: { pass: Number(pass), fail: Number(fail), skipped: skip,
+            ...(tests !== undefined && { tests: Number(tests) }),
+            ...(cancelled !== undefined && { cancelled: Number(cancelled) }) },
+        } : undefined;
         resolve({
           exitCode, signal, timedOut, aborted, stdout: safeStdout, stderr: safeStderr,
           truncated: stdout.truncated || stderr.truncated, stdoutTruncated: stdout.truncated,
-          ...(tapSummary && { tapSummary }),
+          ...tap,
           ...(stdout.truncated && exitCode !== 0 && tapFailures.length > 0 && { tapFailures }),
         });
       }, reject);

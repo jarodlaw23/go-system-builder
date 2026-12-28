@@ -65,7 +65,7 @@ async function execGit(repo: string, args: readonly string[], options?: GitOptio
   }
 }
 
-export function git(repo: string, args: readonly string[], options?: { signal?: AbortSignal }): Promise<string> {
+export function git(repo: string, args: readonly string[], options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<string> {
   return execGit(repo, args, options);
 }
 
