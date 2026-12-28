@@ -6,11 +6,13 @@ import { validateContract } from '../contracts/validator.js';
 import { relativePath, under } from '../engine/gates.js';
 import { assertNoPremerge } from '../engine/store.js';
 import type { DeliveryState, QaReview } from '../engine/runner-delivery.js';
+import { repairLeaseKey } from '../engine/repair-history.js';
+import { reviewPaths } from '../engine/repair-scope.js';
 import { transition } from '../engine/state-machine.js';
 import { pendingPublication } from '../engine/publication.js';
 import { defaultHostLabel, GitLabTaskBackend } from '../integrations/gitlab.js';
 import { withRepairLeases } from './linked-repair.js';
-import { activeSupersedingRun, authorizeReverify, readReverifyRun, requireRepairHandoff, resolveEditableOrigin, reverifyAuthority } from './reverify.js';
+import { authorizeReverify, readPromotedReverify, readReverifyRun, requireRepairHandoff, resolveEditableOrigin, reverifyAuthority } from './reverify.js';
 
 type Options = Pick<ConfigOptions, 'projectRoot' | 'globalPath' | 'overridePath'>;
 type Original = Awaited<ReturnType<typeof readReverifyRun>>;
@@ -34,7 +36,8 @@ export async function reviewEvidence({ state, store }: Original, expected: strin
 async function authorize(opts: Options, original: Original) {
   const { state, saved: { recipe, configHash }, store } = original;
   await assertNoPremerge(store, state.runId);
-  const supersededBy = await activeSupersedingRun(store, state.runId);
+  const { origin, lineageFixes, children, total, passed } = await resolveEditableOrigin(opts.projectRoot, original);
+  const supersededBy = children[0];
   requireMatch(!supersededBy, '原运行已交接给复验运行 ' + supersededBy + '，旧报告仅留作审计。请按最新运行处理。');
   const authority = await reverifyAuthority(opts);
   const { config, config_hash } = await loadConfig({ ...opts, runId: state.runId });
@@ -43,25 +46,21 @@ async function authorize(opts: Options, original: Original) {
   requireMatch(configHash === config_hash && config.auto_fix !== false && authority.config.auto_fix !== false,
     '原开发权限或配置已变化。');
   if (!config.gitlab) {
-    for (const id of await store.listRunIds()) {
-      if (id === state.runId) continue;
-      const other = await store.readState<DeliveryState>(id).catch(() => undefined);
-      if (!other || (other.stage !== 'AwaitingMerge' && other.stage !== 'Done') || other.qa !== 'passed' ||
-          other.specRevision !== state.specRevision) continue;
-      const otherRec = JSON.parse(await store.readArtifact(id, 'local-recipe.json').catch(() => undefined) ?? 'null');
-      requireMatch(otherRec?.recipe?.planKey !== recipe.planKey,
-        '同任务已有通过独立 QA 的复验运行 ' + id + '，旧失败报告仅留作审计。');
-    }
+    requireMatch(!passed, '同任务已有通过独立 QA 的复验运行 ' + passed + '，旧失败报告仅留作审计。');
   }
-  const { origin, lineageFixes } = await resolveEditableOrigin(opts.projectRoot, original);
+  if (state.reviewedFix) {
+    requireMatch(total.productFixes <= 2 && total.testFixes <= 2 && total.selfFixes <= 1 &&
+      total.productFixes + total.testFixes + total.selfFixes <= 3, '原单累计返修已超限，请人工核对。');
+  }
   let fixProfile = recipe.fixProfile;
   let developProfile = recipe.developProfile;
-  if (recipe.verificationOnly || recipe.reverify || !fixProfile) {
-    requireMatch(recipe.reverify && origin && origin.saved.recipe.fixProfile && origin.saved.recipe.developProfile,
+  if (state.reverifyFromRunId || recipe.verificationOnly || recipe.reverify || !fixProfile) {
+    requireMatch(state.reverifyFromRunId && origin && origin.saved.recipe.fixProfile && origin.saved.recipe.developProfile,
       '缺少原开发与修复授权，纯只读验证运行不能启动返修。');
     fixProfile = origin.saved.recipe.fixProfile;
     developProfile = origin.saved.recipe.developProfile;
-    requireMatch(authority.config.profiles[fixProfile] && authority.config.profiles[developProfile] &&
+    requireMatch((recipe.reverify || (recipe.fixProfile === fixProfile && recipe.developProfile === developProfile)) &&
+      authority.config.profiles[fixProfile] && authority.config.profiles[developProfile] &&
       isDeepStrictEqual(config.profiles[fixProfile], authority.config.profiles[fixProfile]) &&
       isDeepStrictEqual(config.profiles[developProfile], authority.config.profiles[developProfile]),
       '原开发或修复角色配置已变化。');
@@ -128,6 +127,12 @@ async function inspect(opts: Options, run: string) {
     (state.qa === 'product_defect' || state.qa === 'test_defect'), '没有待总控复核的自动返修。请先查询 status。');
   const { actor, source, config, lineageFixes, fixProfile, developProfile } = await authorize(opts, original);
   const manifest = await requireRepairHandoff(opts.projectRoot, original);
+  if (state.reverifyFromRunId) {
+    requireMatch(recipe.reverify
+      ? recipe.verificationOnly && manifest.reverify && manifest.canReviewReverifyDefect
+      : await readPromotedReverify(opts.projectRoot, original.store, state),
+      '原复验没有可核实的返修权限，请核对原始交接。');
+  }
   const { result, raw, seal } = await reviewEvidence(original, pending.report);
   requireMatch(result.build_id === manifest.expectedBuildId && result.failure_kind === state.qa &&
     manifest.configHash === configHash && manifest.task.task_mode !== 'test_only', '交接、配置或任务身份不符。');
@@ -221,8 +226,9 @@ export async function reviewQa(opts: Options, run: string, file?: string) {
   }
   const request = parseDecision(await readData(file), first.review_id, first.manifest);
   const keys = first.deliveryKey ? [first.deliveryKey, run] : [run];
+  keys.push(repairLeaseKey(first.binding.plan, first.binding.spec!));
   return withRepairLeases(opts.projectRoot, keys, async check => {
-    const { state, saved, binding, review_id, raw, seal, store, lineageFixes, fixProfile, developProfile, config } = await inspect(opts, run);
+    const { state, saved, binding, review_id, raw, seal, store, lineageFixes, fixProfile, developProfile, config, manifest } = await inspect(opts, run);
     requireMatch(review_id === request.review_id, '复核对象已变化，请重新核实。');
     const review: QaReview = { ...request, actor: binding.actor, source: binding.source, time: new Date().toISOString() };
     let next = state;
@@ -236,21 +242,16 @@ export async function reviewQa(opts: Options, run: string, file?: string) {
       requireMatch(next.stage === target, '返修预算不足，请转人工。');
       next.history = [...state.history, target];
       next.reviewedFix = { report: binding.report, approval: review };
-      if (review.write_paths?.length || review.exclude_paths?.length) {
-        next.activeReviewScope = {
-          ...(review.write_paths?.length ? { write_paths: [...review.write_paths] } : {}),
-          ...(review.exclude_paths?.length ? { exclude_paths: [...review.exclude_paths] } : {}),
-        };
-      } else {
-        delete next.activeReviewScope;
-      }
+      next.activeReviewId = review_id;
+      next.activeReviewScope = reviewPaths(review);
       next.editKind = next.scopeKind = kind;
       next.gateBase = state.candidateSha;
       next.exitCode = 0;
       delete next.reviewPending;
       delete next.pausedFrom;
       if (saved.recipe.reverify || saved.recipe.verificationOnly || !saved.recipe.fixProfile) {
-        const rawManifest = JSON.parse(await store.readArtifact(run, 'delivery-input.json') ?? 'null');
+        const rawManifest = manifest;
+        next.promotionReviewId = review_id;
         requireMatch(rawManifest && rawManifest.configHash === saved.configHash && state.requestId, '原运行清单损坏。');
         const upgradedRecipe = { ...saved.recipe, developProfile, fixProfile, verificationOnly: undefined, reverify: undefined };
         delete upgradedRecipe.verificationOnly;
@@ -270,6 +271,7 @@ export async function reviewQa(opts: Options, run: string, file?: string) {
             priorRequestId: state.requestId,
             ...(state.retryFromRequestId ? { priorRetryFromRequestId: state.retryFromRequestId } : {}),
             reviewId: review_id,
+            before: { saved, manifest },
           }),
         };
       }

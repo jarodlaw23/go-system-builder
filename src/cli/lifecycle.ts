@@ -326,17 +326,21 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         if (mr.state !== 'merged') {
           if (mr.state !== 'opened') throw new Error('The GitLab MR is neither open nor merged');
           await gitlab.assertMergeReady(entry!, runId, mrIid, state.passedQaSha, mr.targetBranch!);
-          if (wrongTarget) await lease.fenced(() => gitlab.retargetMergeRequest(mrIid, finalTarget!));
+          if (wrongTarget) {
+            await lease.fenced(() => gitlab.retargetMergeRequest(mrIid, finalTarget!));
+            await gitlab.assertMergeReady(entry!, runId, mrIid, state.passedQaSha, finalTarget!);
+          }
           if (!values.execute) {
             console.log(JSON.stringify({ ...state, merge_check: 'ready_to_merge', mr_state: mr.state,
               ...(wrongTarget ? { retargeted_to: finalTarget } : {}),
               message: 'Confirm the run again after the MR is merged in GitLab.' }));
             return 0;
           }
-          if (wrongTarget) await gitlab.assertMergeReady(entry!, runId, mrIid, state.passedQaSha, finalTarget!);
           const expectedHeadSha = state.passedQaSha;
           try {
-            mr = await lease.fenced(() => gitlab.mergeMergeRequest(mrIid, { expectedHeadSha }));
+            mr = await lease.fenced(() => gitlab.mergeMergeRequest(mrIid, {
+              expectedHeadSha, expectedTarget: finalTarget, expectedSource: saved.recipe.workBranch ?? route?.work_branch,
+            }));
           } catch (error) {
             if (!(error instanceof GitLabHttpError)) throw error;
             if (error.status === 409) {
@@ -385,6 +389,9 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     }
   }
   const backend = taskBackend(repo, config);
+  const timeouts = resolveEffectiveTimeouts(config);
+  const manifest = await store.readArtifact(runId, 'delivery-input.json');
+  assertManifestTimeoutsMatch(manifest, timeouts);
   const resume = async () => {
     const state = await read();
     if (state.reviewPending) throw new Error('[AW_QA_REVIEW] 总控先核实问题和修复必要性。review-qa --run ' + runId);
@@ -408,9 +415,6 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
     const developer = state.developer ?? saved.recipe.developer ?? (command === 'submit'
       ? { actual_runtime: 'manual', actual_model: 'external', actual_host: hostname() } : undefined);
     const recipe = { ...saved.recipe, candidateSha: values.commit, developer };
-    const timeouts = resolveEffectiveTimeouts(config);
-    const manifest = await store.readArtifact(runId, 'delivery-input.json');
-    assertManifestTimeoutsMatch(manifest, timeouts);
     if (state.stage === 'PausedDesign' && resumeStage === 'ReadyForDev') {
       const verificationOnly = 'Verification-only design changed. Start a new QA run with a candidate bound to the revised approval.';
       if (recipe.verificationOnly) throw new Error(verificationOnly);
@@ -462,5 +466,5 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       stopProgress();
     }
   };
-  return backend instanceof GitLabTaskBackend ? backend.withDeliveryLease(saved.recipe, runId, true, resume) : resume();
+  return backend instanceof GitLabTaskBackend ? backend.withDeliveryLease(saved.recipe, runId, true, resume, undefined, { guardPublication: true }) : resume();
 }

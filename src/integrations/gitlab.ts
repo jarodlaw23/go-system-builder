@@ -274,7 +274,8 @@ export type GitLabRouting = {
 };
 export type GitLabMergeStatus = { headSha: string; state: string; targetBranch?: string; mergeSha?: string; squashSha?: string };
 type MergeReceipt = GitLabMergeStatus & { mrIid: number; baseSha?: string };
-type StageOptions = AbortSignal | { expectedPublication?: Entry; claimHost?: string | null; close?: boolean; reopen?: boolean; signal?: AbortSignal };
+type PublicationOptions = { expectedPublication?: Entry; publicationRun?: string };
+type StageOptions = AbortSignal | (PublicationOptions & { claimHost?: string | null; close?: boolean; reopen?: boolean; signal?: AbortSignal });
 type IssueFormat = 'frontmatter' | 'web' | 'legacy';
 type Entry = LocalTask & { routing: GitLabRouting; issue: Issue; format: IssueFormat; adopted?: boolean };
 export type ReworkPublication = { before: string; after: string; stage: string; afterStage?: 'stage:rework' };
@@ -295,6 +296,19 @@ const active = new Set([
 ]);
 const local = ({ id, approval, task, stage }: Entry): LocalTask => ({ id, approval, task, stage });
 const stages = (issue: Issue) => issue.labels.filter(label => label.startsWith('stage:'));
+const handoffFile = 'gitlab-handoff.json';
+const claimsOf = (issue: Issue) => issue.labels.filter(label => label.startsWith('claimed:')).sort();
+// Only the machine-owned handoff belongs to the run. Never store human prose or
+// unrelated labels, and never turn a PUT response into a new authorization.
+const position = (entry: Entry) => ({
+  issue: entry.id, plan: entry.task.plan_key, approval: entry.approval, stage: entry.stage,
+  claims: claimsOf(entry.issue), routing: entry.routing,
+});
+type Position = ReturnType<typeof position>;
+type HandoffRecord = { run: string; current: Position; pending?: Position };
+function publicationConflict(): never {
+  throw new Error('[AW_PUBLICATION] 原工单、认领、阶段或交接已变化，请核对原单及运行归属。');
+}
 const issuePath = (iid: string | number) => 'issues/' + gitlabId(iid);
 
 const toSpecs = (rows: readonly [string, string, string][]) => rows.map(([name, color, description]) => ({ name, color, description }));
@@ -549,13 +563,11 @@ function updateAcceptanceCheckboxes(body: string, passedIds: readonly string[], 
 function updateManagedAcceptance(body: string, passedIds: readonly string[], item: Entry): string {
   const registered = new Set((item.task.acceptance ?? []).map(ac => ac.id));
   if (!registered.size) return body;
-  const headingMatch = /^##\s*验收条件[^\r\n]*\r?\n?/mu.exec(body);
-  if (!headingMatch) {
-    return item.format === 'web' ? updateAcceptanceCheckboxes(body, passedIds, registered) : body;
-  }
+  const headingMatch = /^##[ \t]+验收条件(?:[ \t]*[（(][^\r\n]*[）)])?[ \t]*\r?$/mu.exec(body);
+  if (!headingMatch) return body;
   const sectionStart = headingMatch.index + headingMatch[0].length;
   const rest = body.slice(sectionStart);
-  const nextHeading = /^##\s/mu.exec(rest);
+  const nextHeading = /^#{1,6}[ \t]+/mu.exec(rest);
   const sectionEnd = nextHeading ? sectionStart + nextHeading.index : body.length;
   return body.slice(0, sectionStart) +
     updateAcceptanceCheckboxes(body.slice(sectionStart, sectionEnd), passedIds, registered) +
@@ -591,7 +603,68 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   }
 
   async deliveryOwner(issue: string) {
-    return this.store.readState<{ runId: string; reverifyFrom?: string }>(this.key('delivery', gitlabId(issue)));
+    return this.store.readState<{ runId: string; reverifyFrom?: string; externalTarget?: string; handoffTracked?: boolean }>(this.key('delivery', gitlabId(issue)));
+  }
+
+  async publicationRecord(run: string): Promise<HandoffRecord | undefined> {
+    const raw = await this.store.readArtifact(run, handoffFile);
+    if (raw === undefined) return;
+    const record = JSON.parse(raw) as HandoffRecord;
+    if (record?.run !== run || !record.current) publicationConflict();
+    return record;
+  }
+
+  private checkPosition(entry: Entry, record: HandoffRecord) {
+    if (![record.current, record.pending].some(p => isDeepStrictEqual(position(entry), p))) publicationConflict();
+  }
+
+  async checkPublication(run: string, entry: Entry | undefined, record: HandoffRecord | undefined) {
+    if (!entry || entry.issue.state !== 'opened' || stages(entry.issue).length !== 1) publicationConflict();
+    const owner = await this.deliveryOwner(entry.id);
+    if (owner?.runId !== run || (owner.handoffTracked && !record)) publicationConflict();
+    if (record) this.checkPosition(entry, record);
+    return entry;
+  }
+
+  async readPublication(run: string, issue: string) {
+    const entry = handoff(await this.request<Issue>(issuePath(issue)));
+    if (entry?.id !== issue) publicationConflict();
+    await this.assertPublished(entry, entry.issue);
+    return this.checkPublication(run, entry, await this.publicationRecord(run));
+  }
+
+  // A lost response may leave either side of this exact operation on GitLab.
+  // A blocked stage needs a confirmed write, never just an intention to block.
+  private async savePosition(run: string, current: Entry, pending?: Entry) {
+    await this.store.writeArtifact(run, handoffFile, JSON.stringify({
+      run, current: position(current), ...(pending && { pending: position(pending) }),
+    }));
+  }
+
+  private async writePublication(run: string | undefined, before: Entry, after: Entry, write: () => Promise<Issue>) {
+    if (run) {
+      await this.checkPublication(run, before, await this.publicationRecord(run));
+      // A failed fixed check may route to repair without ever entering QA.
+      // Validate the same live MR for both exits from the ready-test handoff.
+      const route = before.routing;
+      if (before.stage === 'stage:ready-test' && route.mr_iid) {
+        const owner = await this.deliveryOwner(before.id);
+        const target = owner?.externalTarget ?? route.target_branch;
+        const mr = await this.getMergeRequestStatus(route.mr_iid, undefined, route.work_branch);
+        if (owner?.runId !== run || !target || mr.state !== 'opened' || mr.headSha !== route.candidate_sha ||
+            !await this.isAllowedMrTarget(before.task.plan_key, mr.targetBranch, target, route.final_target_branch)) {
+          publicationConflict();
+        }
+      }
+      if (after.stage !== 'stage:blocked') await this.savePosition(run, before, after);
+    }
+    const saved = await write();
+    this.assertPublication(after, saved);
+    if (run) {
+      if ((await this.deliveryOwner(after.id))?.runId !== run) publicationConflict();
+      await this.savePosition(run, after);
+    }
+    return after;
   }
 
   // Only existing local approvals qualify. getEntry() can initialize a publication
@@ -715,7 +788,8 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     expectedTarget: string | undefined,
     finalTarget?: string,
   ): Promise<boolean> {
-    if (!expectedTarget || !actualTarget || actualTarget === expectedTarget) return true;
+    if (!actualTarget) return false;
+    if (!expectedTarget || actualTarget === expectedTarget) return true;
     const resolvedFinal = finalTarget ?? this.config.target_branch;
     if (resolvedFinal && actualTarget === resolvedFinal && expectedTarget !== resolvedFinal) {
       return (await this.assertDependenciesMerged(planKey).catch((): string[] => [])).includes(expectedTarget);
@@ -779,6 +853,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     planKey: string; gitlabIssue?: string | null; candidateSha?: string; mrIid?: number;
     workBranch?: string; targetBranch?: string; finalTargetBranch?: string;
   }, runId: string, resume: boolean, work: () => Promise<T>, request?: TestRequest, options?: {
+    guardPublication?: boolean;
     reworkFrom?: string;
     reverifyFrom?: { runId: string; requestId: string; specRevision: string; repairBase?: string };
     preflight?: () => Promise<void>;
@@ -814,6 +889,10 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         const original = await this.store.readState<DeliveryState>(owner.runId);
         if (original?.runId === owner.runId) {
           await requirePublished(this.store, original);
+          if (item.stage === 'stage:ready-test' && owner.handoffTracked) {
+            const prior = await this.publicationRecord(owner.runId);
+            if (!prior || prior.current.claims.length) publicationConflict();
+          }
           if (original.stage !== 'Cancelled' && (original.reviewedFix || (original.reviewPending &&
               !(reverify?.runId === owner.runId && original.reviewPending.last?.decision === 'recheck')))) {
             throw new Error('[AW_QA_REVIEW] 原单待总控复核或返修，不能更换运行归属。' +
@@ -878,7 +957,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       if (resume) allowed.push('stage:blocked', 'stage:in-dev', 'stage:in-test', 'stage:developing', 'stage:testing');
       const assertAvailable = ({ stage, issue }: Entry) => {
         const claims = issue.labels.filter(l => l.startsWith('claimed:'));
-        if (!allowed.includes(stage) || (resume && owner && owner.runId !== runId) ||
+        if (!allowed.includes(stage) || (resume && owner && owner.runId !== runId) || claims.length > 1 ||
             claims.some(label => (!resume && !reverify) || label !== local)) {
           const current = owner && exact(id, owner.runId) ? owner.runId : 'unknown';
           const hosts = claims.map(label => exact(id, label.slice(8)) ? label : 'claimed:unknown');
@@ -936,18 +1015,26 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
           'Check the bound MR, branch and candidate. A different candidate requires a new QA request.');
       }
       const mrIid = binding.mrIid ?? routing.mr_iid;
+      if (!request && !resume && !reverify && item.stage === 'stage:ready-test' && mrIid &&
+          (!routing.work_branch || !routing.target_branch)) publicationConflict();
+      let externalTarget = resume ? owner?.externalTarget : undefined;
       const checkHead = async () => {
         if (!mrIid) return;
         const expectedSource = binding.workBranch ?? routing.work_branch;
-        const enforceTarget = Boolean(!request && (binding.targetBranch || reverify));
+        const enforceTarget = Boolean(!request && (binding.targetBranch || reverify || item.stage === 'stage:ready-test'));
         const expectedTarget = binding.targetBranch ?? routing.target_branch;
         const mr = await this.getMergeRequestStatus(mrIid, undefined, expectedSource || undefined);
         if (mr.state !== 'opened' || (expected && !allowedRemoteCandidates.has(mr.headSha))) {
           throw new Error(`GitLab MR or candidate is stale (!${mrIid}, ${mr.state}, HEAD ${mr.headSha}, expected ${exact(sha, expected) ? expected : 'unknown'}). ` +
             'Check the original open MR. A different candidate requires a new QA request.');
         }
-        if (enforceTarget && previous?.stage !== 'PausedDesign' &&
-            !await this.isAllowedMrTarget(binding.planKey, mr.targetBranch, expectedTarget, binding.finalTargetBranch ?? routing.final_target_branch)) {
+        // Only the authenticated dispatcher may test an MR outside the normal
+        // destination. Pin the actual destination at intake, including on retry.
+        if (request && !externalTarget) externalTarget = mr.targetBranch;
+        if (request && !externalTarget) publicationConflict();
+        if (externalTarget ? externalTarget !== mr.targetBranch :
+            (enforceTarget && previous?.stage !== 'PausedDesign' &&
+            !await this.isAllowedMrTarget(binding.planKey, mr.targetBranch, expectedTarget, binding.finalTargetBranch ?? routing.final_target_branch))) {
           throw new Error(`GitLab MR target changed (!${mrIid}, target ${mr.targetBranch}, expected ${expectedTarget}). ` +
             'Check the original open MR target branch.');
         }
@@ -957,23 +1044,43 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         await options.preflight();
         await checkHead();
       }
+      if (reverify && !reverify.repairBase) {
+        const record = await this.publicationRecord(reverify.runId);
+        if (record) this.checkPosition(item, record);
+        else if (item.stage === 'stage:blocked' || owner?.handoffTracked) publicationConflict();
+      }
       await options?.beforeClaim?.(async () => {
         const latest = await readBoundIssue();
         assertAvailable(latest);
-        if (!isDeepStrictEqual(latest.task, item.task) || !isDeepStrictEqual(latest.approval, item.approval) ||
-            latest.routing.request_id !== routing.request_id || latest.routing.mr_iid !== routing.mr_iid ||
-            latest.routing.candidate_sha !== routing.candidate_sha || latest.routing.work_branch !== routing.work_branch ||
-            latest.routing.last_dev_host !== routing.last_dev_host) {
+        if (!isDeepStrictEqual(latest.task, item.task) || !isDeepStrictEqual(position(latest), position(item))) {
           throw new Error('Reverify requires the current GitLab delivery owner and candidate handoff');
         }
         await checkHead();
       });
+      if (previous?.stage === 'PausedDesign' && item.task.task_mode === 'test_only') {
+        throw new Error('Verification-only design changed. Start a new QA run with a candidate bound to the revised approval.');
+      }
+      const recorded = resume ? await this.publicationRecord(runId) : undefined;
+      const revised = previous && ['PausedDesign', 'PausedRedline'].includes(previous.stage) &&
+        item.stage === 'stage:ready-dev' && !claimsOf(item.issue).length;
+      if (resume && (recorded || options?.guardPublication)) {
+        if (owner?.runId !== runId || (owner.handoffTracked && !recorded)) publicationConflict();
+        if (!revised) {
+          if (recorded) await this.checkPublication(runId, item, recorded);
+          else if (item.stage === 'stage:blocked' || (['stage:in-test', 'stage:in-dev', 'stage:ready-test'].includes(item.stage) &&
+              !isDeepStrictEqual(claimsOf(item.issue), [local]))) publicationConflict();
+        }
+      }
       // Pin before execution, so even a process death after the first state write is resumable.
-      await lease.fenced(() => this.store.writeState(key, { runId, reverifyFrom: reverify?.runId ?? rework }));
+      await lease.fenced(async () => {
+        if (!resume) await this.store.writeState(key, { runId, reverifyFrom: reverify?.runId ?? rework,
+          externalTarget, handoffTracked: options?.guardPublication });
+        if (options?.guardPublication && (!recorded || revised)) await this.savePosition(runId, item);
+      });
       try { return await work(); }
       catch (error) {
         if (owner && !resume && !await this.store.readState(runId)) {
-          await lease.fenced(() => this.store.writeState(key, reverify ? { runId: reverify.runId } : owner));
+          await lease.fenced(() => this.store.writeState(key, owner));
         }
         throw error;
       }
@@ -1115,6 +1222,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       throw new Error('GitLab merge requires the original unclaimed, open stage:ready-merge issue, QA owner and candidate');
     }
     await this.assertPublished(item, issue);
+    await this.checkPublication(runId, item, await this.publicationRecord(runId));
     if (/^\s*\/[a-z]/imu.test(issue.description!)) throw new Error('Cannot safely preserve the GitLab issue text');
     managedSection(issue.description!, 'merge', '');
   }
@@ -1587,13 +1695,9 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   // A new claim or a human stage change after preflight must survive a retry.
   private assertPublication(snapshot: Entry, current: Issue) {
     const item = handoff(current);
-    const claims = (issue: Issue) => issue.labels.filter(label => label.startsWith('claimed:')).sort();
-    if (!item || item.id !== snapshot.id || current.state !== 'opened' || stages(current).length !== 1 ||
-        item.stage !== snapshot.stage || !isDeepStrictEqual(claims(current), claims(snapshot.issue)) ||
-        !isDeepStrictEqual(item.task, snapshot.task) || !isDeepStrictEqual(item.approval, snapshot.approval) ||
-        item.routing.mr_iid !== snapshot.routing.mr_iid || item.routing.candidate_sha !== snapshot.routing.candidate_sha ||
-        item.routing.work_branch !== snapshot.routing.work_branch || item.routing.target_branch !== snapshot.routing.target_branch) {
-      throw new Error('[AW_PUBLICATION] 原工单、认领或交接已变化，请重新核对。');
+    if (!item || current.state !== 'opened' || stages(current).length !== 1 ||
+        !isDeepStrictEqual(position(item), position(snapshot)) || !isDeepStrictEqual(item.task, snapshot.task)) {
+      publicationConflict();
     }
   }
 
@@ -1615,7 +1719,12 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       await verified?.checkAncestors?.();
       const current = await this.request<Issue>(path, { signal: resolved.signal });
       const labels = stages(current);
-      if (resolved.expectedPublication) this.assertPublication(resolved.expectedPublication, current);
+      const expected = resolved.expectedPublication ?? (resolved.publicationRun ? handoff(current) : undefined);
+      if (resolved.publicationRun && !expected) publicationConflict();
+      if (expected) {
+        this.assertPublication(expected, current);
+        await this.assertPublished(expected, current);
+      }
       if (verified && (String(current.iid) !== verified.item.id || current.state !== 'opened' ||
           current.labels.some(label => label.startsWith('claimed:')) ||
           current.description !== verified.item.issue.description || current.state !== verified.item.issue.state ||
@@ -1642,6 +1751,11 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
         body.description = render(current.description!);
         if (unchanged && body.description === current.description) return;
         await this.request(path, { method: 'PUT', signal: resolved.signal, body, [editDescription]: { snapshot: current, render } });
+      } else if (expected) {
+        const projected = { ...expected, stage, issue: { ...expected.issue,
+          labels: [...current.labels.filter(label => !removeLabels.includes(label)), ...addLabels] } };
+        await this.writePublication(resolved.publicationRun, expected, projected, async () => unchanged ? current :
+          this.request<Issue>(path, { method: 'PUT', signal: resolved.signal, body }));
       } else if (!unchanged) await this.request(path, { method: 'PUT', signal: resolved.signal, body });
     });
   }
@@ -1687,7 +1801,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   }
   async updateHandoffRouting(
     iid: string | number, patch: Partial<GitLabRouting>,
-    signalOrOptions?: AbortSignal | { expectedPublication?: Entry; passedAcceptanceIds?: readonly string[]; mergeSummary?: string; signal?: AbortSignal },
+    signalOrOptions?: AbortSignal | PublicationOptions & { passedAcceptanceIds?: readonly string[]; mergeSummary?: string; signal?: AbortSignal },
   ): Promise<Entry | undefined> {
     const resolved = signalOrOptions instanceof AbortSignal ? { signal: signalOrOptions } : (signalOrOptions ?? {});
     const issueKey = gitlabId(iid), path = issuePath(issueKey);
@@ -1695,11 +1809,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       const current = await this.request<Issue>(path, { signal: resolved.signal });
       const item = handoff(current);
       if (!item) throw new Error('GitLab issue handoff required');
-      if (resolved.expectedPublication) {
-        this.assertPublication(resolved.expectedPublication, current);
-        if (!isDeepStrictEqual(item.routing, resolved.expectedPublication.routing))
-          throw new Error('[AW_PUBLICATION] 交接已变化，请重新核对。');
-      }
+      if (resolved.expectedPublication) this.assertPublication(resolved.expectedPublication, current);
       await this.assertPublished(item, current);
       const render = (original: string) => {
         const next = this.renderRouting(item, patch, resolved.passedAcceptanceIds, original);
@@ -1707,10 +1817,15 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       };
       const description = render(current.description!);
       if (description !== current.description) {
-        const saved = await this.request<Issue>(path, { method: 'PUT', signal: resolved.signal, body: { description },
+        const projected = handoff({ ...current, description })!;
+        const write = () => this.request<Issue>(path, { method: 'PUT', signal: resolved.signal, body: { description },
           [editDescription]: { snapshot: current, render } });
-        return handoff(saved);
+        if (resolved.expectedPublication || resolved.publicationRun) {
+          return this.writePublication(resolved.publicationRun, item, projected, write);
+        }
+        return handoff(await write());
       }
+      if (resolved.publicationRun) await this.checkPublication(resolved.publicationRun, item, await this.publicationRecord(resolved.publicationRun));
       return item;
     });
   }
@@ -1860,7 +1975,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     });
   }
 
-  async postReply(iid: string | number, kind: string, body: string, signal?: AbortSignal, retryActor?: string): Promise<void> {
+  async postReply(iid: string | number, kind: string, body: string, signal?: AbortSignal, retryActor?: string, recheck?: () => Promise<void>): Promise<void> {
     if (!exact(/^[a-z][a-z_]{0,63}$/, kind)) throw new Error('Invalid GitLab reply kind');
     const text = body.replace(/^<!-- workflow-dispatcher:reply kind=[a-z_]+ -->\r?\n?/, '');
     const rendered = `<!-- workflow-dispatcher:reply kind=${kind} -->\n${publicText(this.redact(text))}`;
@@ -1873,12 +1988,13 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
           matching[0]!.body.replaceAll('\r\n', '\n') === rendered) return;
       if (matching.length) throw new Error('[AW_PUBLICATION] 原 QA 评论的内容、作者或唯一性有变。');
     }
+    await recheck?.();
     await this.request(issuePath(iid) + '/notes', { method: 'POST', signal, body: { body: rendered } });
   }
 
   async syncQaNote(binding: {
     issue: string; mrIid: number; workBranch?: string; candidateSha: string; runId: string; planKey: string;
-    specRevision: string; stage: string; requestId?: string;
+    specRevision: string; stage: string; requestId?: string; recheck?: () => Promise<void>;
   }, summary: string): Promise<void> {
     const issue = gitlabId(binding.issue), path = 'merge_requests/' + gitlabId(binding.mrIid);
     const name = 'qa-issue-' + issue, marker = `<!-- agent-workflow:${name}:`;
@@ -1901,6 +2017,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
     if (mr.iid !== binding.mrIid || mr.state !== 'opened' || (mr.sha ?? mr.diff_refs?.head_sha) !== binding.candidateSha ||
         (binding.workBranch && mr.source_branch !== binding.workBranch) ||
         (await this.deliveryOwner(issue))?.runId !== binding.runId) return;
+    await binding.recheck?.();
     await this.request(path + '/notes' + (note ? '/' + gitlabId(note.id) : ''), {
       method: note ? 'PUT' : 'POST', body: { body },
     });
@@ -1917,7 +2034,7 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
   }
 
   async mergeMergeRequest(iid: string | number, options: {
-    expectedHeadSha: string; removeSourceBranch?: boolean; signal?: AbortSignal;
+    expectedHeadSha: string; expectedTarget?: string; expectedSource?: string; removeSourceBranch?: boolean; signal?: AbortSignal;
   }): Promise<GitLabMergeStatus> {
     if (!exact(sha, options.expectedHeadSha)) throw new Error('Invalid GitLab merge request head SHA');
     if (this.config.auto_merge === false) throw new Error('Automated GitLab merge is disabled by project configuration');
@@ -1926,6 +2043,12 @@ export class GitLabTaskBackend extends GitLabClient implements TaskBackend {
       if (!live.source_branch || !live.target_branch || live.source_branch.startsWith('hotfix/') ||
         live.target_branch.startsWith('hotfix/') || live.source_branch === this.policy.hotfix.production_branch ||
         live.target_branch === this.policy.hotfix.production_branch) throw new Error('Production merge must be approved externally');
+    }
+    if (options.expectedTarget) {
+      const mr = await this.getMergeRequestStatus(iid, options.signal, options.expectedSource);
+      if (mr.state !== 'opened' || mr.targetBranch !== options.expectedTarget || mr.headSha !== options.expectedHeadSha) {
+        throw new Error('GitLab MR changed before merge. Recheck the current candidate and target');
+      }
     }
     const removeSource = options.removeSourceBranch ?? this.config.remove_source_branch ?? true;
     await this.request(`merge_requests/${gitlabId(iid)}/merge`, {

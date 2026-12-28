@@ -1,0 +1,23 @@
+{
+  "prefix": "/absolute/npm/prefix",
+  "project": "/absolute/project",
+  "workspace": "example",
+  "bot": "example",
+  "session": "replace-with-orca-session-id",
+  "orca": "/absolute/path/to/orca",
+  "assets": [
+    ".agents/references/gitlab-and-remote-ci.md",
+    ".agents/skills/project-orchestrator/SKILL.md"
+  ],
+  "old": {
+    "version": "0.6.3",
+    "file": "../releases/agent-workflow-0.6.3.tgz",
+    "sha256": "replace-with-verified-old-sha256"
+  },
+  "new": {
+    "version": "0.6.4",
+    "file": "../releases/agent-workflow-0.6.4.tgz",
+    "sha256": "replace-with-accepted-candidate-sha256"
+  },
+  "accepted": "releases/agent-workflow-0.6.4.tgz"
+}

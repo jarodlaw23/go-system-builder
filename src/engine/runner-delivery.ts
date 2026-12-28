@@ -13,6 +13,8 @@ import {
   handoffGate, isTest, mergeHeadGate, relativePath, selfCheckGate, testRepairPaths, under,
 } from './gates.js';
 import { publicationFile, publicationKey } from './publication.js';
+import { repairHistory, repairLeaseKey } from './repair-history.js';
+import { editScope, restoreRepairScope } from './repair-scope.js';
 import { quickDecision } from './quick-fix.js';
 import type { DeliveryPolicy } from '../config/loader.js';
 import { FileStateStore } from './store.js';
@@ -113,6 +115,9 @@ export interface DeliveryState extends ReverifyLineage {
   editKind?: FixKind | 'self_check'; retryFromRequestId?: string;
   reviewPending?: { report: string; last?: QaReview };
   reviewedFix?: { report: string; approval: QaReview };
+  promotionReviewId?: string;
+  reworkPriorFixes?: DeliveryInput['lineageFixes'];
+  activeReviewId?: string;
   activeReviewScope?: { write_paths?: string[]; exclude_paths?: string[] };
   reworkPublishedRequestId?: string; reworkLanding?: string;
   pause_reason?: 'budget' | 'manual'; worktreePreserved?: boolean; consumedInterventionIds?: string[];
@@ -602,8 +607,10 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     if (previous || input.candidateSha || input.reverify || task.task_mode === 'test_only' ||
         !isSha(landed) || ![productFixes, testFixes, selfFixes].every(n => Number.isSafeInteger(n) && n >= 0) ||
         productFixes >= 2 || productFixes + testFixes + selfFixes >= 3) throw new Error('Invalid or exhausted development rework');
+    state.reworkPriorFixes = { productFixes, testFixes, selfFixes };
     Object.assign(state, { reworkLanding: landed, productFixes: productFixes + 1, testFixes, selfFixes });
   }
+  let approvalReview = previous && await restoreRepairScope(store, state, input);
   let developer = input.developer ?? state.developer;
   let kind: NonNullable<DeliveryState['scopeKind']> = previous?.scopeKind ?? (input.candidateSha ? 'manual' : 'development');
   let gateBase = previous?.gateBase ?? base;
@@ -641,18 +648,41 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     await actions.onRunStart?.(context(repo));
   };
   const mark = async (stage: DeliveryStage, options?: Parameters<typeof transition>[2]) => {
+    const rework = input.reworkStart && !state.history.length;
+    const charging = (state.stage === 'Testing' || state.stage === 'ReadyForTest') &&
+      (stage === 'FixingProduct' || stage === 'FixingTest') || state.stage === 'SelfChecking' && stage === 'Developing';
+    if (input.recipe && (charging || rework)) {
+      return withLease(repo, repairLeaseKey(task.plan_key, approval.specRevision), async charge => {
+        // Persist the increment under the same lease as the history read.
+        if (rework && input.recipe && 'reworkOrigin' in input.recipe && typeof input.recipe.reworkOrigin === 'string') {
+          const { total } = await repairHistory(store, input.recipe.reworkOrigin);
+          if (!isDeepStrictEqual(total, state.reworkPriorFixes)) throw new Error('Rework budget changed');
+          return persistStage(stage, options, undefined, charge);
+        }
+        const { lineageFixes } = await repairHistory(store, runId);
+        return persistStage(stage, options, lineageFixes, charge);
+      });
+    }
+    return persistStage(stage, options, input.lineageFixes);
+  };
+  const persistStage = async (stage: DeliveryStage, options: Parameters<typeof transition>[2],
+    priorFixes: DeliveryInput['lineageFixes'], charge?: Lease) => {
     const committed = stage === 'StaticGating' && pendingSha && pendingSha !== state.candidateSha;
     if (!committed) signal?.throwIfAborted();
     const from = state.stage;
     const edit = stage === 'FixingProduct' ? 'product_defect' : stage === 'FixingTest' ? 'test_defect'
       : from === 'SelfChecking' && stage === 'Developing' ? 'self_check' : undefined;
     if (from !== stage || options?.action) {
-      state = transition(state, stage, { ...options, priorFixes: input.lineageFixes, stageStartedAt: new Date().toISOString() });
+      state = transition(state, stage, { ...options, priorFixes, stageStartedAt: new Date().toISOString() });
     }
     if (edit && state.stage === stage) {
       editKind = edit;
       gateBase = state.candidateSha;
-      kind = edit === 'self_check' ? 'development' : edit;
+      if (edit !== 'self_check') kind = edit;
+    }
+    if (state.pause_reason === 'budget') {
+      state.exitCode = 1;
+      state.reason = 'Repair budget exhausted';
     }
     state.editKind = editKind;
     state.developer = developer;
@@ -670,6 +700,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         await pinCandidate(repo, runId, state.candidateSha, options?.action === 'stale');
         storedCandidate = state.candidateSha;
       }
+      await charge?.assertCurrent();
       await store.writeState(runId, state);
       await store.appendEvent(runId, { stage: state.stage, candidateSha: state.candidateSha, fencing_token: lease.fencing_token });
     });
@@ -745,12 +776,19 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         : previous.worktreePreserved ? { submittedSha: input.candidateSha } : undefined);
     if (!reuseDraft) delete state.worktreePreserved;
     await recoverOwnedWorktree(repo, qaId, previous.candidateSha);
-    if (reviewedUpdate) await artifact('delivery-input.json', manifest);
+    if (reviewedUpdate) {
+      if (approvalReview && !isDeepStrictEqual(JSON.parse(old!).task.write_paths, task.write_paths)) {
+        throw new Error('[AW_QA_REVIEW] 返修期间不得扩大原审批范围。');
+      }
+      await artifact('delivery-input.json', manifest);
+    }
     if (revisedDesign) {
       gateBase = base;
       kind = 'development';
       editKind = undefined;
       delete state.activeReviewScope;
+      delete state.activeReviewId;
+      approvalReview = undefined;
       await artifact('design-resume.json', JSON.stringify(designResume));
       await persistManifest();
     }
@@ -836,25 +874,14 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     const fix = async (failure: FixKind | 'self_check') => {
       if (!actions.fix) throw new Error('No authorized fix action');
       gateBase = state.candidateSha;
-      kind = failure === 'self_check' ? 'development' : failure;
-      const approvalReview = state.reviewedFix?.approval;
-      const reviewScope = approvalReview && (approvalReview.write_paths?.length || approvalReview.exclude_paths?.length)
-        ? { ...(approvalReview.write_paths?.length ? { write_paths: [...approvalReview.write_paths] } : {}),
-            ...(approvalReview.exclude_paths?.length ? { exclude_paths: [...approvalReview.exclude_paths] } : {}) }
-        : failure === 'self_check' ? state.activeReviewScope : undefined;
-      if (reviewScope) state.activeReviewScope = reviewScope;
-      else delete state.activeReviewScope;
-      const matchesRule = (path: string, rule: string) => {
-        const cleanPath = relativePath(path, true), cleanRule = relativePath(rule, true);
-        return under(cleanPath, cleanRule) || under(cleanRule, cleanPath);
-      };
-      const effectiveWritePaths = reviewScope?.write_paths ?? task.write_paths;
-      const effectiveForbidden = [...(task.forbidden_paths ?? []), ...(reviewScope?.exclude_paths ?? [])];
-      const basePaths = failure === 'test_defect' ? await testRepairPaths(repo, gateBase, {
-        kind, write_paths: effectiveWritePaths, forbidden_paths: effectiveForbidden, allowed_files: input.allowedFiles,
-      }, { baseSha: base }) : (reviewScope?.write_paths ?? input.allowedFiles ?? task.write_paths);
-      const paths = reviewScope?.exclude_paths?.length
-        ? basePaths.filter(path => !reviewScope.exclude_paths!.some(ex => under(relativePath(path, true), relativePath(ex, true)))) : basePaths;
+      if (failure !== 'self_check') kind = failure;
+      const scope = editScope(input, kind, approvalReview);
+      const paths = kind === 'test_defect' ? await testRepairPaths(repo, gateBase, scope, { baseSha: base })
+        : (scope.allowed_files ?? scope.write_paths).filter(path => {
+          const clean = relativePath(path, true);
+          return scope.write_paths.some(rule => under(clean, relativePath(rule, true))) &&
+            !scope.forbidden_paths!.some(rule => under(clean, relativePath(rule, true)));
+        });
       if (!paths.length) throw new Error(`No authorized paths for ${failure} repair`);
       developer = await actions.fix({
         ...await editContext(), failureKind: failure, approvedReview: approvalReview,
@@ -923,13 +950,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
             assertDescendant(repo, gateBase, state.candidateSha), assertDesignUnchanged(repo, base, state.candidateSha, approval.designRef)]);
           const justification = task.test_diff_justification ?
             { ...task.test_diff_justification, approved: approval } : undefined;
-          const reviewScope = state.activeReviewScope;
-          const scope = {
-            kind,
-            write_paths: reviewScope?.write_paths ?? task.write_paths,
-            forbidden_paths: [...(task.forbidden_paths ?? []), ...(reviewScope?.exclude_paths ?? [])],
-            allowed_files: input.allowedFiles,
-          };
+          const scope = editScope(input, kind, approvalReview);
           let delta = await checkStaticDelta(repo, gateBase, state.candidateSha, scope, justification);
           // A cumulative diff alone can hide removal of tests introduced by the child.
           if (!delta.exitCode && state.reworkLanding && gateBase === base) {
@@ -1008,6 +1029,8 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
           await actions.afterSelfCheck?.({ ...context(cwd), developer, round: state.productFixes + state.testFixes + 1 });
         } catch (error) { await pause(error); break; }
         delete state.activeReviewScope;
+        delete state.activeReviewId;
+        approvalReview = undefined;
         await mark('ReadyForTest');
       }
       const checks = await candidateChecks(input, base, state);
@@ -1204,7 +1227,9 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       const failure = state.qa;
       if (failure !== 'product_defect' && failure !== 'test_defect') { await pause('No fix route'); break; }
       const count = failure === 'product_defect' ? 'productFixes' : 'testFixes';
-      const prior = input.lineageFixes ?? { productFixes: 0, testFixes: 0, selfFixes: 0 };
+      const prior = input.recipe && (actions.fix || input.canReviewReverifyDefect)
+        ? (await repairHistory(store, runId)).lineageFixes
+        : input.lineageFixes ?? { productFixes: 0, testFixes: 0, selfFixes: 0 };
       const usedKind = prior[count] + state[count];
       const usedTotal = prior.productFixes + prior.testFixes + prior.selfFixes +
         state.productFixes + state.testFixes + state.selfFixes;
@@ -1229,6 +1254,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         break;
       }
       await mark(failure === 'product_defect' ? 'FixingProduct' : 'FixingTest');
+      if (state.pause_reason === 'budget') break;
       await actions.onRework?.(context(cwd), state);
       try { await fix(failure); } catch (error) { await pause(error); break; }
     }

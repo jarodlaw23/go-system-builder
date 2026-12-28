@@ -338,3 +338,130 @@ test('local recheck followed by reverify confirming defect resumes repair on new
   assert.equal(r2AfterFix2.reviewPending, undefined);
   assert.match(r2AfterFix2.reason ?? '', /Repair budget exhausted/);
 });
+
+test('a five-field test repair keeps its test-only scope through self-check, legacy resume and manual submission', async t => {
+  const f = await localFixture(t, { writePaths: ['receipt.txt', 'receipt.test.js'] });
+  const file = join(f.root, 'agent.mjs');
+  const script = (await readFile(file, 'utf8'))
+    .replace("failure_kind: 'product_defect'", "failure_kind: existsSync('receipt.test.js') ? 'product_defect' : 'test_defect'")
+    .replace("appendFileSync('receipt.txt', prompt.stage === 'develop' ?",
+      "if (prompt.directives.failure_kind === 'test_defect') writeFileSync('receipt.test.js', '// new test'); " +
+      "else appendFileSync('receipt.txt', prompt.stage === 'develop' ?");
+  await writeFile(file, script);
+  f.config.execution_targets.local.commands.self = {
+    binary_path: process.execPath,
+    args: ['-e', "const fs=require('node:fs'); if(fs.existsSync('receipt.test.js') && " +
+      "fs.readFileSync('receipt.test.js','utf8')==='// new test' && !fs.readFileSync('receipt.txt','utf8').includes('approved')) process.exit(1)"],
+  };
+  await writeFile(f.configPath, JSON.stringify(f.config));
+  const initial = JSON.parse((await f.run('run', 'delivery')).stdout) as DeliveryState;
+  const { runId } = initial;
+  assert.equal(initial.qa, 'test_defect');
+  const review = await submitReview(f, runId, 'fix', { scope: 'Correct receipt.test.js only.', reason: 'Repair test fixture.' });
+  assert.equal(review.response.code, 0, review.response.stderr);
+  const blocked = JSON.parse((await f.run('resume', '--run', runId)).stdout) as DeliveryState;
+  assert.equal(blocked.testFixes, 1);
+  assert.equal(blocked.selfFixes, 1);
+  assert.equal(blocked.stage, 'Paused');
+  assert.equal(blocked.paused_from_stage, 'StaticGating');
+  assert.match(blocked.reason ?? '', /AW_WRITE_SCOPE.*test_defect.*receipt\.txt/);
+  const prompt = JSON.parse(await readFile(f.capture + '.fix', 'utf8'));
+  assert.equal(prompt.directives.failure_kind, 'self_check');
+  assert.deepEqual(prompt.directives.allowed_paths, ['receipt.test.js']);
+  assert.equal(prompt.directives.qa_review.scope, 'Correct receipt.test.js only.');
+
+  // Recover the pre-fix checkpoint from the stored decision and history.
+  await f.store.writeState(runId, { ...blocked, activeReviewId: undefined, scopeKind: 'development' });
+  const resumed = JSON.parse((await f.run('resume', '--run', runId)).stdout);
+  assert.match(resumed.reason, /AW_WRITE_SCOPE.*test_defect.*receipt\.txt/);
+  const submit = async (name: string, contents: string) => {
+    await git(f.repo, ['checkout', '-q', '--detach', blocked.gateBase!]);
+    await writeFile(join(f.repo, name), contents);
+    await git(f.repo, ['add', name]);
+    await git(f.repo, [...gitAuthor, 'commit', '-qm', 'Manual repair']);
+    const sha = await headSha(f.repo);
+    await git(f.repo, ['checkout', '-q', 'main']);
+    const output = await f.run('submit', '--run', runId, '--commit', sha);
+    assert.ok(output.stdout, output.stderr);
+    return JSON.parse(output.stdout) as DeliveryState;
+  };
+  assert.match((await submit('receipt.txt', 'invalid edit')).reason ?? '', /AW_WRITE_SCOPE.*test_defect/);
+  const next = await submit('receipt.test.js', '// valid test');
+  assert.equal(next.qa, 'product_defect');
+  assert.ok(next.reviewPending);
+  assert.equal(next.activeReviewId, undefined);
+  assert.equal((await submitReview(f, runId, 'fix')).response.code, 0);
+  assert.equal(JSON.parse((await f.run('resume', '--run', runId)).stdout).stage, 'AwaitingMerge');
+});
+
+test('concurrent local recheck consumes one decision and an interrupted promotion retries on the original evidence', async t => {
+  const f = await localFixture(t, { qaMode: 'always-fail' });
+  const { runId } = JSON.parse((await f.run('run', 'delivery')).stdout);
+  assert.equal((await submitReview(f, runId, 'fix')).response.code, 0);
+  assert.equal(JSON.parse((await f.run('resume', '--run', runId)).stdout).productFixes, 1);
+  assert.equal((await submitReview(f, runId, 'recheck')).response.code, 0);
+
+  const retry = 'reserved-child';
+  const root = (await f.store.readState<DeliveryState>(runId))!;
+  await f.store.writeArtifact(retry, 'reverify-reservation.json', JSON.stringify({
+    planKey, candidateSha: root.candidateSha, reverifyFromRunId: runId, reverifyDepth: 1, reverifyAttempts: 1,
+  }));
+  await f.store.writeArtifact(runId, 'reverify-children.json', JSON.stringify([retry]));
+  const attempts = await Promise.all([f.run('reverify', '--run', runId), f.run('reverify', '--run', runId)]);
+  assert.equal(attempts.filter(result => result.stdout).length, 1, attempts.map(r => r.stderr).join('\n'));
+  const child = JSON.parse(attempts.find(result => result.stdout)!.stdout);
+  assert.equal(child.runId, retry);
+  assert.equal(child.reverifyAttempts, 1);
+  assert.ok(child.reviewPending);
+  const before = await f.store.readArtifact(retry, 'events.jsonl');
+  const first = await submitReview(f, retry, 'fix');
+  assert.equal(first.response.code, 0, first.response.stderr);
+  // Model loss between the last artifact and the state rename.
+  await f.store.writeState(retry, child);
+  await f.store.writeArtifact(retry, 'events.jsonl', before!);
+  assert.match((await f.run('resume', '--run', retry)).stderr, /AW_QA_REVIEW/);
+  const repeated = await submitReview(f, retry, 'fix');
+  assert.equal(repeated.preview.review_id, first.preview.review_id);
+  assert.equal(repeated.response.code, 0, repeated.response.stderr);
+  const repaired = JSON.parse((await f.run('resume', '--run', retry)).stdout);
+  assert.equal(repaired.productFixes, 1);
+  assert.match(repaired.reason, /Repair budget exhausted/);
+  await f.store.writeArtifact(runId, 'reverify-children.json', '[]');
+  const replay = await f.run('reverify', '--run', runId, '--force-reverify');
+  assert.equal(replay.code, 1);
+  assert.match(replay.stderr, /交接给复验运行.*reserved-child/);
+  assert.deepEqual(await f.store.readState(runId), root);
+});
+
+test('two historical sibling reviews cannot concurrently spend the last product repair', async t => {
+  const f = await localFixture(t, { qaMode: 'always-fail' });
+  const { runId } = JSON.parse((await f.run('run', 'delivery')).stdout);
+  assert.equal((await submitReview(f, runId, 'fix')).response.code, 0);
+  assert.equal(JSON.parse((await f.run('resume', '--run', runId)).stdout).productFixes, 1);
+  assert.equal((await submitReview(f, runId, 'recheck')).response.code, 0);
+  const first = JSON.parse((await f.run('reverify', '--run', runId)).stdout);
+  assert.ok(first.reviewPending);
+  // Preserve an older sibling with its own run identity, absent from the index.
+  const sibling = 'retained-sibling';
+  for (const file of ['local-recipe.json', 'delivery-input.json', 'handoff.json', 'result.json', 'result-seal.json']) {
+    await f.store.writeArtifact(sibling, file, (await f.store.readArtifact(first.runId, file))!);
+  }
+  await f.store.writeState(sibling, { ...first, runId: sibling });
+  const ids = [first.runId, sibling];
+  const requests = await Promise.all(ids.map(async id => {
+    const preview = JSON.parse((await f.run('review-qa', '--run', id)).stdout);
+    assert.equal(preview.productFixes, 1);
+    const file = join(f.root, id + '.json');
+    await writeFile(file, JSON.stringify({ review_id: preview.review_id, decision: 'fix',
+      scope: 'receipt.txt', evidence: 'AC-1 failed', reason: 'Receipt required' }));
+    return file;
+  }));
+  const responses = await Promise.all(ids.map((id, i) => f.run('review-qa', '--run', id, '--request', requests[i]!)));
+  assert.equal(responses.filter(r => r.code === 0).length, 1, responses.map(r => r.stderr).join('\n'));
+  const other = ids[responses.findIndex(r => r.code !== 0)]!;
+  const loser = await submitReview(f, other, 'fix');
+  assert.equal(loser.preview.productFixes, 2);
+  assert.equal(loser.response.code, 1);
+  assert.match(loser.response.stderr, /返修预算不足/);
+  assert.equal((await f.store.readState<DeliveryState>(other))!.productFixes, 0);
+});

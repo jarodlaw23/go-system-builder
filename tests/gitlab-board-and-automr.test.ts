@@ -37,6 +37,10 @@ async function harness(t: TestContext, options: {
   offlineDuringFix?: boolean; preSeedBoard?: boolean; postMergeStage?: string; requireDiffHost?: boolean; stackOnReadyMerge?: boolean;
   removeSourceBranch?: boolean; autoMerge?: boolean; beforeMerge?: () => number | void;
   onInTest?: () => void;
+  afterChecks?: () => void;
+  duringPassPut?: () => void;
+  afterPassPut?: () => void;
+  duringReadyMerge?: () => void;
   fastFixOnCheckFailure?: boolean;
   production?: ProductionFixture;
   linked?: { emptyList?: boolean; pushDenied?: boolean; lostApproval?: boolean; rejectPublication?: boolean; protect?: boolean; mergeCommit?: boolean; wrongProject?: boolean; uncertain?: boolean; interrupt?: string };
@@ -180,6 +184,11 @@ async function harness(t: TestContext, options: {
       board.lists.push(entry);
       return json(entry);
     }
+    if (options.afterChecks && await readFile(join(root, 'checked'), 'utf8').catch(() => '') === 'done') {
+      const hook = options.afterChecks;
+      delete options.afterChecks;
+      hook();
+    }
     if (issues[0]?.labels.includes('stage:in-test') && options.onInTest) {
       const hook = options.onInTest;
       delete options.onInTest;
@@ -246,6 +255,13 @@ async function harness(t: TestContext, options: {
         issue.labels = [...new Set([...issue.labels.filter(l => !removed.includes(l)), ...added])];
         issue.updated_at = '2026-12-09T07:02:00.000Z';
         if (options.linked?.lostApproval && input.description) return res.writeHead(503).end();
+        if (input.add_labels?.includes('stage:ready-merge')) options.duringReadyMerge?.();
+        if (issue.labels.includes('stage:in-test') && /passed_qa_sha: [a-f0-9]{40}/.test(input.description)) {
+          options.duringPassPut?.();
+          const response = json(issue);
+          options.afterPassPut?.();
+          return response;
+        }
         return json(issue);
       }
     }
@@ -3706,4 +3722,130 @@ test('v0.6.4: pure test_only recovers initial passRouting 503 via resume, and is
   assert.equal(pickedNext.task.plan_key, 'second-order');
   const unrelatedRun = await h.runCli('run', 'delivery', '--plan-key', 'second-order');
   assert.equal(unrelatedRun.code, 0, unrelatedRun.stderr || unrelatedRun.stdout);
+});
+
+async function prepareBoardCandidate(h: Awaited<ReturnType<typeof harness>>, passing: boolean) {
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  if (passing) {
+    const script = join(h.root, 'agent.mjs');
+    await writeFile(script, (await readFile(script, 'utf8')).replace("writeFileSync('src/app.txt', val);",
+      "writeFileSync('src/app.txt', 'ok fixed');"));
+  }
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [{
+    plan_key: 'handoff', depth: 'feature', risks: [], depends_on: [], write_paths: ['src/app.txt'],
+    acceptance: [{ id: 'AC-1', description: 'Verify the current candidate', required: true }],
+  }]);
+  return backend;
+}
+
+for (const passed of [true, false]) for (const action of ['block', 'unclaim']) {
+  test(`fixed checks ${passed ? 'pass' : 'fail'} after a human ${action} without reclaiming on resume`, async t => {
+    let original: string[] | undefined;
+    const h = await harness(t, { fastFixOnCheckFailure: true, afterChecks() {
+      const issue = h.issues[0]!;
+      original = issue.labels;
+      issue.labels = action === 'block' ? ['stage:blocked', 'claimed:mac'] : ['stage:ready-test'];
+    } });
+    const backend = await prepareBoardCandidate(h, passed);
+    const cfg = JSON.parse(await readFile(h.configPath, 'utf8'));
+    const args = cfg.execution_targets.local.commands.e2e.args;
+    args[1] = "require('node:fs').writeFileSync(" + JSON.stringify(join(h.root, 'checked')) + ",'done');" + args[1];
+    await writeFile(h.configPath, JSON.stringify(cfg));
+    const result = await h.runCli('run', 'delivery', '--plan-key', 'handoff');
+    assert.deepEqual(original?.sort(), ['claimed:mac', 'stage:ready-test']);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /AW_PUBLICATION/);
+    assert.deepEqual(h.issues[0]!.labels, action === 'block' ? ['stage:blocked', 'claimed:mac'] : ['stage:ready-test']);
+    assert.ok(!h.notes.some(note => /kind=(?:claim_fix|claim_test|passed)/.test(note.body)));
+    const before = h.writes.length;
+    const owner = (await backend.deliveryOwner('1'))!;
+    assert.equal((await h.runCli('resume', '--run', owner.runId)).code, 1);
+    assert.equal(h.writes.length, before);
+  });
+}
+
+for (const action of ['block', 'unclaim', 'target', 'request', 'after-response', 'label-response']) {
+  test(`QA publication preserves a concurrent ${action} and refuses merge and replay`, async t => {
+    const mrNotes: MrNote[] = [];
+    let observed = false;
+    const h = await harness(t, { linked: {}, mrNotes, duringPassPut() {
+      const issue = h.issues[0]!;
+      observed = true;
+      if (action === 'block') issue.labels = ['stage:blocked', 'claimed:mac'];
+      if (action === 'unclaim') issue.labels = ['stage:in-test'];
+      if (action === 'target') h.mrs[0]!.target_branch = 'feature/test3';
+      if (action === 'request') issue.description = issue.description.replace('---\n', '---\nrequest_id: replaced\n');
+    }, afterPassPut() {
+      if (action === 'after-response') h.issues[0]!.labels = ['stage:blocked'];
+    }, duringReadyMerge() {
+      if (action === 'label-response') h.issues[0]!.labels = ['stage:blocked'];
+    } });
+    const backend = await prepareBoardCandidate(h, true);
+    const result = await h.runCli('run', 'delivery', '--plan-key', 'handoff');
+    assert.ok(observed);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /AW_PUBLICATION/);
+    const issue = h.issues[0]!;
+    assert.ok(!issue.labels.includes('stage:ready-merge'));
+    assert.ok(!h.notes.some(note => note.body.includes('kind=passed')));
+    assert.equal(mrNotes.length, 0);
+    const before = structuredClone(issue), writes = h.writes.length;
+    const run = (await backend.deliveryOwner('1'))!.runId;
+    for (const args of [['resume'], ['approve', '--merge'], ['approve', '--merge', '--execute']]) {
+      const rejected = await h.runCli(...args, '--run', run);
+      assert.equal(rejected.code, 1, rejected.stdout);
+    }
+    assert.equal(h.writes.length, writes);
+    assert.deepEqual(issue, before);
+    assert.deepEqual(h.mergeAttempts, []);
+    if (action === 'after-response') {
+      issue.labels = ['stage:in-test', 'claimed:mac'];
+      const recovered = await h.runCli('resume', '--run', run);
+      assert.equal(recovered.code, 0, recovered.stderr);
+      assert.deepEqual(issue.labels, ['stage:ready-merge']);
+      assert.equal(h.notes.filter(note => note.body.includes('kind=passed')).length, 1);
+      assert.equal(h.writes.slice(writes).filter(path => path === 'issues/1').length, 1);
+      assert.deepEqual(h.mergeAttempts, []);
+    }
+  });
+}
+
+test('ordinary read-only ready-test keeps its MR destination during QA', async t => {
+  const h = await harness(t, { onInTest() { h.mrs[0]!.target_branch = 'feature/test3'; } });
+  const backend = await prepareBoardCandidate(h, false);
+  await writeFile(join(h.repo, 'src/app.txt'), 'ok\n');
+  h.git(...gitAuthor, 'commit', '-qam', 'Receipt candidate');
+  const sha = h.git('rev-parse', 'HEAD'), branch = 'feature/receipt';
+  h.mrs.push({ iid: 1, title: 'Receipt', description: '', state: 'opened', source_branch: branch,
+    target_branch: 'feature/test6', remove_source_branch: true, sha, web_url: '' });
+  await backend.updateHandoffRouting(1, { candidate_sha: sha, mr_iid: 1, base_sha: h.baseSha,
+    work_branch: branch, target_branch: 'feature/test6', last_dev_host: 'external', last_dev_model: 'codex:dev' });
+  await backend.setStage(1, 'stage:ready-test');
+  const result = await h.runCli('run', 'delivery', '--plan-key', 'handoff');
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /AW_PUBLICATION/);
+  assert.equal(h.mrs[0]!.target_branch, 'feature/test3');
+  assert.deepEqual(h.issues[0]!.labels.sort(), ['claimed:mac', 'stage:in-test']);
+  assert.ok(!h.notes.some(note => note.body.includes('kind=passed')));
+  assert.equal(parseIssueHandoffHeader(h.issues[0]!.description)?.passed_qa_sha, undefined);
+});
+
+test('web acceptance metadata does not authorize editing a same-ID checklist outside a managed heading', async t => {
+  const h = await harness(t);
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab, [fixtureGitLabUser]);
+  const fm = { plan_key: 'web', design_ref: 'design.md', spec_revision: h.baseSha,
+    depth: 'feature', risks: [], depends_on: [], write_paths: ['src/app.txt'],
+    acceptance: [{ id: 'AC-1', description: 'Check output', required: true }] };
+  const tail = '## 任务目标\r\nCheck output\r\n\r\n## 人工上线前复核\r\n- [ ] AC-1 人工复查\r\n- [x] AC-2 备份';
+  const issue = { iid: 1, title: 'Web task', description: '---\n' + yaml.stringify(fm) + '---\n' + tail,
+    labels: ['stage:ready-dev'], state: 'opened', author: { username: fixtureGitLabUser },
+    updated_at: '2026-12-09T07:00:00.000Z', web_url: '' };
+  h.issues.push(issue);
+  await backend.updateHandoffRouting(1, { passed_qa_sha: h.baseSha }, { passedAcceptanceIds: ['AC-1'] });
+  assert.equal(issue.description.split('---\n').at(-1), tail);
+  assert.deepEqual((await backend.getEntry('web'))!.task.acceptance, fm.acceptance);
+  issue.description += '\r\n## 验收条件\r\n- [ ] AC-1 受管\r\n- [ ] AC-2 未登记\r\n### 人工\r\n- [ ] AC-1 人工复查';
+  const expected = issue.description.replace('[ ] AC-1 受管', '[x] AC-1 受管');
+  await backend.updateHandoffRouting(1, {}, { passedAcceptanceIds: ['AC-1', 'AC-2'] });
+  assert.equal(issue.description, expected);
 });

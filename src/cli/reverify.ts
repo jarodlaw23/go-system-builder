@@ -9,6 +9,7 @@ import { validateBuildChecks } from '../contracts/validator.js';
 import { validateRecipeTargetCommands } from '../engine/recipe-checks.js';
 import { checkProductionTargets } from './production.js';
 import { requirePublished } from '../engine/publication.js';
+import { repairHistory } from '../engine/repair-history.js';
 import { handoffGate } from '../engine/gates.js';
 import { assertDispatcherHost, errorCode, isSafeId, readLeaseOwner, withLease } from '../engine/lease.js';
 import { candidateChecks, checkRepairEvidence, matchedBuildChecks, verifySealedPass, type DeliveryInput, type DeliveryState } from '../engine/runner-delivery.js';
@@ -22,10 +23,10 @@ import { assertIndependentQaHost, beginDelivery, deriveDeliveryRecipe, savedReci
 
 type Loaded = Awaited<ReturnType<typeof loadConfig>>;
 type AuthorityOptions = Pick<ConfigOptions, 'projectRoot' | 'globalPath'>;
-type OriginalRun = { store: FileStateStore; state: DeliveryState; saved: Awaited<ReturnType<typeof savedRecipe>> };
+type OriginalRun = { priorInput?: string; store: FileStateStore; state: DeliveryState; saved: Awaited<ReturnType<typeof savedRecipe>> };
 type HandoffManifest = Pick<DeliveryInput, 'task' | 'approval' | 'expectedBuildId' |
   'fixedCheckCommands' | 'supplementCommands' | 'buildChecks' | 'configHash' | 'quickFixPolicy' | 'allowedFiles' |
-  'canReviewReverifyDefect'> & { base: string };
+  'canReviewReverifyDefect' | 'fastFixOnCheckFailure' | 'lineageFixes' | 'reverify'> & { base: string };
 type Authorization = { source: 'gitlab' | 'local'; actor: string | null; allowed: boolean; diagnostic?: string };
 const authorityLocation = '请在受信调度端核对全局配置、项目配置或外部项目绑定，并沿用原运行的 --global 来源。';
 const resumeAdvice = '恢复原配置及其指纹后，可在可续跑节点按原 QA resume。';
@@ -38,7 +39,28 @@ export async function readReverifyRun(repo: string, runId: string): Promise<Orig
   const store = new FileStateStore(repo);
   const state = await store.readState<DeliveryState>(runId);
   if (!state?.stage || state.runId !== runId) throw new Error('Delivery run not found');
-  return { store, state, saved: await savedRecipe(repo, runId) };
+  const saved = await savedRecipe(repo, runId);
+  // Promotion writes are staged before the atomic state transition. If it
+  // never happened, preview/retry must see the original read-only handoff.
+  if (state.reviewPending && state.reverifyFromRunId) {
+    const raw = await store.readArtifact(runId, 'promoted-reverify.json');
+    const staged = raw && JSON.parse(raw);
+    if (staged && staged.priorCandidateSha === state.candidateSha && staged.priorRequestId === state.requestId) {
+      const before = staged.before;
+      const input = JSON.parse(await store.readArtifact(runId, 'delivery-input.json') ?? 'null');
+      // Compare all immutable fields and preserve key order for the existing review_id.
+      const stableRecipe = ({ developProfile, fixProfile, verificationOnly, reverify, ...rest }: DeliveryRecipe) => rest;
+      const stableInput = ({ fastFixOnCheckFailure, lineageFixes, reverify, canReviewReverifyDefect, ...rest }: HandoffManifest) => rest;
+      if (!before?.saved?.recipe?.reverify || !before.saved.recipe.verificationOnly || before.saved.recipe.fixProfile ||
+          !before.manifest?.reverify || !input || before.saved.configHash !== saved.configHash ||
+          !isDeepStrictEqual(stableRecipe(saved.recipe), stableRecipe(before.saved.recipe)) ||
+          !isDeepStrictEqual(stableInput(input), stableInput(before.manifest))) {
+        throw new Error('[AW_QA_REVIEW] 复验转返修记录未完成，请核对原只读交接。');
+      }
+      return { store, state, saved: before.saved as typeof saved, priorInput: JSON.stringify(before.manifest) };
+    }
+  }
+  return { store, state, saved };
 }
 
 // A later model switch may postdate the repair. Only the sealed QA model
@@ -174,8 +196,8 @@ async function readCandidateHandoff(repo: string, original: OriginalRun, raw: st
   return prior;
 }
 
-const handoffFiles = ({ state, store }: OriginalRun) => Promise.all([
-  store.readArtifact(state.runId, 'handoff.json'), store.readArtifact(state.runId, 'delivery-input.json'),
+const handoffFiles = ({ state, store, priorInput }: OriginalRun) => Promise.all([
+  store.readArtifact(state.runId, 'handoff.json'), priorInput ?? store.readArtifact(state.runId, 'delivery-input.json'),
 ]);
 
 export async function requireRepairHandoff(repo: string, original: OriginalRun) {
@@ -196,6 +218,11 @@ export async function readPromotedReverify(
     const promoted = JSON.parse(raw);
     if (!promoted || !isSha(promoted.priorCandidateSha) || !isSafeId(promoted.priorRequestId) ||
         typeof promoted.reviewId !== 'string' || !/^[a-f0-9]{64}$/.test(promoted.reviewId)) return undefined;
+    const committed = await store.readState<DeliveryState>(state.runId);
+    if (!committed || committed.runId !== state.runId ||
+        (committed.promotionReviewId !== promoted.reviewId && committed.reviewedFix?.approval.review_id !== promoted.reviewId &&
+          !(await store.readEvents<{ review_id?: string; decision?: string }>(state.runId))
+            .some(e => e.decision === 'fix' && e.review_id === promoted.reviewId))) return undefined;
     const record = JSON.parse(await store.readArtifact(state.runId, `qa-review-${promoted.reviewId}.json`) ?? 'null');
     if (record?.run !== state.runId || record.spec !== state.specRevision ||
         record.candidate !== promoted.priorCandidateSha || record.request !== promoted.priorRequestId ||
@@ -248,57 +275,16 @@ export async function landedChecks(repo: string, original: OriginalRun, backend:
   return retainedMandatoryChecks(repo, child, manifest);
 }
 
-export async function activeSupersedingRun(store: FileStateStore, runId: string): Promise<string | undefined> {
-  try {
-    const raw = await store.readArtifact(runId, 'reverify-children.json');
-    if (raw) {
-      const ids = JSON.parse(raw);
-      if (Array.isArray(ids)) {
-        for (const childId of [...ids].reverse()) {
-          if (typeof childId === 'string' && isSafeId(childId) && childId !== runId) {
-            const state = await store.readState<DeliveryState>(childId);
-            if (state?.runId === childId) return childId;
-          }
-        }
-      }
-    }
-  } catch { /* Fall back to scanning persisted run states. */ }
-  for (const id of await store.listRunIds()) {
-    if (id === runId || !isSafeId(id)) continue;
-    const state = await store.readState<DeliveryState>(id).catch(() => undefined);
-    if (state?.runId === id && state.reverifyFromRunId === runId) return id;
-  }
-  return undefined;
+export async function activeSupersedingRun(store: FileStateStore, runId: string) {
+  return (await repairHistory(store, runId)).children[0];
 }
 
-export async function resolveEditableOrigin(repo: string, target: OriginalRun): Promise<{
-  origin?: OriginalRun;
-  lineageFixes: { productFixes: number; testFixes: number; selfFixes: number };
-}> {
-  const lineageFixes = { productFixes: 0, testFixes: 0, selfFixes: 0 };
-  const isEditable = (run: OriginalRun) =>
-    !run.saved.recipe.verificationOnly && !run.saved.recipe.reverify && Boolean(run.saved.recipe.fixProfile);
-  let origin: OriginalRun | undefined = isEditable(target) ? target : undefined;
-  const seen = new Set<string>([target.state.runId]);
-  let parentId = target.state.reverifyFromRunId;
-  while (parentId) {
-    if (!isSafeId(parentId) || seen.has(parentId)) throw new Error('Invalid reverify lineage');
-    seen.add(parentId);
-    const ancestor = await readReverifyRun(repo, parentId);
-    if (ancestor.state.specRevision !== target.state.specRevision ||
-        ancestor.saved.recipe.planKey !== target.saved.recipe.planKey ||
-        (ancestor.saved.recipe.gitlabIssue ?? null) !== (target.saved.recipe.gitlabIssue ?? null)) {
-      throw new Error('Reverify lineage no longer matches the approved task');
-    }
-    for (const key of ['productFixes', 'testFixes', 'selfFixes'] as const) {
-      const val = ancestor.state[key];
-      if (!Number.isSafeInteger(val) || val < 0) throw new Error('Invalid repair count in reverify lineage');
-      lineageFixes[key] += val;
-    }
-    if (!origin && isEditable(ancestor)) origin = ancestor;
-    parentId = ancestor.state.reverifyFromRunId;
-  }
-  return { origin, lineageFixes };
+export async function resolveEditableOrigin(repo: string, target: OriginalRun) {
+  const history = await repairHistory(target.store, target.state.runId);
+  const source = history.originId === target.state.runId ? target : await readReverifyRun(repo, history.originId);
+  const recipe = source.saved.recipe;
+  const origin = !recipe.verificationOnly && !recipe.reverify && recipe.fixProfile ? source : undefined;
+  return { origin, ...history };
 }
 
 async function readBudget({ store, state, saved }: OriginalRun, limit: number) {
@@ -373,9 +359,25 @@ async function reverifyChecks(repo: string, config: Loaded['config'], original: 
   return { testProfile, fixedCheckCommands, supplementCommands };
 }
 
-function assertReviewAllowsRecheck(state: DeliveryState) {
+async function assertReviewAllowsRecheck({ store, state, saved }: OriginalRun) {
   if ((state.reviewPending && state.reviewPending.last?.decision !== 'recheck') || state.reviewedFix) {
     throw new Error('[AW_QA_REVIEW] 总控须先核实缺陷并选择 recheck。已有返修批准时请继续原运行。');
+  }
+  if (!state.reviewPending) return;
+  const review = state.reviewPending.last!;
+  const decision = JSON.parse(await store.readArtifact(state.runId, 'qa-review-' + review.review_id + '.json') ?? 'null');
+  if (decision?.run !== state.runId || decision.plan !== saved.recipe.planKey || decision.spec !== state.specRevision ||
+      decision.candidate !== state.candidateSha || decision.request !== state.requestId ||
+      decision.report !== state.reviewPending.report || !isDeepStrictEqual(decision.review, review)) {
+    throw new Error('[AW_QA_REVIEW] 请核对原复验决定和交接记录。');
+  }
+  const { children, pending } = await repairHistory(store, state.runId);
+  if (children.length) throw new Error('[AW_QA_REVIEW] 原运行已交接给复验运行 ' + children.join('、') + '，旧报告仅留作审计。');
+  // An interrupted local launch may have consumed the final reservation
+  // before persisting a single run state. Retry that exact reservation.
+  if (!saved.recipe.gitlabIssue) {
+    if (pending.length > 1) throw new Error('[AW_QA_REVIEW] 原复验存在多个未完成预留，请核对运行记录。');
+    return pending[0];
   }
 }
 
@@ -402,7 +404,7 @@ export async function checkReverify(opts: AuthorityOptions, original: OriginalRu
     try {
       await assertNoPremerge(original.store, state.runId);
       await requirePublished(original.store, state);
-      assertReviewAllowsRecheck(state);
+      const retry = await assertReviewAllowsRecheck(original);
       const lease = await readLeaseOwner(repo, state.runId);
       if (lease.status === 'invalid') return result('invalid', '无法核对原运行的锁。请在原调度端查看运行状态。');
       if (lease.status === 'live' || lease.status === 'unknown_host') {
@@ -427,7 +429,7 @@ export async function checkReverify(opts: AuthorityOptions, original: OriginalRu
       }
       await reverifyChecks(repo, effective.config, original, prior);
       const budget = await readBudget(original, authority.config.max_reverify ?? 2);
-      if (budget.usedAttempts >= budget.limit) return result('limit', limitMessage(budget), budget);
+      if (budget.usedAttempts - Number(Boolean(retry)) >= budget.limit) return result('limit', limitMessage(budget), budget);
       return result('ready', '本地候选和开发交接可核对。请在正式复验前确认原运行仍处于可切换节点。', budget);
     } catch (error) {
       if (error instanceof Error && /^\[AW_(?:PREMERGE_RESERVED|QA_REVIEW|PUBLICATION)\]/.test(error.message)) return result('invalid', error.message);
@@ -445,7 +447,7 @@ export async function reverify(opts: AuthorityOptions & { overridePath?: string 
     const original = await readReverifyRun(repo, runId);
     await assertNoPremerge(original.store, runId);
     await requirePublished(original.store, original.state);
-    assertReviewAllowsRecheck(original.state);
+    const retry = await assertReviewAllowsRecheck(original);
     const { state, saved } = original;
     const authority = await reverifyAuthority(opts);
     await checkRetainedDraft(repo, original, false);
@@ -458,7 +460,8 @@ export async function reverify(opts: AuthorityOptions & { overridePath?: string 
     if (!authorization.allowed) throw new Error(authorization.diagnostic);
     const limit = authority.config.max_reverify ?? 2;
     assertIndependentQaHost(config, state.developer!.actual_host);
-    requireBudget(await readBudget(original, limit), force);
+    const budget = await readBudget(original, limit);
+    requireBudget({ ...budget, usedAttempts: budget.usedAttempts - Number(Boolean(retry)) }, force);
 
     const backend = taskBackend(repo, config);
     const approved = await backend.assertReady(saved.recipe.planKey);
@@ -488,10 +491,10 @@ export async function reverify(opts: AuthorityOptions & { overridePath?: string 
       candidateSha: state.candidateSha, developer: state.developer, fixProfile: undefined, verificationOnly: true, reverify: true,
     };
     const next = await beginDelivery(repo, config, config_hash, recipe, {
-      requestId: randomUUID(), overrideSnapshot: overrideSnapshot(), probe,
+      runId: retry, recoverUnstarted: Boolean(retry), requestId: randomUUID(), overrideSnapshot: overrideSnapshot(), probe,
       lineageFixes: nextLineageFixes, canReviewReverifyDefect,
       reverifyFrom: { runId, requestId: state.requestId!, specRevision: state.specRevision!, task: prior.task, approval: prior.approval },
-      reserveReverify: (nextRunId, beforeReserve) => reserveReverify(repo, original, nextRunId, limit, force, beforeReserve),
+      reserveReverify: (nextRunId, beforeReserve) => reserveReverify(repo, original, nextRunId, limit, force, beforeReserve, Boolean(retry)),
     });
     console.log(JSON.stringify(next, null, 2));
     return next.exitCode;
@@ -513,7 +516,8 @@ export async function reserveReverify(repo: string, original: OriginalRun, nextR
             const saved = JSON.parse(raw);
             if (saved.planKey !== planKey || saved.candidateSha !== candidateSha || saved.reverifyFromRunId !== runId ||
                 !Number.isSafeInteger(saved.reverifyDepth) || !Number.isSafeInteger(saved.reverifyAttempts) ||
-                saved.reverifyAttempts < 1 || saved.reverifyAttempts > limit) throw new Error('Invalid linked QA reservation');
+                saved.reverifyAttempts < 1 || (!force && saved.reverifyAttempts > limit) ||
+                (saved.reviewId && saved.reviewId !== state.reviewPending?.last?.review_id)) throw new Error('Invalid linked QA reservation');
             await beforeReserve?.();
             return { reverifyFromRunId: runId, reverifyDepth: saved.reverifyDepth, reverifyAttempts: saved.reverifyAttempts };
           }
@@ -528,7 +532,7 @@ export async function reserveReverify(repo: string, original: OriginalRun, nextR
           reverifyAttempts: budget.usedAttempts + 1 };
         await lease.fenced(async () => {
           await store.writeArtifact(nextRunId, 'reverify-reservation.json',
-            JSON.stringify({ planKey, candidateSha, ...attempt }));
+            JSON.stringify({ planKey, candidateSha, ...attempt, reviewId: state.reviewPending?.last?.review_id }));
           let children: string[] = [];
           try {
             const parsed = JSON.parse(await store.readArtifact(runId, 'reverify-children.json') ?? '[]');

@@ -29,9 +29,9 @@ export async function verifyQaPublicationTicket(options: {
 }) {
   const { repo, config, api, host, entry, issue, state, recipe, review, allowPublished, strictBranchCheck } = options;
   const { mrIid, workBranch, targetBranch, baseSha } = recipe ?? {};
+  const owner = await api.deliveryOwner(issue);
   requirePublication(entry?.id === issue && entry.issue.state === 'opened' &&
-    entry.approval.specRevision === state.specRevision &&
-    (await api.deliveryOwner(issue))?.runId === state.runId);
+    entry.approval.specRevision === state.specRevision && owner?.runId === state.runId);
   const route = entry.routing;
   const claims = entry.issue.labels.filter(label => label.startsWith('claimed:'));
   const published = review ? entry.stage === 'stage:rework'
@@ -50,7 +50,8 @@ export async function verifyQaPublicationTicket(options: {
     ((route.mr_iid ?? null) === (mrIid ?? null) || (!strictBranchCheck && activeInTest && !route.mr_iid)));
   if (mrIid) {
     const finalTarget = recipe?.finalTargetBranch ?? route.final_target_branch;
-    const expectedTarget = targetBranch ?? route.target_branch;
+    const externalTarget = recipe?.verificationOnly && !recipe.reverify ? owner.externalTarget : undefined;
+    const expectedTarget = externalTarget ?? targetBranch ?? route.target_branch;
     requirePublication((!strictBranchCheck || Boolean(workBranch && targetBranch)) &&
       (!workBranch || !route.work_branch || route.work_branch === workBranch));
     if (targetBranch && route.target_branch && route.target_branch !== targetBranch) {
@@ -70,9 +71,8 @@ export async function verifyQaPublicationTicket(options: {
       requirePublication((await api.request<{id: number}>('')).id === mr.source_project_id);
     } else {
       const mr = await api.getMergeRequestStatus(mrIid, undefined, workBranch);
-      const externalTestRequest = Boolean(recipe?.verificationOnly && !recipe?.reverify);
-      requirePublication(mr.state === 'opened' && mr.headSha === state.candidateSha &&
-        (externalTestRequest || await api.isAllowedMrTarget(entry.task.plan_key, mr.targetBranch, expectedTarget, finalTarget)));
+      requirePublication(mr.state === 'opened' && mr.headSha === state.candidateSha && expectedTarget &&
+        await api.isAllowedMrTarget(entry.task.plan_key, mr.targetBranch, expectedTarget, finalTarget));
     }
   } else requirePublication(!entry.task.hotfix && entry.task.task_mode === 'test_only');
   return entry;

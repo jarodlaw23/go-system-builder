@@ -7,6 +7,7 @@ import { checkRepairEvidence, type DeliveryInput } from '../engine/runner-delive
 import { requirePublished } from '../engine/publication.js';
 import { validateRecipeTargetCommands, validateRecipeTaskCoverage } from '../engine/recipe-checks.js';
 import { assertNoPremerge, premergeName } from '../engine/store.js';
+import { repairHistory } from '../engine/repair-history.js';
 import { transition } from '../engine/state-machine.js';
 import { assertDescendant, assertSafeBranchName, git, gitNetwork, isProtectedBranch, isSha, resolveCommit } from '../integrations/git.js';
 import { gitlabId, GitLabClient, GitLabTaskBackend } from '../integrations/gitlab.js';
@@ -345,23 +346,9 @@ async function reworkTask(repo: string, head: string, manifest: Inspection['mani
 const hash = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 
 async function priorBudget(parent: Original, premerge: boolean) {
-  const counters = { productFixes: 0, testFixes: 0, selfFixes: 0 };
-  const seen = new Set<string>();
-  let state = parent.state;
-  for (;;) {
-    requireMatch(!seen.has(state.runId), '返修历史异常。');
-    seen.add(state.runId);
-    for (const key of Object.keys(counters) as (keyof typeof counters)[]) {
-      requireMatch(Number.isSafeInteger(state[key]) && state[key] >= 0, '返修历史计数异常。');
-      counters[key] += state[key];
-    }
-    if (!state.reverifyFromRunId) break;
-    const prior = await parent.store.readState<typeof state>(state.reverifyFromRunId);
-    requireMatch(prior && prior.runId === state.reverifyFromRunId && prior.specRevision === parent.state.specRevision,
-      '无法确认原始返修次数。');
-    state = prior;
-  }
-  if (premerge) requireMatch(state.history.includes('Developing'),
+  const { originId, total: counters } = await repairHistory(parent.store, parent.state.runId);
+  const origin = await parent.store.readState<typeof parent.state>(originId);
+  if (premerge) requireMatch(origin?.history.includes('Developing'),
     '未找到原开发运行，不能把只读验收转换为开发。');
   requireMatch(counters.productFixes < 2 && counters.productFixes + counters.testFixes + counters.selfFixes < 3,
     '已用尽原单返修次数。');
