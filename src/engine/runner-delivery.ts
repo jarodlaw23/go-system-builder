@@ -120,6 +120,10 @@ export interface DeliveryState extends ReverifyLineage {
     reverifyFromRunId: string; oldSpecRevision: string; oldCandidateSha: string;
     productFixes: number; testFixes: number; selfFixes: number;
   };
+  archivedDesigns?: {
+    oldSpecRevision: string; oldCandidateSha: string; newBaseSha: string; children: string[]; reservations?: string[];
+    productFixes: number; testFixes: number; selfFixes: number;
+  }[];
   reworkPriorFixes?: DeliveryInput['lineageFixes'];
   activeReviewId?: string;
   activeReviewScope?: { write_paths?: string[]; exclude_paths?: string[] };
@@ -798,32 +802,40 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       }
       await artifact('delivery-input.json', manifest);
     }
-    if (revisedDesign) {
-      gateBase = base;
-      kind = 'development';
-      editKind = undefined;
-      delete state.activeReviewScope;
-      delete state.activeReviewId;
-      approvalReview = undefined;
-      await artifact('design-resume.json', JSON.stringify(designResume));
-      if (state.reverifyFromRunId && designResume) {
-        // Only a committed promotion can enter development on a new approval.
-        // Archive the version and its local charges in the same state rename
-        // which resets the counters. The original reservation remains intact.
-        const { reverifyFromRunId, productFixes, testFixes, selfFixes } = state;
-        const { oldSpecRevision, oldCandidateSha } = designResume;
-        state.archivedReverify = { reverifyFromRunId, oldSpecRevision, oldCandidateSha, productFixes, testFixes, selfFixes };
-        delete state.reverifyFromRunId;
-        delete state.reverifyDepth;
-        delete state.reverifyAttempts;
-        delete state.promotionReviewId;
-      }
-      await persistManifest();
-    }
     state.exitCode = 0;
     state.reason = undefined;
     state.pausedFrom = undefined;
-    if (input.candidateSha !== undefined) {
+    if (revisedDesign && designResume) {
+      const { oldSpecRevision, oldCandidateSha, newBaseSha } = designResume;
+      const activate = async (charge?: Lease) => {
+        // Keep both ends of each handoff and the old local charges in the same
+        // checkpoint which resets the counters. Leave the child index intact.
+        const { reverifyFromRunId, productFixes, testFixes, selfFixes } = state;
+        const prior = { oldSpecRevision, oldCandidateSha, productFixes, testFixes, selfFixes };
+        if (charge) {
+          const { children, pending } = await repairHistory(store, runId, newBaseSha);
+          state.archivedDesigns = [...state.archivedDesigns ?? [], { ...prior, newBaseSha, children, reservations: pending }];
+        }
+        if (reverifyFromRunId) {
+          state.archivedReverify = { ...prior, reverifyFromRunId };
+          delete state.reverifyFromRunId;
+          delete state.reverifyDepth;
+          delete state.reverifyAttempts;
+          delete state.promotionReviewId;
+        }
+        gateBase = base;
+        kind = 'development';
+        editKind = undefined;
+        delete state.activeReviewScope;
+        delete state.activeReviewId;
+        approvalReview = undefined;
+        await artifact('design-resume.json', JSON.stringify(designResume));
+        await persistManifest();
+        await persistStage('ReadyForDev', { action: 'resume', designApproved: true }, undefined, charge);
+      };
+      if (input.recipe) await withLease(repo, repairLeaseKey(task.plan_key, oldSpecRevision), activate);
+      else await activate();
+    } else if (input.candidateSha !== undefined) {
       if (previous.stage === 'PausedRedline') {
         await mark('StaticGating', { action: 'resume', redlineReviewed: true, candidateSha: input.candidateSha });
       } else {

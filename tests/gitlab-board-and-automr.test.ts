@@ -28,6 +28,7 @@ const fixtureGitLabUser = userInfo().username === 'automr-reviewer' ? 'automr-re
 type MrNote = { id: number; iid: number; body: string; author: { id: number } };
 type FixtureCredential = { user: unknown; status?: number; absent?: boolean };
 type ProductionFixture = {
+  failAfterReadyMerge?: boolean;
   outage?: 'beforeCreate' | 'afterCreate' | 'beforeRouting' | 'passRouting' | 'readyMerge' | 'beforeReport' | 'afterReport' | 'beforeReview' | 'afterReview';
   deployed?: string; protected?: boolean; released?: boolean; failHandoff?: 'before' | 'after';
   failRepairLookup?: number };
@@ -257,6 +258,10 @@ async function harness(t: TestContext, options: {
         issue.updated_at = '2026-12-09T07:02:00.000Z';
         if (options.linked?.lostApproval && input.description) return res.writeHead(503).end();
         if (input.add_labels?.includes('stage:ready-merge')) options.duringReadyMerge?.();
+        if (input.add_labels?.includes('stage:ready-merge') && options.production?.failAfterReadyMerge) {
+          delete options.production.failAfterReadyMerge;
+          return res.writeHead(503).end();
+        }
         if (issue.labels.includes('stage:in-test') && /passed_qa_sha: [a-f0-9]{40}/.test(input.description)) {
           options.duringPassPut?.();
           const response = json(issue);
@@ -3962,4 +3967,264 @@ test('legacy Testing interrupted before a report cannot reverify once its own cl
   const recovered = await h.runCli('reverify', '--run', runId);
   assert.equal(recovered.code, 0, recovered.stderr || recovered.stdout);
   assert.equal(JSON.parse(recovered.stdout).stage, 'AwaitingMerge');
+});
+
+test('an external retest of a linked repair cannot replace or bypass its authorized parent target', async t => {
+  const hooks = { interrupt: '' };
+  const h = await harness(t, { linked: hooks });
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  const script = join(h.root, 'agent.mjs');
+  await writeFile(script, (await readFile(script, 'utf8')).replace("writeFileSync('src/app.txt', val);",
+    "writeFileSync('src/app.txt', prompt.task.plan_key === 'CHILD' ? 'ok child' : 'bad parent');"));
+  const deliver = async (key: string, parent?: DeliveryState) => {
+    await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, [{
+      plan_key: key, title: key, depth: parent ? 'bug_fix' : 'feature', risks: [], depends_on: [],
+      write_paths: ['src/app.txt'], acceptance: [{ id: 'AC-1', description: 'Check output', required: true }],
+    }]);
+    const target = h.mrs[0]?.source_branch ?? h.gitlab.target_branch;
+    await writeFile(join(h.repo, '.workflow', 'delivery.json'), JSON.stringify({
+      planKey: key, developProfile: 'dev', testProfile: 'qa', baseBranch: target, targetBranch: target,
+      baseSha: parent?.candidateSha ?? h.baseSha, selfCheckCommand: 'self', fixedCheckCommands: ['e2e'], supplementCommands: [],
+    }));
+    const result = await h.runCli('run', 'delivery');
+    assert.ok(result.stdout.startsWith('{'), result.stderr);
+    const state = JSON.parse(result.stdout) as DeliveryState;
+    assert.equal(state.stage, parent ? 'AwaitingMerge' : 'Paused', result.stdout);
+    return state;
+  };
+  const parent = await deliver('PARENT'), child = await deliver('CHILD', parent);
+  const mr = h.mrs[1]!, target = h.mrs[0]!.source_branch;
+  assert.equal(mr.target_branch, target);
+  const repair = ['--repair-of', parent.runId];
+  const pre = await h.runCli('approve', '--merge', '--run', child.runId, ...repair);
+  assert.equal(pre.code, 0, pre.stderr);
+  const request = async (id: string) => {
+    const file = join(h.root, 'retest.json');
+    await writeFile(file, JSON.stringify({ project: h.repo, issue: '2', candidate_sha: child.candidateSha,
+      spec_revision: h.baseSha, request_id: id, profile: 'qa' }));
+    return h.runCli('run', 'test', '--plan-key', 'CHILD', '--request', file);
+  };
+  const retest = async (id: string) => {
+    await backend.updateHandoffRouting(2, { request_id: id });
+    const testRun = await request(id);
+    assert.equal(testRun.code, 0, testRun.stderr);
+    assert.equal(JSON.parse(testRun.stdout).state, 'consumed');
+    assert.equal((await backend.deliveryOwner('2'))?.externalTarget, mr.target_branch);
+    assert.equal((await backend.getEntry('CHILD'))?.routing.target_branch, target);
+    assert.deepEqual(h.issues[1]!.labels, ['stage:ready-merge']);
+    return ['approve', '--merge', '--run', id];
+  };
+
+  mr.target_branch = h.gitlab.target_branch;
+  const rejectRewrite = async (id: string, branch: string) => {
+    const owner = await backend.deliveryOwner('2');
+    await backend.updateHandoffRouting(2, { request_id: id, target_branch: branch });
+    const writes = h.writes.length;
+    const result = await request(id);
+    assert.equal(result.code, 1, result.stdout);
+    assert.equal(h.writes.length, writes);
+    assert.deepEqual(await backend.deliveryOwner('2'), owner);
+    assert.equal((await h.runCli('approve', '--merge', '--run', id, '--execute')).code, 1);
+    assert.deepEqual(h.mergeAttempts, []);
+    await backend.updateHandoffRouting(2, { target_branch: target });
+  };
+  await rejectRewrite('changed-both', h.gitlab.target_branch);
+  // Legacy owners retain the target in their saved recipe, without a journal.
+  const store = new FileStateStore(h.repo), key = backend.deliveryKey('2');
+  const owner = await store.readState(key);
+  const journal = (await store.readArtifact(child.runId, 'gitlab-handoff.json'))!;
+  await rm(join(await store.artifactDirectory(child.runId), 'gitlab-handoff.json'));
+  await store.writeState(key, { runId: child.runId });
+  await rejectRewrite('legacy-changed-both', h.gitlab.target_branch);
+  await store.writeArtifact(child.runId, 'gitlab-handoff.json', journal);
+  await store.writeState(key, owner);
+  const wrong = await retest('checked-default');
+  await rejectRewrite('changed-again', h.gitlab.target_branch);
+  const originalConfig = await readFile(h.configPath, 'utf8'), config = JSON.parse(originalConfig);
+  config.gitlab.target_branch = target;
+  await writeFile(h.configPath, JSON.stringify(config));
+  mr.target_branch = target;
+  await rejectRewrite('changed-project-target', target);
+  await writeFile(h.configPath, originalConfig);
+  mr.target_branch = h.gitlab.target_branch;
+  await backend.updateHandoffRouting(2, { request_id: 'checked-default' });
+  const before = h.writes.length;
+  const ordinary = await h.runCli(...wrong);
+  mr.target_branch = target;
+  const linked = await h.runCli(...wrong, ...repair);
+  assert.deepEqual([ordinary.code, linked.code], [1, 1]);
+  assert.match(ordinary.stderr, /target/);
+  assert.match(linked.stderr, /目标/);
+  const denied = await h.runCli(...wrong, ...repair, '--execute', '--confirm-exclusive', JSON.parse(pre.stdout).confirm_exclusive);
+  assert.equal(denied.code, 1);
+  assert.match(denied.stderr, /目标/);
+  mr.target_branch = h.gitlab.target_branch;
+  assert.equal((await h.runCli(...wrong, '--execute')).code, 1);
+  assert.equal(h.writes.length, before);
+  assert.deepEqual(h.mergeAttempts, []);
+
+  mr.target_branch = target;
+  // Crash after admission but before the run's first durable state. Both the
+  // original target and the authorization must survive a dispatcher replay.
+  const requestId = 'checked-parent';
+  await backend.updateHandoffRouting(2, { request_id: requestId });
+  hooks.interrupt = join(h.root, 'before-state.mjs');
+  await writeFile(hooks.interrupt, `
+    import { FileStateStore } from '${new URL('../dist/engine/store.js', import.meta.url).href}';
+    const save = FileStateStore.prototype.writeState;
+    FileStateStore.prototype.writeState = async function(id, state) {
+      if (id === ${JSON.stringify(requestId)}) process.exit(73);
+      return save.call(this, id, state);
+    };
+  `);
+  const interrupted = await request(requestId);
+  hooks.interrupt = '';
+  assert.equal(interrupted.code, 73, interrupted.stderr);
+  assert.equal(await store.readState(requestId), undefined);
+  const held = await backend.deliveryOwner('2');
+  assert.equal(held?.runId, requestId);
+  assert.equal(held?.externalTarget, target);
+  const prior = (await store.readArtifact(requestId, 'gitlab-handoff.json'))!;
+  assert.equal(JSON.parse(prior).current.routing.target_branch, target);
+  const noClaim = async (id: string, branch: string) => {
+    await backend.updateHandoffRouting(2, { request_id: id, target_branch: branch });
+    const n = h.writes.length;
+    const replay = await request(id);
+    assert.equal(replay.code, 1, replay.stdout);
+    assert.deepEqual(await backend.deliveryOwner('2'), held);
+    assert.equal(await store.readState(id), undefined);
+    assert.equal(h.writes.length, n);
+  };
+  mr.target_branch = h.gitlab.target_branch;
+  await noClaim(requestId, h.gitlab.target_branch);
+  await noClaim(requestId, target);
+  await noClaim('different-request', h.gitlab.target_branch);
+  assert.equal(await store.readArtifact(requestId, 'gitlab-handoff.json'), prior);
+  await rm(join(await store.artifactDirectory(requestId), 'gitlab-handoff.json'));
+  await noClaim('missing-handoff', h.gitlab.target_branch);
+  mr.target_branch = target;
+  await noClaim(requestId, target);
+  await store.writeArtifact(requestId, 'gitlab-handoff.json', prior);
+  const correct = await retest(requestId);
+  assert.equal((await h.runCli(...correct)).code, 1);
+  const preview = await h.runCli(...correct, ...repair);
+  assert.equal(preview.code, 0, preview.stderr);
+  const execute = [...correct, ...repair, '--execute', '--confirm-exclusive', JSON.parse(preview.stdout).confirm_exclusive];
+  const confirmed = await h.runCli(...execute);
+  assert.equal(confirmed.code, 0, confirmed.stderr);
+  assert.deepEqual(h.mergeAttempts.map(attempt => attempt.targetBranch), [target]);
+  assert.deepEqual(h.issues[1]!.labels, ['stage:repair-landed']);
+});
+
+test('resume confirms a ready-merge label applied before HTTP 503 without another PUT or duplicate PASS', async t => {
+  const h = await policyFixture(t, { hotfix: false });
+  await h.approve();
+  h.production.failAfterReadyMerge = true;
+  const initial = await h.runCli('gitlab', 'next', '--run');
+  assert.equal(initial.code, 1);
+  assert.match(initial.stderr, /HTTP 503/);
+  const owner = (await h.backend.deliveryOwner('1'))!, run = owner.runId;
+  const issue = h.issues[0]!, before = h.writes.length;
+  const reports = () => h.notes.filter(n => n.issueIid === 1 && n.body.includes('kind=passed'));
+  assert.deepEqual(issue.labels, ['stage:ready-merge']);
+  assert.equal(reports().length, 0);
+  const pending = await h.backend.publicationRecord(run);
+  assert.equal(pending?.current.stage, 'stage:in-test');
+  assert.equal(pending?.pending?.stage, 'stage:ready-merge');
+  const args = ['approve', '--merge', '--run', run];
+  assert.match((await h.runCli(...args)).stderr, /AW_PUBLICATION/);
+  for (const labels of [['stage:blocked'], ['stage:ready-merge', 'claimed:other']]) {
+    issue.labels = labels;
+    assert.equal((await h.runCli('resume', '--run', run)).code, 1);
+    assert.deepEqual(await h.backend.publicationRecord(run), pending);
+    assert.deepEqual(issue.labels, labels);
+  }
+  issue.labels = ['stage:ready-merge'];
+  const description = issue.description;
+  issue.description = description.replace('---\n', '---\nrequest_id: changed\n');
+  assert.equal((await h.runCli('resume', '--run', run)).code, 1);
+  issue.description = description;
+  await h.store.writeState(h.backend.deliveryKey('1'), { ...owner, runId: 'different-owner' });
+  assert.equal((await h.runCli('resume', '--run', run)).code, 1);
+  await h.store.writeState(h.backend.deliveryKey('1'), owner);
+  const mr = h.mrs[0]!, target = mr.target_branch;
+  mr.target_branch = 'feature/test3';
+  assert.equal((await h.runCli('resume', '--run', run)).code, 1);
+  mr.target_branch = target;
+  // Seeing a ready label alone cannot authorize a different pending write,
+  // or a transition that did not start with this dispatcher's sole claim.
+  const journal = 'gitlab-handoff.json', saved = (await h.store.readArtifact(run, journal))!;
+  for (const damaged of [
+    { ...pending, current: pending!.pending, pending: pending!.current },
+    { ...pending, current: { ...pending!.current, claims: [] } },
+  ]) {
+    const raw = JSON.stringify(damaged);
+    await h.store.writeArtifact(run, journal, raw);
+    assert.match((await h.runCli('resume', '--run', run)).stderr, /AW_PUBLICATION/);
+    assert.equal(await h.store.readArtifact(run, journal), raw);
+  }
+  await h.store.writeArtifact(run, journal, saved);
+  assert.deepEqual(await h.backend.publicationRecord(run), pending);
+  assert.equal(h.writes.length, before);
+
+  await h.deliver('resume', '--run', run);
+  assert.deepEqual(h.issues[0]!.labels, ['stage:ready-merge']);
+  assert.equal(reports().length, 1);
+  assert.equal(h.writes.slice(before).filter(path => path === 'issues/1').length, 0);
+  const preview = await h.runCli(...args);
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).merge_check, 'ready_to_merge');
+  assert.deepEqual(await h.backend.publicationRecord(run), { run, current: pending!.pending });
+  assert.equal(await h.store.readArtifact(run, publicationFile), 'null');
+  assert.equal(h.mergeAttempts.length, 0);
+  const merge = await h.runCli(...args, '--execute');
+  assert.equal(merge.code, 0, merge.stderr);
+  assert.equal(h.mergeAttempts.length, 1);
+  assert.equal(reports().length, 1);
+});
+
+test('an external stacked retest can reverify the same candidate after the authorized one-way retarget', async t => {
+  const h = await harness(t, { linked: {} });
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab);
+  const script = join(h.root, 'agent.mjs');
+  await writeFile(script, (await readFile(script, 'utf8')).replace("writeFileSync('src/app.txt', val);",
+    "writeFileSync('src/app.txt', 'ok ' + prompt.task.plan_key);"));
+  const tasks = ['ROOT', 'STACK'].map((plan_key, index) => ({
+    plan_key, depth: 'feature' as const, risks: [], depends_on: index ? ['ROOT'] : [],
+    write_paths: ['src/app.txt'], acceptance: [{ id: 'AC-1', description: 'Verify output', required: true }],
+  }));
+  await backend.syncPlanByKey({ designRef: 'design.md', specRevision: h.baseSha }, tasks);
+  const drained = await h.runCli('gitlab', 'next', '--run', '--drain');
+  assert.equal(drained.code, 0, drained.stderr);
+  const [parent, child] = JSON.parse(drained.stdout).runs;
+  const mr = h.mrs[1]!, target = h.mrs[0]!.source_branch;
+  assert.equal(mr.target_branch, target);
+  const candidate = (await new FileStateStore(h.repo).readState<DeliveryState>(child.runId))!.candidateSha;
+  const file = join(h.root, 'stack-request.json'), requestId = 'stack-retest';
+  await backend.updateHandoffRouting(2, { request_id: requestId });
+  await writeFile(file, JSON.stringify({ project: h.repo, issue: '2', candidate_sha: candidate,
+    spec_revision: h.baseSha, request_id: requestId, profile: 'qa' }));
+  const checked = await h.runCli('run', 'test', '--plan-key', 'STACK', '--request', file);
+  assert.equal(checked.code, 0, checked.stderr);
+  assert.equal((await backend.deliveryOwner('2'))?.externalTarget, target);
+  h.mrs[0]!.state = 'merged';
+  const first = await h.runCli('approve', '--merge', '--run', parent.runId);
+  assert.equal(first.code, 0, first.stderr);
+  const moved = await h.runCli('approve', '--merge', '--run', requestId);
+  assert.equal(moved.code, 0, moved.stderr);
+  assert.equal(mr.target_branch, h.gitlab.target_branch);
+  const next = await h.runCli('reverify', '--run', requestId);
+  assert.equal(next.code, 0, next.stderr || next.stdout);
+  const state = JSON.parse(next.stdout);
+  assert.equal(state.stage, 'AwaitingMerge');
+  assert.equal(state.candidateSha, candidate);
+  assert.equal((await backend.deliveryOwner('2'))?.externalTarget, h.gitlab.target_branch);
+  const args = ['approve', '--merge', '--run', state.runId];
+  mr.target_branch = target;
+  const writes = h.writes.length;
+  assert.equal((await h.runCli(...args, '--execute')).code, 1);
+  assert.equal(h.writes.length, writes);
+  assert.deepEqual(h.mergeAttempts, []);
+  mr.target_branch = h.gitlab.target_branch;
+  assert.equal((await h.runCli(...args)).code, 0);
 });

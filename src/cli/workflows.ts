@@ -634,6 +634,8 @@ export async function publishDelivery(
       await backend.setStage(item.id, stage, {
         claimHost: null, expectedPublication: expectedForStage, publicationRun,
       });
+    } else if (record?.pending) {
+      await backend.confirmPublishedStage(recovery.entry, record);
     }
     if (body) await backend.postReply(item.id, kind, body, undefined, recovery?.actor, recheck);
     const finish = async () => {

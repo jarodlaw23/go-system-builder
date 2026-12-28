@@ -259,8 +259,8 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         saved.recipe.targetBranch ?? route?.target_branch;
       if (mr && (!finalTarget || !mr.targetBranch)) throw new Error('Missing GitLab MR target branch');
       const owner = gitlab && entry ? await gitlab.deliveryOwner(entry.id) : undefined;
-      // External QA binds the MR as tested, independently of a recipe's default target.
-      const originalTarget = owner?.externalTarget ?? saved.recipe.targetBranch ?? route?.target_branch;
+      // Testing a different destination never grants permission to merge there.
+      const originalTarget = saved.recipe.targetBranch ?? route?.target_branch;
       if (gitlab && entry) {
         if ((saved.recipe.gitlabIssue && saved.recipe.gitlabIssue !== entry.id) ||
             (owner && owner.runId !== runId) || (route?.request_id &&
@@ -268,6 +268,13 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         if (originalTarget !== finalTarget && (!originalTarget || !entry.task.depends_on.length ||
             !(await gitlab.assertDependenciesMerged(planKey)).includes(originalTarget))) {
           throw new Error('The GitLab MR does not target the intended branch. For a linked repair use --repair-of PARENT.');
+        }
+        // Only a verified stack above may advance from the parent to the final
+        // branch. A test of the final target cannot authorize moving back.
+        const tested = owner?.externalTarget;
+        if (tested !== undefined && ((tested !== originalTarget && tested !== finalTarget) ||
+            (mr?.targetBranch !== tested && mr?.targetBranch !== finalTarget))) {
+          throw new Error('The GitLab MR target does not match the authorized and tested destination.');
         }
       }
       if ((route?.work_branch && saved.recipe.workBranch && route.work_branch !== saved.recipe.workBranch) ||

@@ -490,6 +490,7 @@ export async function reserveReverify(repo: string, original: OriginalRun, nextR
           if (raw) {
             const saved = JSON.parse(raw);
             if (saved.planKey !== planKey || saved.candidateSha !== candidateSha || saved.reverifyFromRunId !== runId ||
+                (saved.specRevision !== undefined && saved.specRevision !== state.specRevision) ||
                 !Number.isSafeInteger(saved.reverifyDepth) || !Number.isSafeInteger(saved.reverifyAttempts) ||
                 saved.reverifyAttempts < 1 || (!force && saved.reverifyAttempts > limit) ||
                 (saved.reviewId && saved.reviewId !== state.reviewPending?.last?.review_id)) throw new Error('Invalid linked QA reservation');
@@ -507,7 +508,8 @@ export async function reserveReverify(repo: string, original: OriginalRun, nextR
           reverifyAttempts: budget.usedAttempts + 1 };
         await lease.fenced(async () => {
           await store.writeArtifact(nextRunId, 'reverify-reservation.json',
-            JSON.stringify({ planKey, candidateSha, ...attempt, reviewId: state.reviewPending?.last?.review_id }));
+            JSON.stringify({ planKey, candidateSha, specRevision: state.specRevision, ...attempt,
+              reviewId: state.reviewPending?.last?.review_id }));
           let children: string[] = [];
           try {
             const parsed = JSON.parse(await store.readArtifact(runId, 'reverify-children.json') ?? '[]');

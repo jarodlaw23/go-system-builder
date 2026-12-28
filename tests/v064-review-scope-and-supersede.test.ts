@@ -517,3 +517,151 @@ test('revised design after promoted reverify keeps the old handoff sealed and st
   assert.equal(replay.code, 1);
   assert.match(replay.stderr, /交接给复验运行/);
 });
+
+test('revised design seals outgoing reverify children before resetting the repair budget', async t => {
+  const f = await localFixture(t, { qaMode: 'always-fail' });
+  const { countReverifyAttempts } = await import('../dist/engine/run-observability.js');
+  const agent = join(f.root, 'agent.mjs');
+  const script = await readFile(agent, 'utf8');
+  const blocked = script.replace("status: shouldFail ? 'failed' : 'passed'", "status: 'blocked'")
+    .replace("failure_kind: 'product_defect'", "failure_kind: 'quota'")
+    .replace("status: shouldFail ? 'failed' : 'passed'", "status: 'passed'");
+  const approve = async (specRevision: string) => {
+    const path = join(f.repo, '.workflow', 'design.json');
+    const design = JSON.parse(await readFile(path, 'utf8'));
+    await writeFile(path, JSON.stringify({ ...design, approval: { ...design.approval, specRevision } }));
+    const approved = await f.run('approve');
+    assert.equal(approved.code, 0, approved.stderr);
+  };
+  const revise = async (version: number) => {
+    await writeFile(join(f.repo, 'design.md'), '# Receipt version ' + version + '\n');
+    await git(f.repo, ['add', 'design.md']);
+    await git(f.repo, [...gitAuthor, 'commit', '-qm', 'Update receipt requirements']);
+    await approve(await headSha(f.repo));
+  };
+
+  await writeFile(agent, blocked);
+  const root = JSON.parse((await f.run('run', 'delivery')).stdout);
+  const { runId } = root;
+  assert.equal(root.stage, 'Paused');
+  assert.equal(root.qa, 'blocked');
+  await writeFile(agent, script.replace('always-fail', 'first-fail-then-pass'));
+  const child = JSON.parse((await f.run('reverify', '--run', runId)).stdout);
+  assert.equal(child.stage, 'AwaitingMerge');
+  assert.equal(child.qa, 'passed');
+  assert.deepEqual((await repairHistory(f.store, runId)).children, [child.runId]);
+
+  // Local reserveReverify has charged the attempt, but start() never ran.
+  const unstarted = 'unstarted';
+  const reservation = { planKey, candidateSha: root.candidateSha, reverifyFromRunId: runId,
+    reverifyDepth: 1, reverifyAttempts: 2 };
+  await f.store.writeArtifact(unstarted, 'reverify-reservation.json', JSON.stringify(reservation));
+  await f.store.writeArtifact(runId, 'reverify-children.json', JSON.stringify([child.runId, unstarted]));
+  const conflict = script.replace("failure_kind: 'product_defect'", "failure_kind: 'design_defect'");
+  await writeFile(agent, conflict);
+  const paused = JSON.parse((await f.run('resume', '--run', runId)).stdout);
+  assert.equal(paused.stage, 'PausedDesign');
+  await revise(2);
+  await writeFile(agent, script);
+  await f.store.writeArtifact(unstarted, 'reverify-reservation.json', JSON.stringify({ ...reservation, candidateSha: f.baseSha }));
+  assert.match((await f.run('resume', '--run', runId)).stderr, /AW_REPAIR_HISTORY/);
+  assert.deepEqual(await f.store.readState(runId), paused);
+  await f.store.writeArtifact(unstarted, 'reverify-reservation.json', JSON.stringify(reservation));
+  const resumed = await f.run('resume', '--run', runId);
+  assert.ok(resumed.stdout, resumed.stderr);
+  const fresh = JSON.parse(resumed.stdout);
+  assert.ok(fresh.reviewPending, fresh.reason);
+  assert.equal(fresh.specRevision, await headSha(f.repo));
+  const current = await repairHistory(f.store, runId);
+  assert.deepEqual(current.children, []);
+  assert.deepEqual(current.pending, []);
+  assert.deepEqual(fresh.archivedDesigns[0].reservations, [unstarted]);
+  assert.equal((await countReverifyAttempts(f.store, planKey, root.candidateSha)).usedAttempts, 2);
+  assert.equal(current.passed, undefined);
+  const review = await submitReview(f, runId, 'fix');
+  assert.equal(review.preview.productFixes, 0);
+  assert.equal(review.response.code, 0, review.response.stderr);
+  assert.equal((await repairHistory(f.store, runId)).total.productFixes, 1);
+  assert.deepEqual(await f.store.readState(child.runId), child);
+
+  // A new child under the revised approval must still inherit the charge.
+  await writeFile(agent, blocked);
+  const retried = JSON.parse((await f.run('resume', '--run', runId)).stdout);
+  assert.equal(retried.qa, 'blocked');
+  await writeFile(agent, script);
+  const second = JSON.parse((await f.run('reverify', '--run', runId)).stdout);
+  assert.ok(second.reviewPending, second.reason);
+  const priorReview = await f.run('review-qa', '--run', second.runId);
+  assert.equal(priorReview.code, 0, priorReview.stderr);
+  assert.equal(JSON.parse(priorReview.stdout).productFixes, 1);
+  assert.deepEqual((await repairHistory(f.store, runId)).children, [second.runId]);
+
+  await writeFile(agent, conflict);
+  const again = JSON.parse((await f.run('resume', '--run', runId)).stdout);
+  assert.equal(again.stage, 'PausedDesign');
+  await git(f.repo, ['switch', '--detach', f.baseSha]);
+  await approve(f.baseSha);
+  assert.match((await f.run('resume', '--run', runId)).stderr, /AW_REPAIR_HISTORY/);
+  assert.deepEqual(await f.store.readState(runId), again);
+  await git(f.repo, ['switch', 'main']);
+  await revise(3);
+
+  // Damage in either generation must not be hidden by a different revision.
+  await f.store.writeArtifact(child.runId, 'state.json', '{');
+  assert.match((await f.run('resume', '--run', runId)).stderr, /AW_REPAIR_HISTORY/);
+  assert.deepEqual(await f.store.readState(runId), again);
+  await f.store.writeState(child.runId, child);
+  await writeFile(agent, script);
+  const third = await f.run('resume', '--run', runId);
+  assert.ok(third.stdout, third.stderr);
+  const active = JSON.parse(third.stdout);
+  assert.ok(active.reviewPending, active.reason);
+  assert.deepEqual(active.archivedDesigns.map(v => [v.oldSpecRevision, v.children, v.productFixes]),
+    [[f.baseSha, [child.runId], 0], [fresh.specRevision, [second.runId], 1]]);
+  const old = await f.run('review-qa', '--run', second.runId);
+  assert.equal(old.code, 1);
+  assert.match(old.stderr, /AW_REPAIR_HISTORY/);
+  assert.deepEqual(await f.store.readState(second.runId), second);
+  assert.equal((await repairHistory(f.store, runId)).total.productFixes, 0);
+  const latest = await submitReview(f, runId, 'fix');
+  assert.equal(latest.preview.productFixes, 0);
+  assert.equal(latest.response.code, 0, latest.response.stderr);
+  await f.store.writeArtifact(unstarted, 'events.jsonl', '{}\n');
+  await assert.rejects(repairHistory(f.store, runId), /AW_REPAIR_HISTORY/);
+  await rm(join(await f.store.artifactDirectory(unstarted), 'events.jsonl'));
+  await f.store.writeState(second.runId, { ...second, specRevision: active.specRevision });
+  await assert.rejects(repairHistory(f.store, runId), /AW_REPAIR_HISTORY/);
+});
+
+test('a promoted child with its own old reverify keeps both handoffs charged once', async t => {
+  const repo = await mkdtemp(join(tmpdir(), 'v064-archived-'));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  const store = new FileStateStore(repo);
+  const old = '1'.repeat(40), revised = '2'.repeat(40), candidateSha = '3'.repeat(40);
+  const save = async (runId: string, specRevision: string, fields: Partial<DeliveryState>) => {
+    await store.writeState(runId, { runId, candidateSha, specRevision, stage: 'Paused',
+      productFixes: 0, testFixes: 0, selfFixes: 0, ...fields });
+    await store.writeArtifact(runId, 'delivery-input.json', JSON.stringify({ task: { plan_key: planKey },
+      approval: { specRevision }, reverifyFromRunId: fields.reverifyFromRunId }));
+    await store.writeArtifact(runId, 'local-recipe.json', JSON.stringify({ recipe: { planKey, baseSha: specRevision } }));
+  };
+  await save('root', old, { stage: 'PausedDesign', productFixes: 1 });
+  const prior = { oldSpecRevision: old, oldCandidateSha: candidateSha, productFixes: 1, testFixes: 0, selfFixes: 0 };
+  await save('promoted', revised, { history: ['PausedDesign', 'ReadyForDev', 'Paused'],
+    archivedReverify: { ...prior, reverifyFromRunId: 'root' },
+    archivedDesigns: [{ ...prior, newBaseSha: revised, children: ['old-child'] }] });
+  await save('old-child', old, { reverifyFromRunId: 'promoted', selfFixes: 1 });
+  await save('new-child', revised, { reverifyFromRunId: 'promoted', testFixes: 1 });
+  await store.writeArtifact('promoted', 'reverify-children.json', '["old-child","new-child","old-child"]');
+  const before = await repairHistory(store, 'root');
+  assert.deepEqual(before.children, ['promoted']);
+  assert.deepEqual(before.total, { productFixes: 2, testFixes: 0, selfFixes: 1 });
+  const after = await repairHistory(store, 'promoted');
+  assert.deepEqual(after.children, ['new-child']);
+  assert.deepEqual(after.total, { productFixes: 0, testFixes: 1, selfFixes: 0 });
+  await assert.rejects(repairHistory(store, 'root', revised), /AW_REPAIR_HISTORY/);
+  await assert.rejects(repairHistory(store, 'old-child'), /AW_REPAIR_HISTORY/);
+  await save('unsealed', old, { reverifyFromRunId: 'promoted' });
+  await assert.rejects(repairHistory(store, 'promoted'), /AW_REPAIR_HISTORY/);
+  await assert.rejects(repairHistory(store, 'root'), /AW_REPAIR_HISTORY/);
+});

@@ -72,6 +72,10 @@ async function binding(repo: string, backend: GitLabTaskBackend, run: Original, 
         : item.stage === 'stage:ready-merge' && route.passed_qa_sha === state.candidateSha),
       '仅可返修当前独立 QA 已通过、等待合并的根开发单。');
   } else if (child) {
+    const owner = await backend.deliveryOwner(issue);
+    requireMatch(owner?.runId === state.runId && (owner.externalTarget === undefined || owner.externalTarget === target),
+      '关联修复的 QA 归属或实测目标与直接父分支不符。');
+    if (item.stage === 'stage:ready-merge') await backend.checkMergePublication(item, owner);
     requireMatch(item.task.depth === 'bug_fix' && !item.task.depends_on.length &&
       (item.stage === 'stage:ready-merge' || (landed && item.stage === 'stage:repair-landed')) &&
       (state.stage === 'AwaitingMerge' || (landed && state.stage === 'Done')) &&
@@ -304,7 +308,8 @@ export async function linkedRepair(opts: Options, parentId: string, childId: str
     if (!current.journal) {
       await write();
       await check();
-      await backend.mergeMergeRequest(pair.child.mr, { expectedHeadSha: pair.child.candidate });
+      await backend.mergeMergeRequest(pair.child.mr, { expectedHeadSha: pair.child.candidate,
+        expectedSource: pair.child.source, expectedTarget: pair.child.target });
       landing = await remote(backend, pair, true);
     }
     requireMatch(landing, '已登记合并意图但结果未确认。请核对 GitLab，禁止重复发送合并。');
