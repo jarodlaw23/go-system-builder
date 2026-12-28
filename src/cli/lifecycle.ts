@@ -1,4 +1,4 @@
-import { requirePublished } from '../engine/publication.js';
+import { pendingPublication, requirePublished } from '../engine/publication.js';
 import { createIntent } from './production.js';
 import { recoverQaPublication } from './qa-publication.js';
 import { randomUUID } from 'node:crypto';
@@ -172,7 +172,13 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       ...(state.paused_from_stage ? [`- Paused from: ${state.paused_from_stage} (${state.pause_reason})`] : []), ...sessionSummary(state), ''].join('\n'));
   };
   if (command === 'status') {
-    console.log(values.summary ? formatRunSummary(await readRunObservability(repo, store, runId)) : JSON.stringify(await read(), null, 2));
+    if (values.summary) {
+      const summary = await readRunObservability(repo, store, runId);
+      console.log(formatRunSummary(summary));
+      if ((summary.stage === 'AwaitingMerge' || summary.stage === 'Paused') && await pendingPublication(store, runId) !== undefined) {
+        console.log('GitLab 交接待补发，请使用 resume 补齐原 QA 报告。');
+      }
+    } else console.log(JSON.stringify(await read(), null, 2));
     return 0;
   }
   if (command === 'pause') {
@@ -252,12 +258,13 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
       const finalTarget = config.gitlab?.target_branch ?? saved.recipe.finalTargetBranch ?? route?.final_target_branch ??
         saved.recipe.targetBranch ?? route?.target_branch;
       if (mr && (!finalTarget || !mr.targetBranch)) throw new Error('Missing GitLab MR target branch');
+      const owner = gitlab && entry ? await gitlab.deliveryOwner(entry.id) : undefined;
+      // External QA binds the MR as tested, independently of a recipe's default target.
+      const originalTarget = owner?.externalTarget ?? saved.recipe.targetBranch ?? route?.target_branch;
       if (gitlab && entry) {
-        const owner = await gitlab.deliveryOwner(entry.id);
         if ((saved.recipe.gitlabIssue && saved.recipe.gitlabIssue !== entry.id) ||
             (owner && owner.runId !== runId) || (route?.request_id &&
             ![runId, state.requestId, state.retryFromRequestId].includes(route.request_id))) throw new Error('Superseded GitLab QA owner or request');
-        const originalTarget = saved.recipe.targetBranch ?? route?.target_branch;
         if (originalTarget !== finalTarget && (!originalTarget || !entry.task.depends_on.length ||
             !(await gitlab.assertDependenciesMerged(planKey)).includes(originalTarget))) {
           throw new Error('The GitLab MR does not target the intended branch. For a linked repair use --repair-of PARENT.');
@@ -320,7 +327,7 @@ export async function lifecycle(command: string, argv: string[]): Promise<number
         await gitlab.assertReady(planKey);
         const wrongTarget = mr.targetBranch !== finalTarget;
         if (wrongTarget && !(mr.state === 'opened' && config.gitlab?.stack_on_ready_merge !== false &&
-            mr.targetBranch && mr.targetBranch === saved.recipe.targetBranch && parents.includes(mr.targetBranch))) {
+            mr.targetBranch && mr.targetBranch === originalTarget && parents.includes(mr.targetBranch))) {
           throw new Error('The GitLab MR does not target the intended branch');
         }
         if (mr.state !== 'merged') {

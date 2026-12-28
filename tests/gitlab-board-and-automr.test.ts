@@ -13,6 +13,7 @@ import yaml from 'yaml';
 import { gitlabCli } from '../dist/cli/gitlab.js';
 import { publishDelivery } from '../dist/cli/workflows.js';
 import { deliveryClientId } from '../dist/engine/runner-delivery.js';
+import { publicationFile, publicationKey } from '../dist/engine/publication.js';
 import { FileStateStore } from '../dist/engine/store.js';
 import { deriveDeliveryRecipe } from '../dist/cli/workflows.js';
 import type { DeliveryState } from '../dist/engine/runner-delivery.js';
@@ -1408,6 +1409,18 @@ test('bound QA requests reject foreign delivery and dispatch before claiming and
   assert.equal(JSON.parse(testRun.stdout).state, 'consumed');
   assert.equal((await backend.deliveryOwner('1'))?.runId, requestId);
   assert.ok(h.issues[0]!.labels.includes('stage:ready-merge'));
+  const issued = await backend.deliveryOwner('1');
+  const writes = h.writes.length;
+  h.mrs[0]!.target_branch = h.gitlab.target_branch;
+  for (const flags of [[], ['--execute']]) {
+    const changed = await h.runCli('approve', '--merge', '--run', requestId, ...flags);
+    assert.equal(changed.code, 1, changed.stdout);
+    assert.match(changed.stderr, /target/);
+  }
+  assert.equal(h.writes.length, writes);
+  assert.deepEqual(h.mergeAttempts, []);
+  assert.deepEqual(await backend.deliveryOwner('1'), issued);
+  h.mrs[0]!.target_branch = 'main';
   await backend.updateHandoffRouting(1, { request_id: 'retest' });
   await assert.rejects(backend.withDeliveryLease(recipe, 'other', false, async () => {}, request), /Stale GitLab test request/);
   await backend.withDeliveryLease(recipe, 'retest', false, async () => {}, { ...request, request_id: 'retest' });
@@ -1944,6 +1957,27 @@ async function mergedRepairRoot(h: Awaited<ReturnType<typeof harness>>, root: De
   return { evidence, closeRoot, repair, check };
 }
 
+async function assertUnpublishedSuccessor(h: Awaited<ReturnType<typeof harness>>, next: DeliveryState, command: string[]) {
+  const store = new FileStateStore(h.repo);
+  const seal = await store.readArtifact(next.runId, 'result-seal.json');
+  assert.ok(seal);
+  const done = await store.readArtifact(next.runId, publicationFile);
+  assert.equal(done, 'null');
+  const writes = h.writes.length;
+  const pending = publicationKey(next, seal);
+  await store.writeArtifact(next.runId, publicationFile, pending);
+  const retry = await h.runCli(...command);
+  assert.equal(retry.code, 1, retry.stdout);
+  assert.match(retry.stderr, /AW_PUBLICATION/);
+  assert.ok(retry.stderr.includes(next.runId));
+  const summary = await h.runCli('status', '--run', next.runId, '--summary');
+  assert.equal(summary.code, 0, summary.stderr);
+  assert.match(summary.stdout, /待补发/);
+  assert.equal(h.writes.length, writes);
+  assert.equal(await store.readArtifact(next.runId, publicationFile), pending);
+  await store.writeArtifact(next.runId, publicationFile, done);
+}
+
 test('linked repair merges only into its direct parent, then verifies each new head on the original MR', async t => {
   const linked = { protect: false, mergeCommit: false, wrongProject: false, uncertain: false, interrupt: '' };
   const h = await harness(t, { linked, postMergeStage: 'stage:verify-staging' });
@@ -2035,6 +2069,7 @@ test('linked repair merges only into its direct parent, then verifies each new h
     assert.ok(telemetry.checks.some((r: {stage: string}) => r.stage === 'ReadyForTest'));
     assert.ok(telemetry.stages.some((r: {stage: string}) => r.stage === 'test'));
     const n = h.writes.length;
+    if (child === leaf) await assertUnpublishedSuccessor(h, fresh, cmd);
     assert.equal(JSON.parse((await h.runCli(...cmd)).stdout).runId, fresh.runId);
     assert.equal(h.writes.length, n);
     return fresh;
@@ -2285,6 +2320,7 @@ for (const adopted of [false, true]) test(
   assert.deepEqual(updated?.task.acceptance?.map(ac => ac.id), ['AC-1','AC-2']);
   assert.deepEqual(updated?.task.forbidden_paths, ['deploy/']);
   assert.deepEqual(updated?.task.write_paths, ['src/app.txt','src/extra.txt']);
+  if (!adopted) await assertUnpublishedSuccessor(h, next, args);
   const already = await h.runCli(...args,'--confirm-rework',confirm);
   assert.equal(JSON.parse(already.stdout).runId,next.runId);
   assert.equal(JSON.parse(already.stdout).already_started,true);
@@ -3556,6 +3592,17 @@ test('v0.6.4: GitLab recheck confirming defect re-enters review-qa on the new ru
     scope: 'Fix src/app.txt output', evidence: 'Confirmed by second QA', reason: 'Required by AC-1',
     write_paths: ['src/app.txt'],
   }));
+  const issue = h.issues[0]!, description = issue.description;
+  assert.equal(parseIssueHandoffHeader(description)?.request_id, r2.requestId);
+  issue.description = description.replace(/^request_id: .*\n/m, '');
+  assert.equal(parseIssueHandoffHeader(issue.description)?.request_id, undefined);
+  const writes = h.writes.length;
+  for (const args of [['--request', fixFile], []]) {
+    assert.equal((await h.runCli('review-qa', '--run', r2.runId, ...args)).code, 1);
+    assert.deepEqual(await h.store.readState(r2.runId), r2);
+    assert.equal(h.writes.length, writes);
+  }
+  issue.description = description;
   assert.equal((await h.runCli('review-qa', '--run', r2.runId, '--request', fixFile)).code, 0);
 
   const repaired = await h.deliver('resume', '--run', r2.runId);
@@ -3653,6 +3700,17 @@ test('v0.6.4: linked repair retains child dynamic build_checks and reconciles un
   assert.equal(reconciled.code, 0, reconciled.stderr);
   assert.equal(h.mergeAttempts.length, 1);
   assert.equal((await store.readState<DeliveryState>(first.runId))?.stage, 'Done');
+
+  const labels = h.issues[0]!.labels, owner = await backend.deliveryOwner('1'), writes = h.writes.length;
+  assert.deepEqual(labels, ['stage:rework']);
+  h.issues[0]!.labels = ['stage:blocked'];
+  const blocked = await h.runCli('reverify', '--run', parent.runId, '--after-repair', first.runId);
+  assert.equal(blocked.code, 1);
+  assert.equal(h.writes.length, writes);
+  assert.deepEqual(h.issues[0]!.labels, ['stage:blocked']);
+  assert.deepEqual(await backend.deliveryOwner('1'), owner);
+  assert.equal(JSON.parse((await store.readArtifact(first.runId, 'linked-repair.json'))!).next, undefined);
+  h.issues[0]!.labels = labels;
 
   // Reverify after repair retains child's dynamically triggered 'releaseaudit' and fails closed on local exit 1
   const verifyParent = await h.runCli('reverify', '--run', parent.runId, '--after-repair', first.runId);
@@ -3848,4 +3906,60 @@ test('web acceptance metadata does not authorize editing a same-ID checklist out
   const expected = issue.description.replace('[ ] AC-1 受管', '[x] AC-1 受管');
   await backend.updateHandoffRouting(1, {}, { passedAcceptanceIds: ['AC-1', 'AC-2'] });
   assert.equal(issue.description, expected);
+});
+
+test('web acceptance excludes fenced examples and stops at an indented Markdown heading', async t => {
+  const h = await harness(t);
+  const backend = new GitLabTaskBackend(h.repo, h.gitlab, [fixtureGitLabUser]);
+  const fm = { plan_key: 'web', design_ref: 'design.md', spec_revision: h.baseSha,
+    depth: 'feature', risks: [], depends_on: [], write_paths: ['src/app.txt'],
+    acceptance: [{ id: 'AC-1', description: 'Check output', required: true }] };
+  const lines = [
+    '## 任务目标', 'Check output', '  ````md', '## 验收条件', '- [ ] AC-1 示例', '```', '- [ ] AC-1 示例续', '  ````',
+    '## 验收条件', '- [ ] AC-1 受管', '~~~', '- [ ] AC-1 示例', '## 这是代码', '~~~',
+    '  ## 人工', '- [ ] AC-1 人工复查', '- [x] AC-2 备份',
+  ];
+  const tail = lines.join('\r\n');
+  const issue = { iid: 1, title: 'Web task', description: '---\n' + yaml.stringify(fm) + '---\n' + tail,
+    labels: ['stage:ready-dev'], state: 'opened', author: { username: fixtureGitLabUser },
+    updated_at: '2026-12-09T07:00:00.000Z', web_url: '' };
+  h.issues.push(issue);
+  await backend.updateHandoffRouting(1, { passed_qa_sha: h.baseSha }, { passedAcceptanceIds: ['AC-1'] });
+  assert.equal(issue.description.split('---\n').at(-1), tail.replace('[ ] AC-1 受管', '[x] AC-1 受管'));
+  assert.deepEqual((await backend.getEntry('web'))!.task.acceptance, fm.acceptance);
+});
+
+test('legacy Testing interrupted before a report cannot reverify once its own claim is lost', async t => {
+  const linked = { interrupt: '' };
+  const h = await harness(t, { linked });
+  const backend = await prepareBoardCandidate(h, true);
+  const store = new FileStateStore(h.repo);
+  linked.interrupt = join(h.root, 'interrupt-qa.mjs');
+  await writeFile(linked.interrupt, `
+    import { FileStateStore } from '${new URL('../dist/engine/store.js', import.meta.url).href}';
+    const save = FileStateStore.prototype.writeArtifact;
+    FileStateStore.prototype.writeArtifact = async function(id, name, text) {
+      await save.call(this, id, name, text);
+      if (name === 'gitlab-handoff.json' && JSON.parse(text).current.stage === 'stage:in-test') process.exit(76);
+    };
+  `);
+  const interrupted = await h.runCli('run', 'delivery', '--plan-key', 'handoff');
+  assert.equal(interrupted.code, 76, interrupted.stderr);
+  linked.interrupt = '';
+  const { runId } = (await backend.deliveryOwner('1'))!;
+  assert.equal((await store.readState<DeliveryState>(runId))?.stage, 'Testing');
+  await store.writeState(backend.deliveryKey('1'), { runId });
+  await rm(join(await store.artifactDirectory(runId), 'gitlab-handoff.json'));
+  const issue = h.issues[0]!, previous = issue.labels, before = h.writes.length;
+  assert.deepEqual([...previous].sort(), ['claimed:mac', 'stage:in-test']);
+  issue.labels = ['stage:in-test'];
+  const retry = await h.runCli('reverify', '--run', runId);
+  assert.equal(retry.code, 1, retry.stdout);
+  assert.match(retry.stderr, /AW_PUBLICATION/);
+  assert.equal(h.writes.length, before);
+  assert.deepEqual(await backend.deliveryOwner('1'), { runId });
+  issue.labels = previous;
+  const recovered = await h.runCli('reverify', '--run', runId);
+  assert.equal(recovered.code, 0, recovered.stderr || recovered.stdout);
+  assert.equal(JSON.parse(recovered.stdout).stage, 'AwaitingMerge');
 });

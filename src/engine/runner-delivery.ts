@@ -13,7 +13,7 @@ import {
   handoffGate, isTest, mergeHeadGate, relativePath, selfCheckGate, testRepairPaths, under,
 } from './gates.js';
 import { publicationFile, publicationKey } from './publication.js';
-import { repairHistory, repairLeaseKey } from './repair-history.js';
+import { readPromotedReverify, repairHistory, repairLeaseKey } from './repair-history.js';
 import { editScope, restoreRepairScope } from './repair-scope.js';
 import { quickDecision } from './quick-fix.js';
 import type { DeliveryPolicy } from '../config/loader.js';
@@ -116,6 +116,10 @@ export interface DeliveryState extends ReverifyLineage {
   reviewPending?: { report: string; last?: QaReview };
   reviewedFix?: { report: string; approval: QaReview };
   promotionReviewId?: string;
+  archivedReverify?: {
+    reverifyFromRunId: string; oldSpecRevision: string; oldCandidateSha: string;
+    productFixes: number; testFixes: number; selfFixes: number;
+  };
   reworkPriorFixes?: DeliveryInput['lineageFixes'];
   activeReviewId?: string;
   activeReviewScope?: { write_paths?: string[]; exclude_paths?: string[] };
@@ -170,6 +174,7 @@ export async function assertPassingDeliveryEvidence(
 }
 
 class ReportInterrupted extends Error {}
+class RepairCheckpointInterrupted extends Error {}
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
 export function deliveryClientId(requestId: string, stage: string, command: string): string {
@@ -592,7 +597,9 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
   if (Boolean(previous) !== Boolean(resume)) throw new Error('Run existence does not match resume request');
   const evidenceRoot = await store.artifactDirectory(runId);
   const qaId = `qa-${digest(runId).slice(0, 32)}`;
-  const lineage: ReverifyLineage = {
+  const revisedDesign = previous?.stage === 'PausedDesign' && resume === 'ReadyForDev';
+  if (revisedDesign) input = { ...input, lineageFixes: undefined };
+  const lineage: ReverifyLineage = revisedDesign ? {} : {
     reverifyFromRunId: input.reverifyFromRunId ?? previous?.reverifyFromRunId,
     reverifyDepth: input.reverifyDepth ?? previous?.reverifyDepth,
     reverifyAttempts: input.reverifyAttempts ?? previous?.reverifyAttempts,
@@ -652,6 +659,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     const charging = (state.stage === 'Testing' || state.stage === 'ReadyForTest') &&
       (stage === 'FixingProduct' || stage === 'FixingTest') || state.stage === 'SelfChecking' && stage === 'Developing';
     if (input.recipe && (charging || rework)) {
+      const before = state;
       return withLease(repo, repairLeaseKey(task.plan_key, approval.specRevision), async charge => {
         // Persist the increment under the same lease as the history read.
         if (rework && input.recipe && 'reworkOrigin' in input.recipe && typeof input.recipe.reworkOrigin === 'string') {
@@ -661,6 +669,12 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         }
         const { lineageFixes } = await repairHistory(store, runId);
         return persistStage(stage, options, lineageFixes, charge);
+      }).catch(cause => {
+        // The state rename or lease release may have failed after transition.
+        // Never persist this tentative charge in an unlocked pause write.
+        if (state !== before) throw new RepairCheckpointInterrupted(
+          '[AW_REPAIR_CHECKPOINT] 返修状态写入中断，请核对已保存阶段后续跑。', { cause });
+        throw cause;
       });
     }
     return persistStage(stage, options, input.lineageFixes);
@@ -724,7 +738,6 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     if (!isSha(input.candidateSha)) throw new Error('Submit requires a full candidate SHA');
     if (input.candidateSha === previous.candidateSha) throw new Error('Submit requires a new candidate SHA');
   }
-  const revisedDesign = previous?.stage === 'PausedDesign' && resume === 'ReadyForDev';
   const redlineResume = previous?.stage === 'PausedRedline' && resume === 'StaticGating' && input.candidateSha === undefined;
   const reuseDraft = Boolean(previous?.worktreePreserved && input.candidateSha === undefined && !revisedDesign);
   let designResume = resume === 'ReadyForDev' || resume === 'Developing'
@@ -759,6 +772,9 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
         };
       }
       designResume = { ...designResume, newBaseSha: base, status: undefined };
+      if (previous.reverifyFromRunId && (input.reverify || !await readPromotedReverify(repo, store, previous))) {
+        throw new Error('[AW_REPAIR_HISTORY] 无法核实原复验返修授权，请核对审批和交接。');
+      }
     }
     if (designResume?.newBaseSha !== base) designResume = undefined;
     const unchanged = sameManifest(old, manifest);
@@ -790,6 +806,18 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
       delete state.activeReviewId;
       approvalReview = undefined;
       await artifact('design-resume.json', JSON.stringify(designResume));
+      if (state.reverifyFromRunId && designResume) {
+        // Only a committed promotion can enter development on a new approval.
+        // Archive the version and its local charges in the same state rename
+        // which resets the counters. The original reservation remains intact.
+        const { reverifyFromRunId, productFixes, testFixes, selfFixes } = state;
+        const { oldSpecRevision, oldCandidateSha } = designResume;
+        state.archivedReverify = { reverifyFromRunId, oldSpecRevision, oldCandidateSha, productFixes, testFixes, selfFixes };
+        delete state.reverifyFromRunId;
+        delete state.reverifyDepth;
+        delete state.reverifyAttempts;
+        delete state.promotionReviewId;
+      }
       await persistManifest();
     }
     state.exitCode = 0;
@@ -839,7 +867,7 @@ async function deliver(input: DeliveryInput & { runId: string }, actions: Delive
     if (input.overrideSnapshot) await artifact('override.json', JSON.stringify(input.overrideSnapshot, null, 2) + '\n');
   }
   const pause = async (error: unknown, qa: 'blocked' | 'inconclusive' = 'blocked') => {
-    if (!isPauseSource(state.stage)) throw error;
+    if (error instanceof RepairCheckpointInterrupted || !isPauseSource(state.stage)) throw error;
     state.reason = safeLine(error instanceof Error ? error.message : String(error));
     state.pausedFrom = state.stage;
     state.qa = qa;

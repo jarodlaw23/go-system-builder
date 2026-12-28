@@ -9,13 +9,13 @@ import { validateBuildChecks } from '../contracts/validator.js';
 import { validateRecipeTargetCommands } from '../engine/recipe-checks.js';
 import { checkProductionTargets } from './production.js';
 import { requirePublished } from '../engine/publication.js';
-import { repairHistory } from '../engine/repair-history.js';
+import { readPromotedReverify, repairHistory } from '../engine/repair-history.js';
 import { handoffGate } from '../engine/gates.js';
 import { assertDispatcherHost, errorCode, isSafeId, readLeaseOwner, withLease } from '../engine/lease.js';
 import { candidateChecks, checkRepairEvidence, matchedBuildChecks, verifySealedPass, type DeliveryInput, type DeliveryState } from '../engine/runner-delivery.js';
 import { countReverifyAttempts, resolveReverifyDepth } from '../engine/run-observability.js';
 import { assertNoPremerge, FileStateStore } from '../engine/store.js';
-import { assertCleanCandidate, assertDescendant, git, gitDiffEntries, isSha, resolveCommit } from '../integrations/git.js';
+import { assertCleanCandidate, git, gitDiffEntries, isSha, resolveCommit } from '../integrations/git.js';
 import { GitLabTaskBackend } from '../integrations/gitlab.js';
 import { assertIsolatedWorktree } from '../integrations/worktree.js';
 import { readJournal } from './repair-journal.js';
@@ -207,32 +207,7 @@ export async function requireRepairHandoff(repo: string, original: OriginalRun) 
   return readCandidateHandoff(repo, original, raw, manifest);
 }
 
-export async function readPromotedReverify(
-  repo: string,
-  store: FileStateStore,
-  state: Pick<DeliveryState, 'runId' | 'candidateSha' | 'specRevision'>,
-): Promise<{ priorCandidateSha: string; priorRequestId: string; priorRetryFromRequestId?: string; reviewId: string } | undefined> {
-  try {
-    const raw = await store.readArtifact(state.runId, 'promoted-reverify.json');
-    if (!raw) return undefined;
-    const promoted = JSON.parse(raw);
-    if (!promoted || !isSha(promoted.priorCandidateSha) || !isSafeId(promoted.priorRequestId) ||
-        typeof promoted.reviewId !== 'string' || !/^[a-f0-9]{64}$/.test(promoted.reviewId)) return undefined;
-    const committed = await store.readState<DeliveryState>(state.runId);
-    if (!committed || committed.runId !== state.runId ||
-        (committed.promotionReviewId !== promoted.reviewId && committed.reviewedFix?.approval.review_id !== promoted.reviewId &&
-          !(await store.readEvents<{ review_id?: string; decision?: string }>(state.runId))
-            .some(e => e.decision === 'fix' && e.review_id === promoted.reviewId))) return undefined;
-    const record = JSON.parse(await store.readArtifact(state.runId, `qa-review-${promoted.reviewId}.json`) ?? 'null');
-    if (record?.run !== state.runId || record.spec !== state.specRevision ||
-        record.candidate !== promoted.priorCandidateSha || record.request !== promoted.priorRequestId ||
-        record.review?.decision !== 'fix') return undefined;
-    await assertDescendant(repo, promoted.priorCandidateSha, state.candidateSha);
-    return promoted;
-  } catch {
-    return undefined;
-  }
-}
+export { readPromotedReverify };
 
 // A 0.5.7 landing may have run only the original parent checks. Reconstruct
 // the missing check IDs from the matching, sealed child, never from QA prose.

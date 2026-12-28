@@ -63,6 +63,7 @@ async function binding(repo: string, backend: GitLabTaskBackend, run: Original, 
     (amended || (isDeepStrictEqual(item.task, manifest.task) && route.candidate_sha === state.candidateSha &&
       (!route.request_id || [state.runId, state.requestId, state.retryFromRequestId].includes(route.request_id)))),
     '任务审批、请求、分支或候选交接已变更。');
+  if (!child && !amended) await backend.checkReverifyPosition(state.runId, item);
   if (premerge) {
     requireMatch(state.stage === 'AwaitingMerge' && state.history.at(-1) === state.stage &&
       state.qa === 'passed' && state.passedQaSha === state.candidateSha && target === main &&
@@ -251,6 +252,15 @@ async function restartParent(opts: Options, info: Inspection, check: () => Promi
   return next.exitCode;
 }
 
+async function startedSuccessor(store: Original['store'], runId: string) {
+  const existing = await store.readState<Original['state']>(runId);
+  if (!existing) return;
+  requireMatch(existing.runId === runId, '后继运行归属不符，请核对原交接。');
+  await requirePublished(store, existing);
+  console.log(JSON.stringify({ runId, stage: existing.stage, already_started: true }));
+  return existing.stage === 'AwaitingMerge' || existing.stage === 'Done' ? 0 : 1;
+}
+
 export async function linkedRepair(opts: Options, parentId: string, childId: string,
   action: 'preview' | 'execute' | 'verify', token?: string) {
   const repo = opts.projectRoot;
@@ -261,11 +271,8 @@ export async function linkedRepair(opts: Options, parentId: string, childId: str
   requireMatch(!prior?.next?.rework, '此修复已交接开发返修，请查看新运行 ' + prior?.next?.run);
   if (action === 'verify' && prior?.next && prior.pair.parent.run === parentId) {
     const stored = await readReverifyRun(repo, childId);
-    const existing = await stored.store.readState<{stage:string}>(prior.next.run);
-    if (existing) {
-      console.log(JSON.stringify({ runId: prior.next.run, stage: existing.stage, already_started: true }));
-      return existing.stage === 'AwaitingMerge' || existing.stage === 'Done' ? 0 : 1;
-    }
+    const result = await startedSuccessor(stored.store, prior.next.run);
+    if (result !== undefined) return result;
   }
   if (action === 'verify') return withRepairLeases(repo, ids, async check => restartParent(opts, await read(), check));
   const first = await read();
@@ -418,11 +425,8 @@ export async function reworkParent(opts: Options, parentId: string, childId: str
   if (childId) requireMatch(prior?.landed && 'pair' in prior && prior.pair.parent.run === parentId &&
     (!prior.next || prior.next.rework), '需要尚未启动复验的原单及已确认的合回记录。');
   if (prior?.next) {
-    const existing = await source.store.readState<{ stage: string }>(prior.next.run);
-    if (existing) {
-      console.log(JSON.stringify({ runId: prior.next.run, stage: existing.stage, already_started: true }));
-      return ['Done', 'AwaitingMerge'].includes(existing.stage) ? 0 : 1;
-    }
+    const result = await startedSuccessor(source.store, prior.next.run);
+    if (result !== undefined) return result;
   }
   const request = await readData(file);
   const prepare = async () => {

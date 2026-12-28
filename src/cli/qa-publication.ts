@@ -50,8 +50,7 @@ export async function verifyQaPublicationTicket(options: {
     ((route.mr_iid ?? null) === (mrIid ?? null) || (!strictBranchCheck && activeInTest && !route.mr_iid)));
   if (mrIid) {
     const finalTarget = recipe?.finalTargetBranch ?? route.final_target_branch;
-    const externalTarget = recipe?.verificationOnly && !recipe.reverify ? owner.externalTarget : undefined;
-    const expectedTarget = externalTarget ?? targetBranch ?? route.target_branch;
+    const expectedTarget = owner.externalTarget ?? targetBranch ?? route.target_branch;
     requirePublication((!strictBranchCheck || Boolean(workBranch && targetBranch)) &&
       (!workBranch || !route.work_branch || route.work_branch === workBranch));
     if (targetBranch && route.target_branch && route.target_branch !== targetBranch) {

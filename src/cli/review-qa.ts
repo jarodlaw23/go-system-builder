@@ -111,6 +111,9 @@ async function checkIssue(repo: string, original: Original, manifest: Awaited<Re
       r.candidate_sha === state.candidateSha && r.work_branch === recipe.workBranch && routingTargetOk &&
       !r.passed_qa_sha && (!r.request_id || [run, state.requestId, state.retryFromRequestId].includes(r.request_id)),
       '工单已变化、被阻塞或不再属于原返修。');
+    // Missing request IDs are legal on legacy issues only when the recorded
+    // handoff agrees. Check the same binding on preview and under both leases.
+    await backend.checkPublication(run, item, await backend.publicationRecord(run));
     const mr = await backend.getMergeRequestStatus(recipe.mrIid, undefined, recipe.workBranch);
     requireMatch(mr.state === 'opened' && mr.headSha === state.candidateSha &&
       await backend.isAllowedMrTarget(recipe.planKey, mr.targetBranch, recipe.targetBranch, finalTarget),

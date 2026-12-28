@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { assertDescendant, isSha } from '../integrations/git.js';
 import { isSafeId } from './lease.js';
 import type { DeliveryState, DeliveryInput } from './runner-delivery.js';
 import type { FileStateStore } from './store.js';
@@ -22,7 +23,34 @@ export function repairLeaseKey(plan: string, spec: string) {
   return 'repairs-' + createHash('sha256').update(JSON.stringify([plan, spec])).digest('hex');
 }
 
-type Recipe = { planKey: string; gitlabIssue?: string; mrIid?: number; reverify?: boolean; reworkOrigin?: string };
+export async function readPromotedReverify(
+  repo: string,
+  store: FileStateStore,
+  state: Pick<DeliveryState, 'runId' | 'candidateSha' | 'specRevision'>,
+): Promise<{ priorCandidateSha: string; priorRequestId: string; priorRetryFromRequestId?: string; reviewId: string } | undefined> {
+  try {
+    const raw = await store.readArtifact(state.runId, 'promoted-reverify.json');
+    if (!raw) return undefined;
+    const promoted = JSON.parse(raw);
+    if (!promoted || !isSha(promoted.priorCandidateSha) || !isSafeId(promoted.priorRequestId) ||
+        typeof promoted.reviewId !== 'string' || !/^[a-f0-9]{64}$/.test(promoted.reviewId)) return undefined;
+    const committed = await store.readState<DeliveryState>(state.runId);
+    if (!committed || committed.runId !== state.runId ||
+        (committed.promotionReviewId !== promoted.reviewId && committed.reviewedFix?.approval.review_id !== promoted.reviewId &&
+          !(await store.readEvents<{ review_id?: string; decision?: string }>(state.runId))
+            .some(e => e.decision === 'fix' && e.review_id === promoted.reviewId))) return undefined;
+    const record = JSON.parse(await store.readArtifact(state.runId, `qa-review-${promoted.reviewId}.json`) ?? 'null');
+    if (record?.run !== state.runId || record.spec !== state.specRevision ||
+        record.candidate !== promoted.priorCandidateSha || record.request !== promoted.priorRequestId ||
+        record.review?.decision !== 'fix') return undefined;
+    await assertDescendant(repo, promoted.priorCandidateSha, state.candidateSha);
+    return promoted;
+  } catch {
+    return undefined;
+  }
+}
+
+type Recipe = { planKey: string; baseSha?: string; gitlabIssue?: string; mrIid?: number; reverify?: boolean; reworkOrigin?: string };
 type Reservation = { planKey: string; reverifyFromRunId: string; candidateSha: string; reviewId?: string };
 async function readNode(store: FileStateStore, id: string) {
   let damaged = false;
@@ -41,7 +69,7 @@ async function readNode(store: FileStateStore, id: string) {
     read<{parent: string}>('rework-source.json'),
   ]);
   const recipe = saved?.recipe;
-  const parents = new Set([state?.reverifyFromRunId, manifest?.reverifyFromRunId, held?.reverifyFromRunId,
+  const parents = new Set([state?.reverifyFromRunId, state?.archivedReverify?.reverifyFromRunId, manifest?.reverifyFromRunId, held?.reverifyFromRunId,
     recipe?.reworkOrigin, rework?.parent].filter((p): p is string => p !== undefined));
   return { id, state, manifest, recipe, held, rework, parents, damaged };
 }
@@ -76,6 +104,7 @@ export async function repairHistory(store: FileStateStore, runId: string) {
     }
   }
   const runs = new Map<string, Run>();
+  const total = empty(), superseding: string[] = [];
   const pending: string[] = [];
   const queue = new Set([runId]);
   for (const id of queue) {
@@ -93,18 +122,37 @@ export async function repairHistory(store: FileStateStore, runId: string) {
           (!held.reviewId || held.reviewId === target.state.reviewPending?.last?.review_id)) pending.push(id);
       continue;
     }
-    ensure(state.runId === id && state.stage && state.specRevision === target.state.specRevision &&
+    ensure(state.runId === id && state.stage &&
       recipe && recipe.planKey === target.recipe.planKey && (recipe.gitlabIssue ?? null) === (target.recipe.gitlabIssue ?? null) &&
       recipe.mrIid === target.recipe.mrIid && manifest && manifest.task?.plan_key === recipe.planKey &&
       manifest.approval?.specRevision === state.specRevision && (!held || held.planKey === recipe.planKey));
+    // An approved design change keeps the same run ID. The old reservation
+    // remains a consumed handoff and only its original charges belong there.
+    const archived = state.archivedReverify;
+    if (archived) {
+      const prior = nodes.get(archived.reverifyFromRunId);
+      ensure(!state.reverifyFromRunId && !recipe.reworkOrigin && !manifest.reverifyFromRunId &&
+        !manifest.lineageFixes && archived.oldSpecRevision !== state.specRevision &&
+        prior?.state?.specRevision === archived.oldSpecRevision && prior?.recipe?.planKey === recipe.planKey &&
+        (prior.recipe.gitlabIssue ?? null) === (recipe.gitlabIssue ?? null) && prior.recipe.mrIid === recipe.mrIid &&
+        isSha(archived.oldCandidateSha) && recipe.baseSha === state.specRevision &&
+        state.history.some((s, i) => s === 'PausedDesign' && state.history[i + 1] === 'ReadyForDev'));
+      if (archived.oldSpecRevision === target.state.specRevision) {
+        add(total, archived);
+        if (archived.reverifyFromRunId === runId) superseding.push(id);
+        continue;
+      }
+    }
+    ensure(state.specRevision === target.state.specRevision);
     const parent = state.reverifyFromRunId ?? recipe.reworkOrigin;
-    ensure((!parents.size || parent && parents.has(parent)) &&
+    ensure((archived || !parents.size || parent && parents.has(parent)) &&
       (!recipe.reverify && !manifest.reverify && !state.reverifyDepth || state.reverifyFromRunId) &&
       (!state.reworkLanding || recipe.reworkOrigin) && (!rework || recipe.reworkOrigin === rework.parent));
     if (parent) {
       ensure(isSafeId(parent) && nodes.get(parent)?.state && parent !== id);
       queue.add(parent);
     }
+    if (state.reverifyFromRunId === runId) superseding.push(id);
     runs.set(id, { ...node, state, manifest, recipe });
     for (const child of children.get(id) ?? []) queue.add(child);
     const raw = await store.readArtifact(id, 'reverify-children.json');
@@ -115,7 +163,7 @@ export async function repairHistory(store: FileStateStore, runId: string) {
       for (const child of indexed) {
         ensure(typeof child === 'string' && isSafeId(child) && child !== id);
         const saved = nodes.get(child);
-        ensure(!saved?.state || saved.state.reverifyFromRunId === id);
+        ensure(!saved?.state || (saved.state.reverifyFromRunId ?? saved.state.archivedReverify?.reverifyFromRunId) === id);
         queue.add(child);
       }
     }
@@ -134,7 +182,6 @@ export async function repairHistory(store: FileStateStore, runId: string) {
       id = run.state.reverifyFromRunId;
     }
   }
-  const total = empty();
   for (const run of runs.values()) {
     const { state, recipe } = run;
     ensure(state.productFixes <= 2 && state.testFixes <= 2 && state.selfFixes <= 1 &&
@@ -159,5 +206,5 @@ export async function repairHistory(store: FileStateStore, runId: string) {
     state.specRevision === target.state!.specRevision && recipe?.planKey === target.recipe!.planKey &&
     (state.stage === 'AwaitingMerge' || state.stage === 'Done'));
   return { originId, passed: passed?.id, total, lineageFixes: add(add(empty(), total), target.state, -1),
-    children: [...runs.values()].filter(run => run.state.reverifyFromRunId === runId).map(run => run.id), pending };
+    children: superseding, pending };
 }

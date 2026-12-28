@@ -250,3 +250,85 @@ test('reviewed resume refreshes only the allowed task fields and repeats the sta
     assert.equal(await store.readArtifact(runId, handoff), 'original handoff');
   }
 });
+
+for (const saved of [false, true]) test('repair checkpoint failure preserves the durable charge before retry, saved=' + saved, async t => {
+  const repo = await mkdtemp(join(tmpdir(), 'repair-checkpoint-'));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  await git(repo, ['init', '-q', '--initial-branch=main']);
+  await writeFile(join(repo, '.gitignore'), '/.agent-runtime/\n');
+  await writeFile(join(repo, 'design.md'), '# Receipt\n');
+  const baseSha = await commit(repo, 201);
+  const candidateSha = await commit(repo, 202);
+  const runId = 'charge';
+  const task: TaskSpec = {
+    plan_key: 'receipt.checkpoint', depth: 'bug_fix', risks: [], write_paths: [receipt], depends_on: [],
+    acceptance: [{ id: 'AC-1', required: true, description: 'The receipt status is 201' }],
+  };
+  const input: DeliveryInput = {
+    task, runId, repo, baseSha, candidateSha, developer: agent, recipe: { planKey: task.plan_key },
+    approval: { specRevision: baseSha, designRef: 'design.md' }, expectedBuildId: build,
+    selfCheckCommand: 'receipt', supplementCommands: ['receipt'],
+  };
+  let repairs = 0, interrupted = false;
+  const actions = flow({
+    async fix(ctx) {
+      repairs++;
+      await commit(ctx.cwd, 201);
+      return agent;
+    },
+  });
+  const writeState = FileStateStore.prototype.writeState;
+  t.mock.method(FileStateStore.prototype, 'writeState', async function (this: FileStateStore, id: string, state: DeliveryState) {
+    if (!interrupted && id === runId && state.stage === 'Developing' && state.selfFixes === 1) {
+      interrupted = true;
+      if (saved) await writeState.call(this, id, state);
+      throw new Error('Interrupted state replacement');
+    }
+    return writeState.call(this, id, state);
+  });
+  await assert.rejects(runDelivery(input, actions), /Interrupted state replacement|AW_REPAIR_CHECKPOINT/);
+  assert.equal(interrupted, true);
+  assert.equal(repairs, 0);
+  const checkpoint = (await new FileStateStore(repo).readState<DeliveryState>(runId))!;
+  assert.equal(checkpoint.stage, saved ? 'Developing' : 'SelfChecking');
+  assert.equal(checkpoint.selfFixes, Number(saved));
+  const result = await runDelivery({ ...input, candidateSha: undefined, resumeStage: saved ? 'Developing' : 'SelfChecking' }, actions);
+  assert.equal(result.stage, 'AwaitingMerge', result.reason);
+  assert.equal(result.selfFixes, 1);
+  assert.equal(repairs, 1);
+});
+
+test('legacy test repair paused at self-check cannot continue with a production edit', async t => {
+  const repo = await mkdtemp(join(tmpdir(), 'legacy-self-check-'));
+  t.after(() => rm(repo, { recursive: true, force: true }));
+  await git(repo, ['init', '-q', '--initial-branch=main']);
+  await writeFile(join(repo, '.gitignore'), '/.agent-runtime/\n');
+  await writeFile(join(repo, 'design.md'), '# Receipt\n');
+  const baseSha = await commit(repo, 201);
+  const candidateSha = await commit(repo, 202);
+  const runId = 'legacy-check';
+  const input: DeliveryInput = {
+    task: {
+      plan_key: 'receipt.legacy', depth: 'bug_fix', risks: [], write_paths: [receipt, 'receipt.test.ts'], depends_on: [],
+      acceptance: [{ id: 'AC-1', required: true, description: 'The receipt status is 201' }],
+    },
+    runId, repo, baseSha, candidateSha, developer: agent, approval: { specRevision: baseSha, designRef: 'design.md' },
+    expectedBuildId: build, selfCheckCommand: 'self', supplementCommands: ['receipt'],
+  };
+  const checkpoint = await runDelivery(input, flow({
+    async test(ctx) {
+      return { ...report(ctx), status: 'failed', failure_kind: 'test_defect', acceptance: [] };
+    },
+    async fix() { throw new Error('Test editor interrupted'); },
+  }));
+  assert.equal(checkpoint.paused_from_stage, 'FixingTest');
+  // Older engines stored development here after changing the edit reason to self_check.
+  const current = await commit(repo, 201);
+  await new FileStateStore(repo).writeState(runId, {
+    ...checkpoint, candidateSha: current, scopeKind: 'development', editKind: 'self_check', selfFixes: 1,
+    history: [...checkpoint.history.slice(0, -1), 'StaticGating', 'SelfChecking', 'Developing', 'StaticGating', 'SelfChecking', 'Paused'],
+    paused_from_stage: 'SelfChecking', pausedFrom: 'SelfChecking', requestId: 'legacy-check-request',
+  });
+  await assert.rejects(runDelivery({ ...input, candidateSha: undefined, resumeStage: 'SelfChecking' }, flow({})),
+    /AW_WRITE_SCOPE.*test_defect.*receipt\.mjs/);
+});

@@ -31,8 +31,20 @@ export async function restoreRepairScope(store: FileStateStore, state: DeliveryS
   if (state.scopeKind !== kind && !(state.scopeKind === 'development' && round.includes('Developing'))) throw invalid();
   state.scopeKind = kind;
   if (round.includes('Developing')) state.editKind = 'self_check';
+  // A self-check resume skips StaticGating, including on legacy runs with
+  // no review protocol. Check the last committed delta before trusting it.
+  const verifyResume = async (base?: string, review?: QaReview) => {
+    if (input.resumeStage !== 'SelfChecking' && input.resumeStage !== 'Developing') return;
+    if (!base || !isSha(base)) throw invalid();
+    await assertDescendant(input.repo, base, state.candidateSha);
+    const delta = await checkWriteScopeGate(input.repo, base, state.candidateSha, editScope(input, kind, review));
+    if (delta.exitCode) throw new Error(delta.reasons.join('; '));
+  };
   if (!state.reviewedFix && !state.activeReviewId && !state.activeReviewScope &&
-      !(input.reviewQaFindings && round.includes('Testing'))) return;
+      !(input.reviewQaFindings && (kind === 'test_defect' || round.includes('Testing')))) {
+    await verifyResume(state.gateBase);
+    return;
+  }
   let id = state.activeReviewId ?? state.reviewedFix?.approval.review_id;
   if (!id) {
     const events = await store.readEvents<{ decision?: string; review_id?: string; stage?: string }>(state.runId);
@@ -53,12 +65,7 @@ export async function restoreRepairScope(store: FileStateStore, state: DeliveryS
   if (seal.digest !== digest(record.raw) || seal.requestId !== record.request || result.request_id !== record.request ||
       result.tested_commit !== record.candidate || result.status !== 'failed' || result.failure_kind !== kind) throw invalid();
   await assertDescendant(input.repo, record.candidate, state.gateBase!);
-  // Older engines could reach SelfChecking with a broadened scope. That
-  // resume path normally skips StaticGating, so verify the committed delta now.
-  if (input.resumeStage === 'SelfChecking' || input.resumeStage === 'Developing') {
-    const delta = await checkWriteScopeGate(input.repo, record.candidate, state.candidateSha, editScope(input, kind, review));
-    if (delta.exitCode) throw new Error(delta.reasons.join('; '));
-  }
+  await verifyResume(record.candidate, review);
   state.activeReviewId = id;
   return review;
 }
