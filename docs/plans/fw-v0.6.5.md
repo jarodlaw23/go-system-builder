@@ -77,3 +77,17 @@
 | --- | :---: | --- | --- |
 | **AC-1** | 是 | `self-check` | Given 更新后的源码、Schema 与版本清单，When 执行 `self-check`（`npm run build`、`--version === fw-v0.6.5`、运行依赖检查），Then 编译零报错、版本输出 `fw-v0.6.5`、运行依赖仍严格仅为 `ajv`、`ajv-formats`、`yaml`。 |
 | **AC-2** | 是 | `fixed-e2e` | Given 全部 **53 份测试文件**，When 执行 `fixed-e2e`（`--test-concurrency=2`），Then 零失败、零取消、仅保留既有 1 条 `real-cli-smoke` 默认跳过；新增测试证实 `CodexAdapter` `qa-readonly` 参数修复、良性告警过滤与 `gpt-6.3-astra` 档位校验、`quick_fix` `high` 档位及非测试代码 120 行阈值生效，且全部既有 498 项测试零回退。 |
+
+---
+
+## 四、交付验收记录
+
+- **基线提交**：`d9489336e268dae7af1845c0317219f76fa8947b`（锁定 `docs/plans/fw-v0.6.5.md`）
+- **开发与复验运行**：
+  - 开发运行 `ccc5943d-07d6-4d69-ab4e-cc3e143d15db`（`codex:gpt-6.2-sol (high)` 开发耗时 `3.8m` / 输出 `8,629` tokens，产出候选 `ea9a9babb91c31076875160e1b36afaf370d6d20`；按用户通道退场通知暂停 `claude-glm` 阶段）；
+  - 复验运行 `e9aa375d-b238-41a0-81a2-be50d7cf7cd6`（`claude-minimax:MiniMax-M4[1M] (medium)` 独立只读 QA 耗时 `2.0m` / 输出 `7,622` tokens，通过 `--add-dir` 基线包完整审阅 `15.5 KB` 差异并判定 `passed`）。
+- **封存回执与校验**：
+  - `self-check`：`exit 0`（`4.5s`），`--version === fw-v0.6.5`，运行依赖严格保持 `ajv`、`ajv-formats`、`yaml`；
+  - `fixed-e2e`：`exit 0`（`1,450.5s`），53 份测试文件 **564 通过 / 0 失败 / 0 取消 / 1 默认跳过**（基线实跑 559 通过 + 新增 5 项测试全绿）；
+  - 封印核验：`SHA_MATCH / REQUEST_MATCH / SEAL_MATCH / RECEIPTS_ALL_ZERO` 全为 `true`。
+- **真实 CLI 补验边界**：候选合入并升级全局 `fw-v0.6.5` 后，使用真实 `codex-cli 0.180.0`（`gpt-6.3-astra`）执行 `doctor --probe-qa` 验证只读文件读取与沙箱零改动。
