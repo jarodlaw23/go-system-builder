@@ -1,6 +1,6 @@
 {
   "name": "agent-workflow",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "private": true,
   "description": "Local agent workflow contracts and adapters",
   "type": "module",

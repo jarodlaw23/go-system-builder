@@ -372,3 +372,34 @@ test('redaction keeps only allowlisted integer or null usage values', () => {
   });
   assert.match(redactText('input_tokens: 12345678', ['12345678']), /\[REDACTED\]/);
 });
+
+test('Codex keeps local file readers available for QA in the read-only sandbox', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'agent-workflow-codex-qa-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const script = join(cwd, 'record-args.mjs');
+  await writeFile(script, `
+    import { writeFileSync } from 'node:fs';
+    const args = process.argv.slice(2);
+    writeFileSync(args[args.indexOf('--output-last-message') + 1], JSON.stringify(args));
+  `);
+  const adapter = createAgentAdapter('codex');
+  for (const allowed_tools of [['Read', 'Glob', 'Grep'], ['Read'], ['Glob'], ['Grep'], []]) {
+    const result = await adapter.run({
+      cwd, stage: 'test', model: 'fixture', prompt: 'Read the fixture', timeoutMs: 5_000,
+      outputPath: 'unused', runtime: { kind: 'codex', node_script_path: script },
+      toolProfile: { allowed_tools },
+    });
+    assert.equal(result.exitCode, 0, result.stderr);
+    const args = JSON.parse(result.fileOut!) as string[];
+    assert.equal(args[args.indexOf('--sandbox') + 1], 'read-only');
+    if (allowed_tools.length) {
+      assert.equal(args[args.indexOf('--web-search') + 1], 'disabled');
+      assert.ok(args.includes('--no-subagents'));
+      assert.ok(!args.includes('shell_tool'));
+      assert.ok(!args.includes('unified_exec'));
+    } else {
+      assert.equal(args[args.indexOf('shell_tool') - 1], '--disable');
+      assert.equal(args[args.indexOf('unified_exec') - 1], '--disable');
+    }
+  }
+});

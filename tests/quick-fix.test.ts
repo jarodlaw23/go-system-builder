@@ -126,3 +126,40 @@ test('Draft diagnosis locates sensitive clauses without echoing private business
   assert.deepEqual(sensitiveFields(described), ['description','acceptance']);
   assert.equal(quickDecision(described, policy).mode, 'standard');
 });
+
+test('Project configuration accepts high effort for quick-fix development and QA', async t => {
+  const { mkdtemp, rm, writeFile, mkdir } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { loadConfig } = await import('../dist/config/loader.js');
+  const projectRoot = await mkdtemp(join(tmpdir(), 'workflow-quick-effort-'));
+  t.after(() => rm(projectRoot, { recursive: true, force: true }));
+  const globalPath = join(projectRoot, 'global.yaml');
+  await writeFile(globalPath, 'dev: { runtime: codex, model: fixture }\nqa: { runtime: codex, model: fixture }\nchecks: {}\n');
+  await mkdir(join(projectRoot, '.workflow'));
+  const quickFix = { enabled: true, dev_effort: 'high', qa_effort: 'high' };
+  await writeFile(join(projectRoot, '.workflow/project.yaml'), JSON.stringify({ delivery_policy: { quick_fix: quickFix } }));
+  const { config } = await loadConfig({ projectRoot, globalPath });
+  assert.deepEqual(config.delivery_policy?.quick_fix, quickFix);
+});
+
+test('Quick-fix line budget excludes additive tests and still scans their edits', () => {
+  const proposed = { ...task, test_diff_justification: { design_ref: 'plan.md', spec_revision: 'b'.repeat(40),
+    reason: '追加导航标题回归。' } };
+  const testPatch = 'diff --git a/tests/nav.test.ts b/tests/nav.test.ts\n'
+    + '@@ -0,0 +1,200 @@\n' + '+assert.equal(title, expected);\n'.repeat(200);
+  const codePatch = (lines: number) => 'diff --git a/src/nav.ts b/src/nav.ts\n'
+    + `@@ -0,0 +1,${lines} @@\n` + '+refreshTitle();\n'.repeat(lines);
+  const candidate = { ...diff, paths: task.write_paths, testDelta: 'additive' as const };
+  for (const patch of [testPatch, testPatch.replace(/^diff --git .*\n/u, '--- /dev/null\n+++ b/tests/nav.test.ts\n')]) {
+    for (const lines of [10, 120]) {
+      assert.deepEqual(quickDecision(proposed, policy, { ...candidate, patch: patch + codePatch(lines) }),
+        { mode: 'quick', checks, reasons: [] });
+    }
+  }
+  assert.deepEqual(quickDecision(proposed, policy, { ...candidate, patch: testPatch + codePatch(121) }).reasons,
+    ['large-diff']);
+  const sensitivePatch = testPatch.replace('+assert.equal(title, expected);', '+++ b/checkPermission.ts');
+  assert.deepEqual(quickDecision(proposed, policy, { ...candidate, patch: codePatch(10) + sensitivePatch }).reasons,
+    ['sensitive-diff']);
+});

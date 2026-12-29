@@ -31,7 +31,7 @@ export function optionError(runtime: RuntimeSpec, effort?: string, tools: readon
   }
   if (effort === undefined) return;
   const levels = {
-    codex: model === 'gpt-6.2-sol'
+    codex: model === 'gpt-6.2-sol' || /^gpt-6(?:\.\d+)?-(?:astra|sol)$/i.test(model ?? '')
       ? ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
       : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
     claude: ['low', 'medium', 'high', 'xhigh', 'max'],
@@ -61,7 +61,9 @@ export const runtimeAdvice = {
 export type RuntimeFailure = keyof typeof runtimeAdvice;
 
 export function withoutRuntimeWarnings(message: string): string {
-  return message.split(/\r?\n/u).filter(line => !/^\s*\[claude-code:unrecognized_model\]/u.test(line)).join('\n');
+  return message.split(/\r?\n/u).filter(line =>
+    !/^\s*\[claude-code:unrecognized_model\]/u.test(line) &&
+    !/^\s*Warning:\s*-c\/--config for model_reasoning_effort is deprecated\./iu.test(line)).join('\n');
 }
 
 // Only inspect diagnostics from a failed request. Never infer exhaustion from HTTP 429 alone.

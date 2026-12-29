@@ -537,3 +537,44 @@ test('native usage counts Codex completions and only the final Claude result', a
   assert.deepEqual(missing.usage, { inputTokens: null, outputTokens: null, cachedInputTokens: null,
     source: 'unavailable', observedModel: null });
 });
+
+test('Codex forwards high, max and ultra effort for GPT-6.3 Astra', async t => {
+  const cwd = await fixture(t), script = join(cwd, 'record-effort.mjs');
+  await writeFile(script, `
+    import { writeFileSync } from 'node:fs';
+    const args = process.argv.slice(2);
+    writeFileSync(args[args.indexOf('--output-last-message') + 1], JSON.stringify(args));
+  `);
+  const adapter = createAgentAdapter('codex');
+  for (const effort of ['high', 'max', 'ultra']) {
+    const result = await adapter.run({
+      cwd, model: 'gpt-6.3-astra', effort, prompt: 'test', timeoutMs: 5_000, outputPath: 'unused',
+      runtime: { kind: 'codex', node_script_path: script }, toolProfile: { allowed_tools: [] },
+    });
+    assert.equal(result.exitCode, 0, result.stderr);
+    const args = JSON.parse(result.fileOut!) as string[];
+    const setting = `model_reasoning_effort="${effort}"`;
+    assert.equal(args[args.indexOf(setting) - 1], '--config');
+  }
+});
+
+test('Codex effort deprecation warning does not obscure the actual failure', async t => {
+  const cwd = await fixture(t), script = join(cwd, 'warn.mjs');
+  const warning = 'Warning: -c/--config for model_reasoning_effort is deprecated.';
+  const error = 'unsupported fixture transport';
+  await writeFile(script, `
+    console.error(${JSON.stringify(error)});
+    console.error(${JSON.stringify(warning)});
+    process.exitCode = 1;
+  `);
+  const lines: string[] = [];
+  const result = await createAgentAdapter('codex').run({
+    cwd, model: 'gpt-6.3-astra', effort: 'high', prompt: 'test', timeoutMs: 5_000, outputPath: 'unused',
+    runtime: { kind: 'codex', node_script_path: script }, toolProfile: { allowed_tools: [] },
+    onTranscript: entry => { if (entry.type === 'stderr' && entry.text) lines.push(entry.text); },
+  });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.runtimeFailure, undefined);
+  assert.equal(result.stderr.trim(), error);
+  assert.deepEqual(lines, [error]);
+});

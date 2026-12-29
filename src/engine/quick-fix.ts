@@ -1,10 +1,10 @@
-import { extname } from 'node:path/posix';
+import { basename, extname } from 'node:path/posix';
 import type { TaskSpec } from '../integrations/task-backend.js';
 
 export type QuickFixPolicy = {
   enabled: boolean;
-  dev_effort?: 'medium' | 'low';
-  qa_effort?: 'medium' | 'low';
+  dev_effort?: 'low' | 'medium' | 'high';
+  qa_effort?: 'low' | 'medium' | 'high';
   checks_by_path?: Record<string, string[]>;
 };
 
@@ -31,6 +31,14 @@ function reproduced(text: string, hasCommand: boolean): boolean {
   return hasCommand || /[复重]现|\brepro(?:duce[ds]?|duction|ducible)?\b/iu.test(text);
 }
 
+// Match the test classification used by the QA baseline.
+function isTest(path: string): boolean {
+  const testDirectory = /(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(path);
+  const name = basename(path);
+  return /\.(?:test|spec)\.[cm]?[jt]sx?$|_test\.go$|(?:^test_.*|_test)\.py$/i.test(name) ||
+    (testDirectory && /\.(?:[cm]?[jt]sx?|go|py|rb|sh|java|rs|cs|php|vue)$/i.test(name));
+}
+
 function inspectDiff(actual: Actual, reasons: string[]): void {
   if (actual.fixes >= 1) reasons.push('repair');
   if (actual.truncated || !actual.paths.length || /^(?:Binary files |GIT binary patch|old mode |new file mode 1[26])/mu.test(actual.patch)) {
@@ -42,18 +50,30 @@ function inspectDiff(actual: Actual, reasons: string[]): void {
     return;
   }
   const edits: string[] = [];
-  let hunk = false, sensitiveContext = false;
+  let codeEdits = 0;
+  let testFile = false, hunk = false, sensitiveContext = false;
   for (const line of actual.patch.split('\n')) {
-    if (line.startsWith('diff --git ')) hunk = false;
+    if (line.startsWith('diff --git ')) {
+      hunk = false;
+      const path = /^diff --git "?a\/.* "?b\/(.+?)"?\r?$/u.exec(line)?.[1];
+      testFile = path !== undefined && isTest(path);
+    }
     if (line.startsWith('@@ ')) {
       hunk = true;
       if (sensitive(line)) sensitiveContext = true;
     }
-    if (!hunk && /^(?:---|\+\+\+) /u.test(line)) continue;
-    if (/^[+-]/u.test(line)) edits.push(line.slice(1));
+    if (!hunk && /^(?:---|\+\+\+) /u.test(line)) {
+      const path = /^\+\+\+ "?b\/(.+?)"?\t?\r?$/u.exec(line)?.[1];
+      if (path !== undefined) testFile = isTest(path);
+      continue;
+    }
+    if (/^[+-]/u.test(line)) {
+      edits.push(line.slice(1));
+      if (!testFile) codeEdits++;
+    }
   }
   if (!edits.length) reasons.push('unverified-diff');
-  if (edits.length > 120) reasons.push('large-diff');
+  if (codeEdits > 120) reasons.push('large-diff');
   if (sensitiveContext || edits.some(sensitive)) reasons.push('sensitive-diff');
 }
 
